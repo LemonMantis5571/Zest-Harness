@@ -32,6 +32,7 @@ pub enum EvKind {
     Failure(String),
     SessionInfo(String),
     Activity { id: String, title: String, status: String },
+    SteerApplied { id: String, text: String },
     Card(crate::interaction::Card),
     Start,
     Thinking(String),

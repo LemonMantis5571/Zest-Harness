@@ -150,7 +150,7 @@ impl Workspace {
             cx.notify();
         });
         let events = cx.subscribe_in(&input, window, |ws, _, ev: &ComposerEvent, window, cx| match ev {
-            ComposerEvent::Send { .. } => ws.run_palette_selection(window, cx),
+            ComposerEvent::Send { .. } | ComposerEvent::Steer { .. } => ws.run_palette_selection(window, cx),
             ComposerEvent::Stop => ws.toggle_palette(window, cx),
             ComposerEvent::Navigate(step) => {
                 let count = ws.palette_items(cx).len();

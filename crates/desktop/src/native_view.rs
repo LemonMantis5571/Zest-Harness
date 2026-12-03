@@ -213,7 +213,7 @@ impl Root {
             ..Default::default()
         };
         let mut view = Self::new(args, chat.bridge(), window.window_handle(), cx);
-        view.session_label = chat.options.lock().unwrap().provider.clone();
+        view.session_label = chat.session_label();
         view.native = Some(chat);
         view.restore_native();
         view.refresh_git_stats(cx);
@@ -303,11 +303,12 @@ impl Root {
         );
         self.list.splice(row..old_len, self.msgs.len() - row);
         self.pending.clear();
-        for input in t
-            .pending_inputs
-            .iter()
-            .filter(|p| p.target == ThreadInputTarget::Followup)
-        {
+        for input in t.pending_inputs.iter().filter(|p| {
+            matches!(
+                p.target,
+                ThreadInputTarget::Followup | ThreadInputTarget::Steer
+            )
+        }) {
             self.pending.push_back(QueuedPrompt {
                 id: self.next_prompt_id,
                 saved_id: Some(input.id.clone()),
@@ -318,6 +319,7 @@ impl Root {
                     .iter()
                     .filter(|a| a.kind.as_deref() == Some("image"))
                     .count(),
+                steer: input.target == ThreadInputTarget::Steer,
             });
             self.next_prompt_id += 1;
         }
@@ -363,6 +365,15 @@ impl Root {
     }
 
     fn accept_submission(&mut self, text: &str, images: &[Arc<Image>]) -> zest_core::Result<()> {
+        self.accept_submission_with_target(text, images, false)
+    }
+
+    fn accept_submission_with_target(
+        &mut self,
+        text: &str,
+        images: &[Arc<Image>],
+        steer: bool,
+    ) -> zest_core::Result<()> {
         let mut files = self.files.clone();
         for (i, img) in images.iter().enumerate() {
             let media = match img.format {
@@ -404,7 +415,13 @@ impl Root {
             ));
         }
         let count = encoded.len();
-        let input = self.native.as_ref().unwrap().enqueue(text, files)?;
+        let chat = self.native.as_ref().unwrap();
+        let use_steer = steer && self.turn_active;
+        let input = if use_steer {
+            chat.steer(text, files)?
+        } else {
+            chat.enqueue(text, files)?
+        };
         let start = !self.turn_active && self.pending.is_empty();
         self.pending.push_back(QueuedPrompt {
             id: self.next_prompt_id,
@@ -412,6 +429,7 @@ impl Root {
             attachments: input.attachments.len(),
             text: input.text,
             images: count,
+            steer: use_steer,
         });
         self.next_prompt_id += 1;
         self.files.clear();
@@ -420,6 +438,44 @@ impl Root {
             self.start_next();
         }
         Ok(())
+    }
+
+    pub fn steer_native(&mut self, text: &str, images: &[Arc<Image>], cx: &mut Context<Self>) {
+        if !self.turn_active {
+            self.submit_native(text, images, cx);
+            return;
+        }
+        if let Err(e) = self.accept_submission_with_target(text, images, true) {
+            self.note = e.to_string();
+            self.composer.update(cx, |c, cx| {
+                c.text = text.into();
+                c.sel = text.len()..text.len();
+                c.images = images.to_vec();
+                cx.notify();
+            });
+        }
+        self.composer
+            .update(cx, |c, _| c.has_files = !self.files.is_empty());
+        cx.emit(ChatChanged);
+        cx.notify();
+    }
+
+    pub fn promote_queued_to_steer(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(chat) = &self.native else { return };
+        match chat.promote_to_steer(key) {
+            Ok(Some(_)) => {
+                if let Some(item) = self
+                    .pending
+                    .iter_mut()
+                    .find(|p| p.saved_id.as_deref() == Some(key))
+                {
+                    item.steer = true;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => self.note = e.to_string(),
+        }
+        cx.notify();
     }
 
     pub fn submit_native(&mut self, text: &str, images: &[Arc<Image>], cx: &mut Context<Self>) {

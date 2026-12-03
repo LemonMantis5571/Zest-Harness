@@ -1426,6 +1426,18 @@ impl Render for Launcher {
     }
 }
 
+pub(super) fn auto_resume_project() -> Option<PathBuf> {
+    let registry_dir = default_registry_dir()?;
+    auto_resume_project_in(&registry_dir)
+}
+
+fn auto_resume_project_in(registry_dir: &Path) -> Option<PathBuf> {
+    let recent = load_recent_projects(registry_dir).into_iter().next()?;
+    let config = Config::find(&recent).ok()?;
+    let has_ready = picker_rows(&config).iter().any(row_is_ready);
+    has_ready.then_some(recent)
+}
+
 pub(super) fn launch_picker(cx: &mut App) -> Result<(), String> {
     let bounds = Bounds::centered(None, size(px(1100.), px(720.)), cx);
     cx.open_window(
@@ -1490,5 +1502,35 @@ mod tests {
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0], std::fs::canonicalize(&p1).unwrap());
         assert_eq!(loaded[1], std::fs::canonicalize(&p2).unwrap());
+    }
+
+    #[::core::prelude::v1::test]
+    fn auto_resume_skips_onboarding_only_when_recent_project_has_ready_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(auto_resume_project_in(dir.path()), None);
+
+        let project = dir.path().join("repo");
+        std::fs::create_dir_all(&project).unwrap();
+        record_recent_project(dir.path(), &project);
+
+        // A project with an API-key provider missing its key must still open onboarding.
+        let missing_env = format!("ZEST_TEST_MISSING_ONBOARDING_KEY_{}", std::process::id());
+        std::fs::write(
+            project.join("zest.toml"),
+            format!("[providers.unconfigured]\nkind = \"anthropic\"\napi_key_env = \"{missing_env}\"\n"),
+        )
+        .unwrap();
+        assert_eq!(auto_resume_project_in(dir.path()), None);
+
+        // Once a provider has its credential available, resume straight into the workspace.
+        std::fs::write(
+            project.join("zest.toml"),
+            "[providers.ready]\nkind = \"anthropic\"\napi_key_env = \"PATH\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            auto_resume_project_in(dir.path()),
+            Some(std::fs::canonicalize(&project).unwrap())
+        );
     }
 }
