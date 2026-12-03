@@ -1051,7 +1051,9 @@ fn thread_start_params(
         // (`workspaceWrite` / `readOnly`) and is intentionally different.
         "sandbox": sandbox,
         "approvalPolicy": approval_policy,
-        "baseInstructions": system.map(SystemPrompt::text),
+        // Use `developerInstructions` rather than `baseInstructions` so Codex
+        // keeps its own cached native system prompt and server-side prompt cache.
+        "developerInstructions": system.map(SystemPrompt::text),
         "config": if allow_mcp { json!({}) } else { json!({"mcp_servers": {}}) },
     });
     if ephemeral {
@@ -2142,5 +2144,21 @@ mod tests {
 
         assert_eq!(usage_number(&value, &["inputTokens"]), Some(90));
         assert_eq!(usage_number(&value, &["outputTokens"]), Some(12));
+    }
+
+    #[test]
+    fn thread_start_uses_developer_instructions_without_overwriting_base_instructions() {
+        let system = SystemPrompt::new("Follow local AGENTS.md.");
+        let params = thread_start_params(
+            std::path::Path::new("/tmp/project"),
+            "gpt-6-luna",
+            "on-request",
+            "read-only",
+            Some(&system),
+            false,
+            false,
+        );
+        assert_eq!(params["developerInstructions"], "Follow local AGENTS.md.");
+        assert!(params.get("baseInstructions").is_none());
     }
 }

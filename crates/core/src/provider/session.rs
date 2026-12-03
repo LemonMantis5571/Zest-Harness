@@ -79,9 +79,18 @@ impl JsonlProcess {
         let stderr = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
             let mut bytes = Vec::new();
-            let _ = tokio::io::AsyncReadExt::take(&mut reader, MAX_STDERR_BYTES as u64)
-                .read_to_end(&mut bytes)
-                .await;
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reader.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let remaining = MAX_STDERR_BYTES.saturating_sub(bytes.len());
+                        if remaining > 0 {
+                            bytes.extend_from_slice(&chunk[..n.min(remaining)]);
+                        }
+                    }
+                }
+            }
             bytes
         });
 
@@ -227,5 +236,42 @@ impl Drop for JsonlProcess {
         if let Some(stderr) = self.stderr.take() {
             stderr.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stderr_drains_past_capture_limit_without_blocking() {
+        let command = if cfg!(windows) {
+            let mut cmd = Command::new("powershell");
+            cmd.args([
+                "-NoProfile",
+                "-Command",
+                "[Console]::Error.Write(('x' * 131072)); [Console]::Out.WriteLine('{\"ok\":true}')",
+            ]);
+            cmd
+        } else {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                "head -c 131072 /dev/zero | tr '\\0' 'x' >&2; printf '{\"ok\":true}\\n'",
+            ]);
+            cmd
+        };
+        let mut proc = JsonlProcess::spawn_command(command, "stderr-test")
+            .await
+            .unwrap();
+        let msg = proc
+            .next(Duration::from_secs(10), None)
+            .await
+            .unwrap()
+            .expect("expected stdout json line");
+        assert_eq!(msg["ok"], true);
+        let _ = proc.wait().await;
+        let captured = proc.stderr_text().await;
+        assert_eq!(captured.len(), MAX_STDERR_BYTES);
     }
 }

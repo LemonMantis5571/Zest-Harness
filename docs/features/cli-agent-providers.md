@@ -100,7 +100,12 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
 - Codex CLI (`codex_app_server`): JSON-RPC over `codex app-server --listen
   stdio://` (`initialize`, `thread/start|resume|fork`, `turn/start`), keeping a
   warm app-server connection across turns and discarding/respawning on cancel or
-  transport EOF. With an approval host in non-Bypass modes the thread runs
+  transport EOF. Zest supplies project guidance via `developerInstructions`
+  (using `PROVIDER_OWNED_PARENT_SYSTEM`, never Claude Code wording) instead of
+  overwriting Codex's native cached `baseInstructions`, and `JsonlProcess`
+  drains child `stderr` to EOF while bounding retained bytes at 64 KiB so chatty
+  MCP/CLI logs cannot back-pressure or stall the transport pipe. With an approval
+  host in non-Bypass modes the thread runs
   `on-request` + read-only sandbox so every write asks (including `.env`);
   Bypass mode and hostless tool turns get `never` + `workspace-write`; hostless
   maintenance turns stay read-only. "Allow for session" is remembered per
