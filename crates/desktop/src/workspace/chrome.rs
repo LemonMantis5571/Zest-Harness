@@ -801,11 +801,7 @@ impl Workspace {
                     "Chat actions",
                     cx.listener(|ws, ev: &ClickEvent, _, cx| {
                         ws.delete_confirm = None;
-                        ws.popover = match ws.popover {
-                            Some(ComposerPopover::ChatMenu(_)) => None,
-                            _ => Some(ComposerPopover::ChatMenu(ev.position())),
-                        };
-                        cx.notify();
+                        ws.toggle_popover(ComposerPopover::ChatMenu(ev.position()), cx);
                     }),
                 )
                 .when(menu_open, |d| {

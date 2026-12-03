@@ -13,13 +13,16 @@ use unicode_segmentation::UnicodeSegmentation;
 const MESSAGE_HINT: &str = "Ask about this project — / for commands, @ for files, paste or attach";
 const CARET_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 const MAX_PROMPT_HISTORY: usize = 50;
+const MAX_UNDO_STEPS: usize = 100;
 
 actions!(
     zest_spike,
     [
-        Send, SendSteer, Newline, Backspace, Delete, Left, Right, Up, Down, SelectLeft, SelectRight, SelectUp,
-        SelectDown, SelectAll, Home, End, CopySel, CutSel, PasteSel, Stop, ShowCharacterPalette,
-        Quit,
+        Send, SendSteer, Newline, Backspace, Delete, DeleteWordBack, DeleteWordForward,
+        Left, Right, WordLeft, WordRight, Up, Down,
+        SelectLeft, SelectRight, SelectWordLeft, SelectWordRight, SelectUp, SelectDown,
+        SelectAll, Home, End, CopySel, CutSel, PasteSel, UndoEdit, RedoEdit, TabComplete,
+        Stop, ShowCharacterPalette, Quit,
     ]
 );
 
@@ -29,24 +32,47 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-enter", SendSteer, Some("Composer")),
         KeyBinding::new("cmd-enter", SendSteer, Some("Composer")),
         KeyBinding::new("shift-enter", Newline, Some("Composer")),
+        KeyBinding::new("tab", TabComplete, Some("Composer")),
         KeyBinding::new("backspace", Backspace, Some("Composer")),
         KeyBinding::new("delete", Delete, Some("Composer")),
+        KeyBinding::new("ctrl-backspace", DeleteWordBack, Some("Composer")),
+        KeyBinding::new("alt-backspace", DeleteWordBack, Some("Composer")),
+        KeyBinding::new("ctrl-delete", DeleteWordForward, Some("Composer")),
+        KeyBinding::new("alt-delete", DeleteWordForward, Some("Composer")),
         KeyBinding::new("left", Left, Some("Composer")),
         KeyBinding::new("right", Right, Some("Composer")),
+        KeyBinding::new("ctrl-left", WordLeft, Some("Composer")),
+        KeyBinding::new("alt-left", WordLeft, Some("Composer")),
+        KeyBinding::new("ctrl-right", WordRight, Some("Composer")),
+        KeyBinding::new("alt-right", WordRight, Some("Composer")),
         KeyBinding::new("up", Up, Some("Composer")),
         KeyBinding::new("down", Down, Some("Composer")),
         KeyBinding::new("shift-left", SelectLeft, Some("Composer")),
         KeyBinding::new("shift-right", SelectRight, Some("Composer")),
+        KeyBinding::new("ctrl-shift-left", SelectWordLeft, Some("Composer")),
+        KeyBinding::new("alt-shift-left", SelectWordLeft, Some("Composer")),
+        KeyBinding::new("ctrl-shift-right", SelectWordRight, Some("Composer")),
+        KeyBinding::new("alt-shift-right", SelectWordRight, Some("Composer")),
         KeyBinding::new("shift-up", SelectUp, Some("Composer")),
         KeyBinding::new("shift-down", SelectDown, Some("Composer")),
         KeyBinding::new("ctrl-a", SelectAll, Some("Composer")),
+        KeyBinding::new("cmd-a", SelectAll, Some("Composer")),
         KeyBinding::new("home", Home, Some("Composer")),
         KeyBinding::new("end", End, Some("Composer")),
         KeyBinding::new("ctrl-c", CopySel, Some("Composer")),
+        KeyBinding::new("cmd-c", CopySel, Some("Composer")),
         KeyBinding::new("ctrl-x", CutSel, Some("Composer")),
+        KeyBinding::new("cmd-x", CutSel, Some("Composer")),
         KeyBinding::new("ctrl-v", PasteSel, Some("Composer")),
+        KeyBinding::new("cmd-v", PasteSel, Some("Composer")),
+        KeyBinding::new("ctrl-z", UndoEdit, Some("Composer")),
+        KeyBinding::new("cmd-z", UndoEdit, Some("Composer")),
+        KeyBinding::new("ctrl-y", RedoEdit, Some("Composer")),
+        KeyBinding::new("ctrl-shift-z", RedoEdit, Some("Composer")),
+        KeyBinding::new("cmd-shift-z", RedoEdit, Some("Composer")),
         KeyBinding::new("escape", Stop, Some("Composer")),
         KeyBinding::new("ctrl-c", CopySel, Some("Chat")),
+        KeyBinding::new("cmd-c", CopySel, Some("Chat")),
         KeyBinding::new("ctrl-.", ShowCharacterPalette, Some("Composer")),
     ]);
 }
@@ -64,12 +90,20 @@ pub enum ComposerEvent {
     Stop,
     /// Up (-1) or Down (+1) in a field that drives a list (`list_nav`).
     Navigate(i32),
+    /// Up (-1) or Down (+1) in an active slash/mention autocomplete popup.
+    PopupNav(i32),
+    /// Enter or Tab while an autocomplete popup is open.
+    PopupAccept,
+    /// Escape while an autocomplete popup is open.
+    PopupDismiss,
 }
 
 pub struct Composer {
     pub multiline_field: bool,
     /// Up and Down move a selection in a list (emitting `Navigate`) instead of the caret.
     pub list_nav: bool,
+    /// Set by the owner when a `/` or `@` autocomplete popup is visible so Up/Down/Tab/Enter/Esc drive it.
+    pub popup_active: bool,
     pub placeholder: &'static str,
     pub has_files: bool,
     pub focus: FocusHandle,
@@ -88,6 +122,8 @@ pub struct Composer {
     pub history: Vec<String>,
     history_cursor: Option<usize>,
     history_draft: String,
+    undo_stack: Vec<(String, Range<usize>)>,
+    redo_stack: Vec<(String, Range<usize>)>,
     /// Trace of what the platform asked of the input handler, for the IME report.
     pub trace: Vec<String>,
 }
@@ -99,6 +135,7 @@ impl Composer {
         Self {
             multiline_field: false,
             list_nav: false,
+            popup_active: false,
             has_files: false,
             placeholder: MESSAGE_HINT,
             focus: cx.focus_handle(),
@@ -116,8 +153,53 @@ impl Composer {
             history: vec![],
             history_cursor: None,
             history_draft: String::new(),
+            undo_stack: vec![],
+            redo_stack: vec![],
             trace: vec![],
         }
+    }
+
+    fn push_undo_snapshot(&mut self) {
+        let state = (self.text.clone(), self.sel.clone());
+        if self.undo_stack.last().is_some_and(|prev| prev.0 == state.0) {
+            return;
+        }
+        self.undo_stack.push(state);
+        if self.undo_stack.len() > MAX_UNDO_STEPS {
+            let excess = self.undo_stack.len() - MAX_UNDO_STEPS;
+            self.undo_stack.drain(..excess);
+        }
+        self.redo_stack.clear();
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some((prev_text, prev_sel)) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push((self.text.clone(), self.sel.clone()));
+        self.text = prev_text;
+        let len = self.text.len();
+        self.sel = prev_sel.start.min(len)..prev_sel.end.min(len);
+        self.reversed = false;
+        self.marked = None;
+        self.history_cursor = None;
+        self.reset_caret_blink();
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some((next_text, next_sel)) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push((self.text.clone(), self.sel.clone()));
+        self.text = next_text;
+        let len = self.text.len();
+        self.sel = next_sel.start.min(len)..next_sel.end.min(len);
+        self.reversed = false;
+        self.marked = None;
+        self.history_cursor = None;
+        self.reset_caret_blink();
+        true
     }
 
     /// Appends a prompt to the in-memory recall history, deduplicating consecutive repeats.
@@ -287,6 +369,140 @@ impl Composer {
         self.text.grapheme_indices(true).find_map(|(ix, _)| (ix > i).then_some(ix)).unwrap_or(self.text.len())
     }
 
+    fn is_word_char(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+
+    /// Moves one word left from byte offset `i`, stopping cleanly at newlines and word/punctuation transitions.
+    pub fn prev_word(&self, i: usize) -> usize {
+        let mut at = i.min(self.text.len());
+        while at > 0 && !self.text.is_char_boundary(at) {
+            at -= 1;
+        }
+        if at == 0 {
+            return 0;
+        }
+        let before = &self.text[..at];
+        let mut iter = before.char_indices().rev().peekable();
+        // If immediately after a newline, cross only that newline.
+        if let Some(&(idx, '\n')) = iter.peek() {
+            return idx;
+        }
+        // Skip horizontal whitespace.
+        while let Some(&(_, ch)) = iter.peek() {
+            if ch == '\n' || !ch.is_whitespace() {
+                break;
+            }
+            iter.next();
+        }
+        let Some((last_idx, first_non_ws)) = iter.peek().copied() else {
+            return 0;
+        };
+        if first_non_ws == '\n' {
+            return last_idx + 1;
+        }
+        let target_word = Self::is_word_char(first_non_ws);
+        let mut start = last_idx;
+        while let Some((idx, ch)) = iter.next() {
+            if ch == '\n' || ch.is_whitespace() || Self::is_word_char(ch) != target_word {
+                break;
+            }
+            start = idx;
+        }
+        start
+    }
+
+    /// Moves one word right from byte offset `i`, stopping cleanly at newlines and word/punctuation transitions.
+    pub fn next_word(&self, i: usize) -> usize {
+        let mut at = i.min(self.text.len());
+        while at < self.text.len() && !self.text.is_char_boundary(at) {
+            at += 1;
+        }
+        if at >= self.text.len() {
+            return self.text.len();
+        }
+        let after = &self.text[at..];
+        let mut iter = after.char_indices().peekable();
+        if let Some(&(_, '\n')) = iter.peek() {
+            return at + 1;
+        }
+        // Skip leading horizontal whitespace.
+        while let Some(&(_, ch)) = iter.peek() {
+            if ch == '\n' || !ch.is_whitespace() {
+                break;
+            }
+            iter.next();
+        }
+        let Some((rel, first_non_ws)) = iter.peek().copied() else {
+            return self.text.len();
+        };
+        if first_non_ws == '\n' {
+            return at + rel;
+        }
+        let target_word = Self::is_word_char(first_non_ws);
+        let mut end = at + rel;
+        for (idx, ch) in iter {
+            if ch == '\n' || ch.is_whitespace() || Self::is_word_char(ch) != target_word {
+                break;
+            }
+            end = at + idx + ch.len_utf8();
+        }
+        end
+    }
+
+    /// Selects the word (or contiguous non-whitespace run) surrounding byte offset `i` for double-click.
+    pub fn word_range_at(&self, i: usize) -> Range<usize> {
+        let len = self.text.len();
+        if len == 0 {
+            return 0..0;
+        }
+        let mut at = i.min(len);
+        while at > 0 && !self.text.is_char_boundary(at) {
+            at -= 1;
+        }
+        if at == len {
+            at = self.prev(len);
+        }
+        let Some(ch) = self.text[at..].chars().next() else {
+            return at..at;
+        };
+        let kind = if ch == '\n' {
+            return at..at + 1;
+        } else if ch.is_whitespace() {
+            0u8
+        } else if Self::is_word_char(ch) {
+            1u8
+        } else {
+            2u8
+        };
+        let matches_kind = |c: char| -> bool {
+            if c == '\n' {
+                return false;
+            }
+            match kind {
+                0 => c.is_whitespace(),
+                1 => Self::is_word_char(c),
+                _ => !c.is_whitespace() && !Self::is_word_char(c),
+            }
+        };
+        let mut start = at;
+        for (idx, c) in self.text[..at].char_indices().rev() {
+            if !matches_kind(c) {
+                break;
+            }
+            start = idx;
+        }
+        let mut end = at + ch.len_utf8();
+        for (idx, c) in self.text[end..].char_indices() {
+            if !matches_kind(c) {
+                break;
+            }
+            end += c.len_utf8();
+            let _ = idx;
+        }
+        start..end
+    }
+
     /// One visual line up/down using the laid-out text.
     fn vertical(&self, i: usize, dir: f32) -> usize {
         let (Some(l), true) = (self.layout.as_ref(), self.layout.is_some()) else { return i };
@@ -323,6 +539,10 @@ impl Composer {
         if self.marked.is_some() {
             return;
         }
+        if self.popup_active {
+            cx.emit(ComposerEvent::PopupAccept);
+            return;
+        }
         if self.multiline_field {
             self.insert("\n", window, cx);
             return;
@@ -333,6 +553,8 @@ impl Composer {
         }
         let images = std::mem::take(&mut self.images);
         self.push_history(&text);
+        self.undo_stack.clear();
+        self.redo_stack.clear();
         cx.emit(ComposerEvent::Send { text, images });
         self.text.clear();
         self.sel = 0..0;
@@ -351,12 +573,22 @@ impl Composer {
         }
         let images = std::mem::take(&mut self.images);
         self.push_history(&text);
+        self.undo_stack.clear();
+        self.redo_stack.clear();
         cx.emit(ComposerEvent::Steer { text, images });
         self.text.clear();
         self.sel = 0..0;
         self.reset_caret_blink();
         window.notify_text_input_changed(&self.focus);
         cx.notify();
+    }
+
+    fn tab_complete(&mut self, _: &TabComplete, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.popup_active {
+            cx.emit(ComposerEvent::PopupAccept);
+        } else {
+            cx.propagate();
+        }
     }
 
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
@@ -379,6 +611,22 @@ impl Composer {
         self.insert("", window, cx);
     }
 
+    fn delete_word_back(&mut self, _: &DeleteWordBack, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sel.is_empty() {
+            let p = self.prev_word(self.cursor());
+            self.select_to(p, window, cx);
+        }
+        self.insert("", window, cx);
+    }
+
+    fn delete_word_forward(&mut self, _: &DeleteWordForward, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sel.is_empty() {
+            let n = self.next_word(self.cursor());
+            self.select_to(n, window, cx);
+        }
+        self.insert("", window, cx);
+    }
+
     fn left(&mut self, _: &Left, w: &mut Window, cx: &mut Context<Self>) {
         let t = if self.sel.is_empty() { self.prev(self.cursor()) } else { self.sel.start };
         self.move_to(t, w, cx);
@@ -387,7 +635,19 @@ impl Composer {
         let t = if self.sel.is_empty() { self.next(self.sel.end) } else { self.sel.end };
         self.move_to(t, w, cx);
     }
+    fn word_left(&mut self, _: &WordLeft, w: &mut Window, cx: &mut Context<Self>) {
+        let t = self.prev_word(self.cursor());
+        self.move_to(t, w, cx);
+    }
+    fn word_right(&mut self, _: &WordRight, w: &mut Window, cx: &mut Context<Self>) {
+        let t = self.next_word(self.cursor());
+        self.move_to(t, w, cx);
+    }
     fn up(&mut self, _: &Up, w: &mut Window, cx: &mut Context<Self>) {
+        if self.popup_active {
+            cx.emit(ComposerEvent::PopupNav(-1));
+            return;
+        }
         if self.list_nav {
             cx.emit(ComposerEvent::Navigate(-1));
             return;
@@ -401,6 +661,10 @@ impl Composer {
         self.move_to(t, w, cx);
     }
     fn down(&mut self, _: &Down, w: &mut Window, cx: &mut Context<Self>) {
+        if self.popup_active {
+            cx.emit(ComposerEvent::PopupNav(1));
+            return;
+        }
         if self.list_nav {
             cx.emit(ComposerEvent::Navigate(1));
             return;
@@ -420,6 +684,26 @@ impl Composer {
     fn select_right(&mut self, _: &SelectRight, w: &mut Window, cx: &mut Context<Self>) {
         let t = self.next(self.cursor());
         self.select_to(t, w, cx);
+    }
+    fn select_word_left(&mut self, _: &SelectWordLeft, w: &mut Window, cx: &mut Context<Self>) {
+        let t = self.prev_word(self.cursor());
+        self.select_to(t, w, cx);
+    }
+    fn select_word_right(&mut self, _: &SelectWordRight, w: &mut Window, cx: &mut Context<Self>) {
+        let t = self.next_word(self.cursor());
+        self.select_to(t, w, cx);
+    }
+    fn undo_edit(&mut self, _: &UndoEdit, w: &mut Window, cx: &mut Context<Self>) {
+        if self.undo() {
+            w.notify_text_input_changed(&self.focus);
+            cx.notify();
+        }
+    }
+    fn redo_edit(&mut self, _: &RedoEdit, w: &mut Window, cx: &mut Context<Self>) {
+        if self.redo() {
+            w.notify_text_input_changed(&self.focus);
+            cx.notify();
+        }
     }
     fn select_up(&mut self, _: &SelectUp, w: &mut Window, cx: &mut Context<Self>) {
         let t = self.vertical(self.cursor(), -1.);
@@ -487,7 +771,11 @@ impl Composer {
         w.show_character_palette();
     }
     fn stop(&mut self, _: &Stop, _w: &mut Window, cx: &mut Context<Self>) {
-        cx.emit(ComposerEvent::Stop);
+        if self.popup_active {
+            cx.emit(ComposerEvent::PopupDismiss);
+        } else {
+            cx.emit(ComposerEvent::Stop);
+        }
     }
 
     fn index_at(&self, p: Point<Pixels>) -> usize {
@@ -570,6 +858,7 @@ impl EntityInputHandler for Composer {
         if !new.is_empty() && new.chars().any(|c| !c.is_ascii() || c.is_control()) {
             self.trace.push(format!("commit {new:?} over {r:?}"));
         }
+        self.push_undo_snapshot();
         self.text.replace_range(r.clone(), new);
         let end = r.start + new.len();
         self.sel = end..end;
@@ -878,15 +1167,22 @@ impl Render for Composer {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::do_send))
             .on_action(cx.listener(Self::do_steer))
+            .on_action(cx.listener(Self::tab_complete))
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
+            .on_action(cx.listener(Self::delete_word_back))
+            .on_action(cx.listener(Self::delete_word_forward))
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::word_right))
             .on_action(cx.listener(Self::up))
             .on_action(cx.listener(Self::down))
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
             .on_action(cx.listener(Self::select_up))
             .on_action(cx.listener(Self::select_down))
             .on_action(cx.listener(Self::select_all))
@@ -895,6 +1191,8 @@ impl Render for Composer {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::undo_edit))
+            .on_action(cx.listener(Self::redo_edit))
             .on_action(cx.listener(Self::palette))
             .on_action(cx.listener(Self::stop))
             .flex()
@@ -910,8 +1208,9 @@ impl Render for Composer {
                     .border_color(if focused { rgb(crate::theme::primary()) } else { rgb(crate::theme::border()) })
             })
             .when(!thumbs.is_empty(), |d| {
-                d.child(div().flex().flex_row().gap_2().children(thumbs.into_iter().map(|im| {
+                d.child(div().flex().flex_wrap().flex_row().gap_2().children(thumbs.into_iter().enumerate().map(|(idx, im)| {
                     div()
+                        .relative()
                         .flex()
                         .flex_col()
                         .items_center()
@@ -919,6 +1218,32 @@ impl Render for Composer {
                         .text_size(px(11.))
                         .text_color(rgb(muted()))
                         .child(img(im.clone()).size(px(56.)).rounded_md().object_fit(ObjectFit::Cover))
+                        .child(
+                            div()
+                                .id(("remove-pasted-image", idx))
+                                .role(Role::Button)
+                                .aria_label("Remove pasted image")
+                                .cursor_pointer()
+                                .absolute()
+                                .top(px(-4.))
+                                .right(px(-4.))
+                                .size(px(18.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(rgb(crate::theme::border()))
+                                .bg(rgb(crate::theme::popover()))
+                                .hover(|s| s.bg(rgb(crate::theme::destructive())).text_color(rgb(crate::theme::ON_PRIMARY)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(crate::theme::icon(crate::theme::Icon::X, 10.))
+                                .on_click(cx.listener(move |c, _, _, cx| {
+                                    if idx < c.images.len() {
+                                        c.images.remove(idx);
+                                        cx.notify();
+                                    }
+                                })),
+                        )
                         .child(format!("{:?} {}KB", im.format, im.bytes().len() / 1024))
                 })))
             })
@@ -938,9 +1263,27 @@ impl Render for Composer {
                         move |e: &MouseDownEvent, w, cx| {
                             this.update(cx, |c, cx| {
                                 w.focus(&c.focus, cx);
-                                c.dragging = true;
                                 let i = c.index_at(e.position);
-                                if e.modifiers.shift { c.select_to(i, w, cx) } else { c.move_to(i, w, cx) }
+                                if e.click_count >= 3 {
+                                    c.dragging = false;
+                                    let s = c.line_start(i);
+                                    let end = c.line_end(i);
+                                    c.sel = s..end;
+                                    c.reversed = false;
+                                    c.reset_caret_blink();
+                                    w.notify_text_selection_changed(&c.focus);
+                                    cx.notify();
+                                } else if e.click_count == 2 {
+                                    c.dragging = false;
+                                    c.sel = c.word_range_at(i);
+                                    c.reversed = false;
+                                    c.reset_caret_blink();
+                                    w.notify_text_selection_changed(&c.focus);
+                                    cx.notify();
+                                } else {
+                                    c.dragging = true;
+                                    if e.modifiers.shift { c.select_to(i, w, cx) } else { c.move_to(i, w, cx) }
+                                }
                             });
                         }
                     })
@@ -1085,6 +1428,38 @@ mod tests {
                 assert!(c.recall_history_down());
                 assert_eq!(c.text, "");
                 assert!(!c.recall_history_down());
+            });
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn word_navigation_selection_and_undo_redo_work() {
+        use super::Composer;
+        use gpui::{AppContext, EntityInputHandler, TestAppContext, px, size};
+
+        let mut app = TestAppContext::single();
+        let window = app.open_window(size(px(400.), px(200.)), |_, cx| Composer::new(cx));
+        let composer = window.root(&mut app).unwrap();
+
+        app.update_window(window.into(), |_, w, cx| {
+            composer.update(cx, |c, cx| {
+                c.replace_text_in_range(None, "hello_world foo-bar", w, cx);
+                assert_eq!(c.text, "hello_world foo-bar");
+                assert_eq!(c.prev_word(c.text.len()), 16); // before "bar"
+                assert_eq!(c.prev_word(16), 15); // before "-"
+                assert_eq!(c.prev_word(15), 12); // before "foo"
+                assert_eq!(c.prev_word(12), 0); // before "hello_world"
+                assert_eq!(c.next_word(0), 11); // after "hello_world"
+                assert_eq!(c.next_word(11), 15); // after "foo"
+                assert_eq!(c.word_range_at(3), 0..11); // "hello_world"
+
+                c.replace_text_in_range(None, " baz", w, cx);
+                assert_eq!(c.text, "hello_world foo-bar baz");
+                assert!(c.undo());
+                assert_eq!(c.text, "hello_world foo-bar");
+                assert!(c.redo());
+                assert_eq!(c.text, "hello_world foo-bar baz");
             });
         })
         .unwrap();

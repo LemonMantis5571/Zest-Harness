@@ -38,8 +38,7 @@ verify:
   linked pull request number when one is known. **Hide branch bar** hides it
   until the counts change. Its counts come from
   `zest_core::workspace_changes::diff_stats` (`git diff --numstat` since the
-  chat's start commit). The strip is not a link; open Workbench > Changes for
-  the diff.
+  chat's start commit). Clicking the branch strip opens Workbench > Changes.
 - The counts refresh when a chat view opens and when each of its turns ends.
   Nothing polls in the background.
 - **Workbench > Changes** (the header's Workbench button opens on it) reads the

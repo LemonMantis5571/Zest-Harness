@@ -57,6 +57,24 @@ pub fn icon_button_xs(
     sized_icon_button(id, glyph, label, 24., 12., click)
 }
 
+struct TooltipLabel(SharedString);
+
+impl Render for TooltipLabel {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(theme::border()))
+            .bg(rgb(theme::popover()))
+            .shadow_md()
+            .text_size(px(11.5))
+            .text_color(rgb(theme::foreground()))
+            .child(self.0.clone())
+    }
+}
+
 fn sized_icon_button(
     id: impl Into<ElementId>,
     glyph: Icon,
@@ -66,12 +84,18 @@ fn sized_icon_button(
     click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let id = id.into();
+    let label = label.into();
+    let tip = label.clone();
     let group = SharedString::from(format!("icon-button-{id:?}"));
     div()
         .id(id)
         .group(group.clone())
         .role(Role::Button)
-        .aria_label(label.into())
+        .aria_label(label)
+        .tooltip(move |_window, cx| {
+            let tip = tip.clone();
+            cx.new(move |_| TooltipLabel(tip)).into()
+        })
         .tab_index(0)
         .cursor_pointer()
         .size(px(side))
