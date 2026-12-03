@@ -176,14 +176,31 @@ impl Workspace {
             );
         }
         let checking = self.workspace_check.as_deref() == Some("Checking…");
+        body = body.child(ui::section_title("Project actions & checks"));
+        if !self.project.demo && !self.project_actions.is_empty() {
+            body = body.child(ui::hint(
+                "Detected from Cargo.toml, package.json, pyproject.toml, go.mod, or .zest/actions.toml. Actions run as background jobs with live logs and Stop controls.",
+            ));
+            let mut action_row = div().flex().flex_wrap().gap_2();
+            for (index, action) in self.project_actions.iter().enumerate() {
+                let action_clone = action.clone();
+                action_row = action_row.child(ui::button(
+                    SharedString::from(format!("activity-action-{index}")),
+                    Variant::Outline,
+                    Some(Icon::Play),
+                    action.name.clone(),
+                    cx.listener(move |ws, _, _, cx| ws.run_project_action(action_clone.clone(), cx)),
+                ));
+            }
+            body = body.child(action_row);
+        }
         body = body
-            .child(ui::section_title("Workspace check"))
-            .child(ui::hint("Looks for whitespace problems (trailing spaces, conflict markers) in uncommitted changes with git diff --check."))
+            .child(ui::hint("Quick whitespace & conflict-marker check (git diff --check HEAD):"))
             .child(ui::button(
                 "workspace-check",
                 Variant::Outline,
                 Some(if checking { Icon::LoaderCircle } else { Icon::RefreshCw }),
-                if checking { "Checking…" } else { "Run check" },
+                if checking { "Checking…" } else { "Run git whitespace check" },
                 cx.listener(|ws, _, _, cx| ws.run_workspace_check(cx)),
             ));
         if let Some(result) = &self.workspace_check {

@@ -52,23 +52,48 @@ pub(super) fn delegation_alerts(
 }
 
 impl Workspace {
-    /// Starts listening for job completions owned by this project.
+    /// Starts listening for job events owned by this project (live Jobs panel updates + completion toasts).
     pub(super) fn watch_jobs(&mut self, cx: &mut Context<Self>) {
         let mut events = self.project.jobs.subscribe();
         let root = self.project.path.to_string_lossy().to_string();
         cx.spawn(async move |this, cx| {
             loop {
-                let job = match events.recv().await {
-                    Ok(JobEvent::Completed(job)) => job,
-                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                match events.recv().await {
+                    Ok(JobEvent::Completed(job)) => {
+                        if job.owner_root.as_deref().is_some_and(|owner| owner != root) {
+                            continue;
+                        }
+                        let alert = job_alert(&job);
+                        let res = this.update(cx, |ws, cx| {
+                            if let Some((kind, message)) = alert {
+                                ws.toast(kind, message, cx);
+                            }
+                            if ws.panel == Panel::Jobs {
+                                cx.notify();
+                            }
+                        });
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(JobEvent::Started(_) | JobEvent::Changed(_) | JobEvent::Output { .. }) => {
+                        let res = this.update(cx, |ws, cx| {
+                            if ws.panel == Panel::Jobs {
+                                cx.notify();
+                            }
+                        });
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let _ = this.update(cx, |ws, cx| {
+                            if ws.panel == Panel::Jobs {
+                                cx.notify();
+                            }
+                        });
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                };
-                if job.owner_root.as_deref().is_some_and(|owner| owner != root) {
-                    continue;
-                }
-                let Some((kind, message)) = job_alert(&job) else { continue };
-                if this.update(cx, |ws, cx| ws.toast(kind, message, cx)).is_err() {
-                    break;
                 }
             }
         })

@@ -56,11 +56,14 @@ verify:
   killed and its output returned as the error.
 - `job_list`, `job_output` (offset, optional wait up to 30 s), and `job_kill`
   (Exec risk) only see jobs owned by the calling chat's thread id.
-- The desktop's Workbench **Jobs** tab lists the active chat's jobs (kind,
-  status, label) as of when the tab opened. It cannot read a job's output or
-  stop it; the agent's job tools can. A job that ends shows a toast (failures
-  stay until dismissed). The desktop does not inject a notice into the owning
-  chat; the agent sees the ending only through `job_list` or `job_output`.
+- The desktop's Workbench **Jobs** tab lists the active chat's jobs with status
+  indicators, live streaming stdout/stderr output (`JobRegistry::read_sync`,
+  refreshed live via `JobEvent` in `watch_jobs`), Copy logs, and a **Stop**
+  button (`JobRegistry::kill`) for running jobs, plus quick-run buttons for
+  auto-detected and `.zest/actions.toml` project actions
+  (`discover_project_actions`). A job that ends shows a toast (failures stay
+  until dismissed). The desktop does not inject a notice into the owning chat;
+  the agent sees the ending only through `job_list` or `job_output`.
 - `[tools.bash] enabled = false` removes `bash` but keeps the job tools.
 
 ## How it works
