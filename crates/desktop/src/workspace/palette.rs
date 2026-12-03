@@ -152,6 +152,7 @@ impl Workspace {
         let events = cx.subscribe_in(&input, window, |ws, _, ev: &ComposerEvent, window, cx| match ev {
             ComposerEvent::Send { .. } | ComposerEvent::Steer { .. } => ws.run_palette_selection(window, cx),
             ComposerEvent::Stop => ws.toggle_palette(window, cx),
+            ComposerEvent::PasteFiles(_) => {}
             ComposerEvent::Navigate(step) => {
                 let count = ws.palette_items(cx).len();
                 if let Some(palette) = ws.palette.as_mut().filter(|_| count > 0) {

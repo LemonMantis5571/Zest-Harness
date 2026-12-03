@@ -194,6 +194,8 @@ struct Root {
     checkout_branch: Option<String>,
     /// The counts the user dismissed the branch strip at; it returns when they change.
     strip_hidden: Option<zest_core::workspace_changes::GitDiffStats>,
+    /// Cached project-relative `(path, is_dir)` entries for `@file` / `@folder` autocomplete.
+    mention_paths: std::sync::Arc<Vec<(String, bool)>>,
 }
 
 fn pct(v: &mut Vec<u64>, p: f64) -> f64 {
@@ -271,7 +273,7 @@ impl Root {
         cx.subscribe(&side_input, |this, _, ev: &ComposerEvent, cx| match ev {
             ComposerEvent::Send { text, .. } | ComposerEvent::Steer { text, .. } => this.ask_side(text, cx),
             ComposerEvent::Stop => this.side.cancel_current(),
-            ComposerEvent::Navigate(_) => {}
+            ComposerEvent::Navigate(_) | ComposerEvent::PasteFiles(_) => {}
         }).detach();
         cx.subscribe(&decision_input, |this, _, ev: &ComposerEvent, cx| {
             if let ComposerEvent::Send { text, .. } | ComposerEvent::Steer { text, .. } = ev {
@@ -293,6 +295,11 @@ impl Root {
                     this.steer_native(text, images, cx);
                 } else {
                     this.send(text.clone(), images.len(), cx);
+                }
+            }
+            ComposerEvent::PasteFiles(paths) => {
+                if this.native.is_some() {
+                    this.attach_paths(paths.clone(), cx);
                 }
             }
             ComposerEvent::Stop => this.stop(cx),
@@ -361,6 +368,7 @@ impl Root {
             git_stats: None,
             checkout_branch: None,
             strip_hidden: None,
+            mention_paths: std::sync::Arc::new(Vec::new()),
         }
     }
 
@@ -1253,6 +1261,7 @@ impl Render for Root {
                         .when(self.side.open, |d| d.child(self.render_side(cx)))
                         .children(self.branch_strip(cx))
                         .children(self.slash_popup(cx))
+                        .children(self.mention_popup(cx))
                         .child(
                             div()
                                 .rounded(px(14.4))

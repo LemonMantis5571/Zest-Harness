@@ -17,7 +17,7 @@ verify:
 # Attachments
 
 ## Behavior
-- The composer's "+" button ("Attach files") opens the system file picker (multiple files, no type filters). Pasting image data into the composer attaches it as a thumbnail; pasted file paths are ignored.
+- The composer's "+" button ("Attach files") opens the system file picker (multiple files, no type filters). Pasting image data into the composer attaches it as a thumbnail, and pasting copied files from the OS file explorer (`ClipboardEntry::ExternalPaths`) attaches them through the same `attach_paths` pipeline.
 - Supported: images (`png`, `jpg`/`jpeg`, `gif`, `webp`), PDFs (text extraction only, no OCR), and any other UTF-8 text file. Text and PDF bodies are cut to 100,000 characters.
 - Limits: 8 MiB and 8,000 px per side per image; at most 8 images and 16 MiB of images per message. The picker applies the limits to each pick; the send checks the count and total across picked and pasted images and refuses the message with "A message can include up to 8 images totaling 16 MiB", keeping the draft.
 - A file that cannot be read (binary, invalid UTF-8, over a limit) is not added; the notice card above the composer names it and the reason. The desktop app does not keep error chips or tell the model about failed files.
@@ -28,7 +28,7 @@ verify:
 - Question answers never take the composer's attachments, and `/btw` side questions leave them in the composer.
 
 ## How it works
-- Pick: `native_view.rs` `pick_files` -> `cx.prompt_for_paths` -> `attachments::prepare_paths` on the background executor -> `prepare_one` (`prepare_pdf` via `pdf_inspector`, `prepare_image_path`, or `read_text_file`). `prepare_paths` applies the batch limits (`refuse_over_budget`). Ready files become `ThreadInputAttachment`s in `Root::files` (`native::prepared`).
+- Pick & file paste: `native_view.rs` `pick_files` (via `cx.prompt_for_paths`) and `composer.rs` `paste` (`ClipboardEntry::ExternalPaths` -> `ComposerEvent::PasteFiles`) both route to `native_view.rs` `attach_paths` -> `attachments::prepare_paths` on the background executor -> `prepare_one` (`prepare_pdf` via `pdf_inspector`, `prepare_image_path`, or `read_text_file`). `prepare_paths` applies the batch limits (`refuse_over_budget`). Ready files become `ThreadInputAttachment`s in `Root::files` (`native::prepared`).
 - Paste: `composer.rs` `paste` keeps clipboard images on the composer; `ComposerEvent::Send` carries them. `native_view.rs` `accept_submission` turns each into an attachment with `attachments::prepare_image_bytes` (size, header dimensions via `image_dimensions`, media type normalisation, base64), then checks `MAX_IMAGES` and `MAX_TOTAL_IMAGE_BYTES` over every image in the message.
 - Queue and send: `native::Chat::enqueue` stores the attachments on the `ThreadInput`. `Chat::run` claims the input, converts the attachments back with `native::to_attachment`, and uses `format_display_message` (transcript text) and `build_user_content` (text block with `---\nAttached files:` sections, then base64 image blocks), sent with `Agent::send_blocks_cancellable`.
 

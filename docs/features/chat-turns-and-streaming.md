@@ -37,7 +37,7 @@ verify:
 # Chat turns and streaming
 
 ## Behavior
-- Enter sends (Shift+Enter is a newline; Enter during IME composition is ignored). An empty draft with no image and no attached file does not send. A message whose content is empty after attachments are read fails the turn with "Message has no usable content".
+- Enter sends (Shift+Enter is a newline; Enter during IME composition is ignored). An empty draft with no image and no attached file does not send. A message whose content is empty after attachments are read fails the turn with "Message has no usable content". Typing `@` opens a fuzzy project file/folder mention autocomplete popup (`mention_popup`), and pressing `Up`/`Down` on an empty or history-browsing composer recalls prior sent prompts (seeded from the chat's saved user messages).
 - While a turn runs, the round Send button is Stop ("Stop response") and a "Working…" line shows above the composer ("Stopping…" after Stop). Esc in the composer also stops. The chat stays busy until the worker's final `End` event arrives.
 - Every message is first saved as a durable **followup** in the thread's `pending_inputs`. If the chat is idle and nothing is queued, it starts at once; otherwise it shows in "Queued (N)" above the composer, where each row can be edited ("Edit", saved with Enter), promoted to a live steer ("Steer" while a turn runs), or removed. Pressing `Ctrl+Enter` (`Cmd+Enter` on macOS) while a turn runs sends a live **steer** directly into `InputInbox` so Zest-loop agents inject it before the next step (unclaimed steers stay queued and run next).
 - If saving the message fails, the error shows in the notice card and the text and pasted images go back into the composer.
