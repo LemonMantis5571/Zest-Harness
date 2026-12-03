@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation;
 
-const MESSAGE_HINT: &str = "Ask about this project — / for commands, paste or attach files";
+const MESSAGE_HINT: &str = "Ask about this project — / for commands, @ for files, paste or attach";
 const CARET_BLINK_INTERVAL: Duration = Duration::from_millis(530);
+const MAX_PROMPT_HISTORY: usize = 50;
 
 actions!(
     zest_spike,
@@ -59,6 +60,7 @@ fn ime_log(msg: String) {
 pub enum ComposerEvent {
     Send { text: String, images: Vec<Arc<Image>> },
     Steer { text: String, images: Vec<Arc<Image>> },
+    PasteFiles(Vec<std::path::PathBuf>),
     Stop,
     /// Up (-1) or Down (+1) in a field that drives a list (`list_nav`).
     Navigate(i32),
@@ -82,6 +84,10 @@ pub struct Composer {
     caret_blink_epoch: u64,
     caret_blink_task: Option<Task<()>>,
     pub images: Vec<Arc<Image>>,
+    /// Recently sent prompts in chronological order for ArrowUp/ArrowDown recall.
+    pub history: Vec<String>,
+    history_cursor: Option<usize>,
+    history_draft: String,
     /// Trace of what the platform asked of the input handler, for the IME report.
     pub trace: Vec<String>,
 }
@@ -107,8 +113,83 @@ impl Composer {
             caret_blink_epoch: 0,
             caret_blink_task: None,
             images: vec![],
+            history: vec![],
+            history_cursor: None,
+            history_draft: String::new(),
             trace: vec![],
         }
+    }
+
+    /// Appends a prompt to the in-memory recall history, deduplicating consecutive repeats.
+    pub fn push_history(&mut self, text: &str) {
+        let trimmed = text.trim();
+        self.history_cursor = None;
+        self.history_draft.clear();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.history.last().is_some_and(|last| last == trimmed) {
+            return;
+        }
+        self.history.push(trimmed.to_string());
+        if self.history.len() > MAX_PROMPT_HISTORY {
+            let excess = self.history.len() - MAX_PROMPT_HISTORY;
+            self.history.drain(..excess);
+        }
+    }
+
+    /// Steps backward in prompt history when the caret is on the first line and the draft is
+    /// empty (or already browsing history). Returns `true` when the text changed.
+    pub fn recall_history_up(&mut self) -> bool {
+        if self.multiline_field || self.list_nav || self.history.is_empty() {
+            return false;
+        }
+        let cursor = self.cursor().min(self.text.len());
+        if self.text[..cursor].contains('\n') {
+            return false;
+        }
+        if !self.text.is_empty() && self.history_cursor.is_none() {
+            return false;
+        }
+        let next = match self.history_cursor {
+            None => {
+                self.history_draft = self.text.clone();
+                self.history.len() - 1
+            }
+            Some(idx) => idx.saturating_sub(1),
+        };
+        self.history_cursor = Some(next);
+        self.text = self.history[next].clone();
+        self.sel = self.text.len()..self.text.len();
+        self.reversed = false;
+        self.marked = None;
+        self.reset_caret_blink();
+        true
+    }
+
+    /// Steps forward in prompt history when browsing history and the caret is on the last line.
+    /// Restores the saved draft when stepping past the newest entry.
+    pub fn recall_history_down(&mut self) -> bool {
+        let Some(idx) = self.history_cursor else {
+            return false;
+        };
+        let cursor = self.cursor().min(self.text.len());
+        if self.text[cursor..].contains('\n') {
+            return false;
+        }
+        if idx + 1 < self.history.len() {
+            let next = idx + 1;
+            self.history_cursor = Some(next);
+            self.text = self.history[next].clone();
+        } else {
+            self.history_cursor = None;
+            self.text = std::mem::take(&mut self.history_draft);
+        }
+        self.sel = self.text.len()..self.text.len();
+        self.reversed = false;
+        self.marked = None;
+        self.reset_caret_blink();
+        true
     }
 
     /// Keeps the caret solid right after typing or cursor movement and restarts
@@ -251,6 +332,7 @@ impl Composer {
             return;
         }
         let images = std::mem::take(&mut self.images);
+        self.push_history(&text);
         cx.emit(ComposerEvent::Send { text, images });
         self.text.clear();
         self.sel = 0..0;
@@ -268,6 +350,7 @@ impl Composer {
             return;
         }
         let images = std::mem::take(&mut self.images);
+        self.push_history(&text);
         cx.emit(ComposerEvent::Steer { text, images });
         self.text.clear();
         self.sel = 0..0;
@@ -309,12 +392,22 @@ impl Composer {
             cx.emit(ComposerEvent::Navigate(-1));
             return;
         }
+        if self.recall_history_up() {
+            w.notify_text_input_changed(&self.focus);
+            cx.notify();
+            return;
+        }
         let t = self.vertical(self.cursor(), -1.);
         self.move_to(t, w, cx);
     }
     fn down(&mut self, _: &Down, w: &mut Window, cx: &mut Context<Self>) {
         if self.list_nav {
             cx.emit(ComposerEvent::Navigate(1));
+            return;
+        }
+        if self.recall_history_down() {
+            w.notify_text_input_changed(&self.focus);
+            cx.notify();
             return;
         }
         let t = self.vertical(self.cursor(), 1.);
@@ -378,7 +471,12 @@ impl Composer {
                     self.images.push(Arc::new(img.clone()));
                 }
                 ClipboardEntry::ExternalPaths(p) => {
-                    summary.push(format!("paths({})", p.paths().len()));
+                    if self.multiline_field { continue; }
+                    let paths = p.paths().to_vec();
+                    summary.push(format!("paths({})", paths.len()));
+                    if !paths.is_empty() {
+                        cx.emit(ComposerEvent::PasteFiles(paths));
+                    }
                 }
             }
         }
@@ -477,6 +575,8 @@ impl EntityInputHandler for Composer {
         self.sel = end..end;
         self.reversed = false;
         self.marked = None;
+        self.history_cursor = None;
+        self.history_draft.clear();
         self.reset_caret_blink();
         w.notify_text_input_changed(&self.focus);
         cx.notify();
@@ -505,6 +605,8 @@ impl EntityInputHandler for Composer {
             .map(|s| self.range_from_u16(&(start16 + s.start.min(len16)..start16 + s.end.min(len16))))
             .unwrap_or(r.start + new.len()..r.start + new.len());
         self.reversed = false;
+        self.history_cursor = None;
+        self.history_draft.clear();
         self.reset_caret_blink();
         w.notify_text_input_changed(&self.focus);
         cx.notify();
@@ -942,5 +1044,49 @@ mod tests {
         app.executor().advance_clock(CARET_BLINK_INTERVAL);
         app.run_until_parked();
         assert!(composer.read_with(&app, |c, _| c.caret_blink_on && c.caret_blink_task.is_none()));
+    }
+
+    #[::core::prelude::v1::test]
+    fn prompt_history_recalls_and_restores_draft() {
+        use super::Composer;
+        use gpui::{AppContext, TestAppContext, px, size};
+
+        let mut app = TestAppContext::single();
+        let window = app.open_window(size(px(400.), px(200.)), |_, cx| Composer::new(cx));
+        let composer = window.root(&mut app).unwrap();
+
+        app.update_window(window.into(), |_, _, cx| {
+            composer.update(cx, |c, _| {
+                c.push_history("first prompt");
+                c.push_history("first prompt"); // consecutive duplicate ignored
+                c.push_history("second prompt");
+                assert_eq!(c.history, vec!["first prompt", "second prompt"]);
+
+                // Non-empty draft should not be overwritten by Up until empty.
+                c.text = "in progress".into();
+                c.sel = 11..11;
+                assert!(!c.recall_history_up());
+                assert_eq!(c.text, "in progress");
+
+                // Empty composer steps backward through history and forward back to empty.
+                c.text.clear();
+                c.sel = 0..0;
+                assert!(c.recall_history_up());
+                assert_eq!(c.text, "second prompt");
+                assert!(c.recall_history_up());
+                assert_eq!(c.text, "first prompt");
+                // Clamps at oldest entry.
+                assert!(c.recall_history_up());
+                assert_eq!(c.text, "first prompt");
+
+                // Stepping down moves forward and restores the empty draft.
+                assert!(c.recall_history_down());
+                assert_eq!(c.text, "second prompt");
+                assert!(c.recall_history_down());
+                assert_eq!(c.text, "");
+                assert!(!c.recall_history_down());
+            });
+        })
+        .unwrap();
     }
 }

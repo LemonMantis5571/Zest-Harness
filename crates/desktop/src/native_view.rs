@@ -7,7 +7,61 @@ pub struct ChatChanged;
 
 #[cfg(test)]
 mod tests {
-    use super::{HashMap, StoredMessage, append_saved_rows, session_parts};
+    use super::{
+        HashMap, StoredMessage, active_at_mention, append_saved_rows, collect_workspace_paths,
+        filter_mention_paths, session_parts,
+    };
+
+    #[test]
+    fn active_at_mention_extracts_tokens_and_ignores_emails() {
+        assert_eq!(active_at_mention("@", 1), Some((0, "")));
+        assert_eq!(active_at_mention("@src/main", 9), Some((0, "src/main")));
+        assert_eq!(active_at_mention("check @crates/core/lib", 22), Some((6, "crates/core/lib")));
+        assert_eq!(active_at_mention("email user@example.com", 22), None);
+        assert_eq!(active_at_mention("done @src/main.rs now", 21), None);
+        assert_eq!(active_at_mention("check @src/main.rs now", 18), Some((6, "src/main.rs")));
+    }
+
+    #[test]
+    fn filter_mention_paths_ranks_filename_and_fuzzy_matches() {
+        let paths = vec![
+            ("README.md".into(), false),
+            ("crates".into(), true),
+            ("crates/desktop/src/main.rs".into(), false),
+            ("crates/desktop/src/composer.rs".into(), false),
+            ("crates/core/src/lib.rs".into(), false),
+        ];
+        // Empty query returns shallowest paths first.
+        let top = filter_mention_paths(&paths, "");
+        assert_eq!(top[0].0, "README.md");
+
+        // Filename prefix outranks path substring.
+        let main = filter_mention_paths(&paths, "main");
+        assert_eq!(main[0].0, "crates/desktop/src/main.rs");
+
+        // Fuzzy subsequence match finds nested files.
+        let fuzzy = filter_mention_paths(&paths, "cdsm");
+        assert_eq!(fuzzy[0].0, "crates/desktop/src/main.rs");
+    }
+
+    #[test]
+    fn collect_workspace_paths_skips_ignored_dirs() {
+        let dir = std::env::temp_dir().join(format!("zest-mention-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(dir.join(".git/objects")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+        std::fs::write(dir.join("node_modules/pkg/index.js"), "").unwrap();
+        std::fs::write(dir.join(".git/HEAD"), "").unwrap();
+
+        let paths = collect_workspace_paths(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(paths.iter().any(|(p, d)| p == "src" && *d));
+        assert!(paths.iter().any(|(p, d)| p == "src/lib.rs" && !*d));
+        assert!(!paths.iter().any(|(p, _)| p.contains("node_modules") || p.contains(".git")));
+    }
 
     #[test]
     fn session_line_splits_into_model_and_context() {
@@ -96,6 +150,119 @@ pub fn button(
         })
         .child(selected.unwrap_or(label))
         .on_click(click)
+}
+
+const MENTION_MAX_DEPTH: usize = 8;
+const MENTION_MAX_ENTRIES: usize = 4_000;
+const MENTION_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    ".next",
+    "dist",
+    "build",
+    ".zest",
+    ".venv",
+    "__pycache__",
+    ".cache",
+];
+
+fn collect_workspace_paths(root: &std::path::Path) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((root.to_path_buf(), String::new(), 0usize));
+
+    while let Some((dir, prefix, depth)) = queue.pop_front() {
+        if depth >= MENTION_MAX_DEPTH || out.len() >= MENTION_MAX_ENTRIES {
+            break;
+        }
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = read_dir.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            if out.len() >= MENTION_MAX_ENTRIES {
+                break;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let is_dir = ft.is_dir();
+            if is_dir && MENTION_SKIP_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            out.push((rel.clone(), is_dir));
+            if is_dir && depth + 1 < MENTION_MAX_DEPTH {
+                queue.push_back((entry.path(), rel, depth + 1));
+            }
+        }
+    }
+    out
+}
+
+/// Returns `(token_start_byte, query_without_at)` when the caret sits inside an `@mention`
+/// token at the start of the text or right after whitespace (ignoring email addresses).
+fn active_at_mention(text: &str, cursor: usize) -> Option<(usize, &str)> {
+    let mut end = cursor.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let before = &text[..end];
+    let token_start = before
+        .rfind(char::is_whitespace)
+        .map(|i| i + before[i..].chars().next().map_or(1, char::len_utf8))
+        .unwrap_or(0);
+    let token = &before[token_start..];
+    let query = token.strip_prefix('@')?;
+    Some((token_start, query))
+}
+
+fn fuzzy_subsequence(query: &str, haystack: &str) -> bool {
+    let mut hay = haystack.chars();
+    query.chars().all(|q| hay.by_ref().any(|h| h == q))
+}
+
+/// Filters and ranks workspace `(relative_path, is_dir)` entries for `@` autocomplete.
+fn filter_mention_paths<'a>(paths: &'a [(String, bool)], query: &str) -> Vec<&'a (String, bool)> {
+    let norm_query = query.replace('\\', "/").to_ascii_lowercase();
+    if norm_query.is_empty() {
+        let mut ranked: Vec<(usize, &str, &(String, bool))> = paths
+            .iter()
+            .map(|entry| (entry.0.matches('/').count(), entry.0.as_str(), entry))
+            .collect();
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        return ranked.into_iter().take(8).map(|(_, _, e)| e).collect();
+    }
+    let mut scored: Vec<(u8, usize, &str, &(String, bool))> = paths
+        .iter()
+        .filter_map(|entry| {
+            let lower = entry.0.to_ascii_lowercase();
+            let file_name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+            let rank = if file_name.starts_with(&norm_query) {
+                0
+            } else if lower.starts_with(&norm_query) {
+                1
+            } else if file_name.contains(&norm_query) {
+                2
+            } else if lower.contains(&norm_query) {
+                3
+            } else if fuzzy_subsequence(&norm_query, &lower) {
+                4
+            } else {
+                return None;
+            };
+            Some((rank, entry.0.len(), entry.0.as_str(), entry))
+        })
+        .collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(b.2)));
+    scored.into_iter().take(8).map(|(_, _, _, e)| e).collect()
 }
 
 /// Splits the session line ("provider · model · effort", or "provider · model · N% context ·
@@ -214,9 +381,26 @@ impl Root {
         };
         let mut view = Self::new(args, chat.bridge(), window.window_handle(), cx);
         view.session_label = chat.session_label();
+        let saved_prompts: Vec<String> = chat
+            .thread
+            .lock()
+            .unwrap()
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                StoredMessage::User { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        view.composer.update(cx, |c, _| {
+            for prompt in saved_prompts {
+                c.push_history(&prompt);
+            }
+        });
         view.native = Some(chat);
         view.restore_native();
         view.refresh_git_stats(cx);
+        view.refresh_mention_paths(cx);
         view
     }
 
@@ -633,17 +817,12 @@ impl Root {
         cx.notify();
     }
 
-    fn pick_files(&mut self, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Attach files".into()),
-        });
+    /// Prepares and attaches local file paths (from the file picker or Explorer copy-paste).
+    pub fn attach_paths(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
             let files = cx
                 .background_executor()
                 .spawn(async move { attachments::prepare_paths(&paths) })
@@ -662,6 +841,22 @@ impl Root {
                 });
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    fn pick_files(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach files".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let _ = this.update(cx, |root, cx| root.attach_paths(paths, cx));
         })
         .detach();
     }
@@ -1122,6 +1317,121 @@ impl Root {
                             .text_color(rgb(theme::faint()))
                             .child(kind_label),
                     ),
+            );
+        }
+        Some(list.into_any_element())
+    }
+
+    /// Indexes project-relative files and folders in the background for `@` mention autocomplete.
+    pub fn refresh_mention_paths(&mut self, cx: &mut Context<Self>) {
+        let Some(chat) = &self.native else { return };
+        let root_path = chat.project.path.clone();
+        cx.spawn(async move |this, cx| {
+            let paths = cx
+                .background_executor()
+                .spawn(async move { collect_workspace_paths(&root_path) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.mention_paths = Arc::new(paths);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Fuzzy `@file` / `@folder` autocomplete popup shown above the composer while typing `@...`.
+    pub fn mention_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::theme::{self, Icon, alpha};
+        self.native.as_ref()?;
+        let (text, cursor) = {
+            let c = self.composer.read(cx);
+            (c.text.clone(), c.cursor())
+        };
+        let (at_start, query) = active_at_mention(&text, cursor)?;
+        let matches = filter_mention_paths(&self.mention_paths, query);
+        if matches.is_empty() {
+            return None;
+        }
+        let replace_end = cursor.min(text.len());
+        let mut list = div()
+            .id("mention-menu")
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgb(theme::border()))
+            .bg(rgb(theme::popover()))
+            .shadow_lg()
+            .p_1()
+            .flex()
+            .flex_col()
+            .gap(px(2.));
+        for (i, (rel, is_dir)) in matches.into_iter().enumerate() {
+            let rel_owned = rel.clone();
+            let is_dir = *is_dir;
+            let display = if is_dir {
+                format!("{rel_owned}/")
+            } else {
+                rel_owned.clone()
+            };
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("mention-item-{i}")))
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(format!("Mention {display}")))
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .hover(|s| s.bg(alpha(theme::secondary(), 0.8)))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .on_click(cx.listener(move |root, _, window, cx| {
+                        let insertion = if is_dir {
+                            format!("@{rel_owned}/ ")
+                        } else {
+                            format!("@{rel_owned} ")
+                        };
+                        root.composer.update(cx, |c, cx| {
+                            if at_start <= replace_end
+                                && replace_end <= c.text.len()
+                                && c.text.is_char_boundary(at_start)
+                                && c.text.is_char_boundary(replace_end)
+                            {
+                                c.text.replace_range(at_start..replace_end, &insertion);
+                                let next = at_start + insertion.len();
+                                c.sel = next..next;
+                                c.reversed = false;
+                                c.marked = None;
+                                cx.notify();
+                            }
+                        });
+                        window.focus(&root.composer.read(cx).focus.clone(), cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        theme::icon(if is_dir { Icon::Folder } else { Icon::FileText }, 13.)
+                            .text_color(rgb(theme::muted_foreground())),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(MONO)
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::foreground()))
+                            .child(display),
+                    )
+                    .when(is_dir, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(10.))
+                                .text_color(rgb(theme::faint()))
+                                .child("folder"),
+                        )
+                    }),
             );
         }
         Some(list.into_any_element())
