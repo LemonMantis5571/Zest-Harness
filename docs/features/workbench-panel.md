@@ -38,8 +38,10 @@ verify:
   errors with "sensitive files are hidden from the workspace preview".
 - No path can leave the project: `..`, absolute, and prefix components are
   refused before canonicalizing, and the canonical path must stay under the root.
-- Jobs lists the active chat's background jobs as "<kind> · <status> ·
-  <label>", or "No background jobs for this chat.", with a Copy button.
+- Jobs lists the active chat's background jobs with status indicators, live
+  streaming output logs (`read_sync` refreshed on `JobEvent`), a Copy logs
+  button, a **Stop** button for running jobs, and quick-run buttons for
+  project actions.
 - Checkpoints lists the active chat's checkpoints newest first, each with
   **Fork** (opens a new chat from that point) and **Rewind** (restores this chat
   to that point after a confirmation; see [threads-and-history](threads-and-history.md)). **Compact
@@ -52,9 +54,10 @@ verify:
   [worktree-chats](worktree-chats.md).
 - Activity shows the session (provider, model and effort, with Working,
   Compacting or Ready), the chat's last 30 tool calls newest first (name, first
-  line of the summary, status), and **Run check**, which runs `git diff --check HEAD`
-  in the project and lists whitespace problems in staged and unstaged changes (or
-  says there are none, or why git could not run).
+  line of the summary, status), configurable/auto-detected **Project actions**
+  (`.zest/actions.toml`, `Cargo.toml`, `package.json`, `pyproject.toml`,
+  `go.mod` — launching straight into Jobs with live logs and Stop), and
+  **Run git whitespace check** (`git diff --check HEAD`).
 - Outline lists your prompts and the first line of each reply ("N tool calls" for a
   reply that only used tools). A row in Activity or Outline opens the chat at that
   message.

@@ -178,6 +178,10 @@ pub struct Workspace {
     advisor_draft: advisor::AdvisorDraft,
     /// The last Workbench > Activity workspace check result.
     workspace_check: Option<String>,
+    /// Auto-detected and `.zest/actions.toml` check/run actions for this project.
+    project_actions: Vec<zest_core::jobs::ProjectAction>,
+    /// Selected job id in `Workbench > Jobs` for live output inspection.
+    selected_job: Option<String>,
     changes: ChangesState,
     report: String,
     report_epoch: usize,
@@ -293,6 +297,7 @@ impl Workspace {
         .detach();
         let board = board::Board::new(&project, cx);
         let branch = zest_core::worktree_chat::chat_git_baseline(&project.path).and_then(|(_, b)| b);
+        let project_actions = zest_core::jobs::discover_project_actions(&project.path);
         let mut ws = Self {
             board,
             projects: projects::ProjectPanels::default(),
@@ -321,6 +326,8 @@ impl Workspace {
             providers_page: providers::ProvidersPage::default(),
             advisor_draft: advisor::AdvisorDraft::default(),
             workspace_check: None,
+            project_actions,
+            selected_job: None,
             changes: ChangesState {
                 snapshot: None,
                 selected_file: None,
@@ -903,12 +910,21 @@ impl Workspace {
             Panel::Providers => self.load_providers(cx),
             Panel::Advisor => self.load_advisor(cx),
             Panel::Delegation => self.load_board(true, cx),
+            Panel::Activity => {
+                self.project_actions = zest_core::jobs::discover_project_actions(&self.project.path);
+            }
             Panel::Jobs => {
+                self.project_actions = zest_core::jobs::discover_project_actions(&self.project.path);
                 let thread = &self.active;
-                let lines: Vec<_> = self
-                    .project
-                    .jobs
-                    .list(Some(thread))
+                let jobs = self.project.jobs.list(Some(thread));
+                let keep_selected = self
+                    .selected_job
+                    .as_ref()
+                    .is_some_and(|sel| jobs.iter().any(|j| &j.id == sel));
+                if !keep_selected {
+                    self.selected_job = jobs.first().map(|j| j.id.clone());
+                }
+                let lines: Vec<_> = jobs
                     .iter()
                     .map(|j| format!("{}  ·  {:?}  ·  {}", j.kind, j.status, j.label))
                     .collect();
@@ -1077,6 +1093,7 @@ impl Workspace {
             Panel::Activity => body = body.child(self.activity_body(cx)),
             Panel::Outline => body = body.child(self.outline_body(cx)),
             Panel::Changes => body = body.child(self.changes_body(cx)),
+            Panel::Jobs => body = body.child(self.jobs_body(cx)),
             Panel::Search => {
                 let query = self.filter.read(cx).text.to_lowercase();
                 body = body.child(self.filter.clone());
@@ -2539,6 +2556,305 @@ impl Workspace {
             );
         }
         page = page.child(diff_box);
+        page.into_any_element()
+    }
+
+    /// Starts a project check/run action as a tracked background job and switches to Jobs.
+    pub(super) fn run_project_action(
+        &mut self,
+        action: zest_core::jobs::ProjectAction,
+        cx: &mut Context<Self>,
+    ) {
+        if self.project.demo {
+            return;
+        }
+        let jobs = self.project.jobs.clone();
+        let root = self.project.path.clone();
+        let thread = self.active.clone();
+        let label = format!("{} ({})", action.name, action.command);
+        let command = action.command.clone();
+        self.panel = Panel::Jobs;
+        cx.notify();
+        let task = native::executor().spawn(async move {
+            jobs.start_process(&command, &root, "action", label, Some(thread))
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |ws, cx| {
+                match result {
+                    Ok(Ok(snapshot)) => {
+                        ws.selected_job = Some(snapshot.id);
+                    }
+                    Ok(Err(e)) => ws.toast(ToastKind::Error, format!("Could not start action: {e}"), cx),
+                    Err(e) => ws.toast(ToastKind::Error, format!("Could not start action: {e}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn stop_job(&mut self, job_id: String, cx: &mut Context<Self>) {
+        let jobs = self.project.jobs.clone();
+        let thread = self.active.clone();
+        let task = native::executor().spawn(async move {
+            jobs.kill(&job_id, Some(&thread), Some("Stopped from Workbench"))
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |ws, cx| {
+                match result {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => ws.toast(ToastKind::Error, format!("Could not stop job: {e}"), cx),
+                    Err(e) => ws.toast(ToastKind::Error, format!("Could not stop job: {e}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn jobs_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::theme::{self, Icon, alpha};
+        use crate::ui::{self, Variant};
+        use zest_core::jobs::JobStatus;
+
+        let mut page = div().flex().flex_col().gap_4();
+
+        // Quick-run bar for discovered/configured project actions.
+        if !self.project.demo && !self.project_actions.is_empty() {
+            let mut action_row = div().flex().flex_wrap().items_center().gap_2();
+            for (index, action) in self.project_actions.iter().enumerate() {
+                let action_clone = action.clone();
+                action_row = action_row.child(ui::button(
+                    SharedString::from(format!("jobs-action-{index}")),
+                    Variant::Outline,
+                    Some(Icon::Play),
+                    action.name.clone(),
+                    cx.listener(move |ws, _, _, cx| ws.run_project_action(action_clone.clone(), cx)),
+                ));
+            }
+            page = page.child(
+                ui::card()
+                    .rounded(px(10.))
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::foreground()))
+                                    .child("Run project action"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme::muted_foreground()))
+                                    .child("Customize in .zest/actions.toml"),
+                            ),
+                    )
+                    .child(action_row),
+            );
+        }
+
+        let jobs = self.project.jobs.list(Some(&self.active));
+        if jobs.is_empty() {
+            return page
+                .child(ui::empty_state(
+                    Icon::Terminal,
+                    "No background jobs for this chat",
+                    "Run a project action above or let Zest start a background server/command to watch live logs and stop it here.",
+                ))
+                .into_any_element();
+        }
+
+        let selected_id = self
+            .selected_job
+            .as_ref()
+            .filter(|sel| jobs.iter().any(|j| &j.id == *sel))
+            .cloned()
+            .unwrap_or_else(|| jobs[0].id.clone());
+
+        let mut list = ui::card()
+            .rounded(px(10.))
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap(px(2.));
+        for (index, job) in jobs.iter().enumerate() {
+            let is_selected = job.id == selected_id;
+            let job_id_select = job.id.clone();
+            let job_id_stop = job.id.clone();
+            let running = matches!(job.status, JobStatus::Running);
+            let (status_label, status_color) = match job.status {
+                JobStatus::Running => ("Running", theme::primary()),
+                JobStatus::Stopping => ("Stopping…", theme::WARNING),
+                JobStatus::Completed => ("Completed", theme::muted_foreground()),
+                JobStatus::Killed => ("Stopped", theme::WARNING),
+                JobStatus::Failed => ("Failed", theme::destructive()),
+            };
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("job-row-{index}")))
+                    .role(Role::Button)
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .px_2()
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(is_selected, |d| d.bg(alpha(theme::primary(), 0.16)))
+                    .hover(|s| s.bg(alpha(theme::secondary(), 0.75)))
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.selected_job = Some(job_id_select.clone());
+                        cx.notify();
+                    }))
+                    .when(running, |d| {
+                        d.child(theme::spinner(
+                            SharedString::from(format!("job-spin-{index}")),
+                            12.,
+                        ))
+                    })
+                    .when(!running, |d| {
+                        d.child(
+                            theme::icon(Icon::Terminal, 13.)
+                                .text_color(rgb(status_color)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(if is_selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                            .text_color(rgb(theme::foreground()))
+                            .child(job.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(theme::muted_foreground()))
+                            .child(job.kind.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(status_color))
+                            .child(status_label),
+                    )
+                    .when(running, |d| {
+                        d.child(ui::button(
+                            SharedString::from(format!("job-stop-{index}")),
+                            Variant::Outline,
+                            Some(Icon::Square),
+                            "Stop",
+                            cx.listener(move |ws, _, _, cx| {
+                                ws.stop_job(job_id_stop.clone(), cx);
+                            }),
+                        ))
+                    }),
+            );
+        }
+        page = page.child(list);
+
+        // Live streaming log viewer for the selected job.
+        if let Ok(read) = self
+            .project
+            .jobs
+            .read_sync(&selected_id, Some(&self.active), 0)
+        {
+            const MAX_DISPLAY_LOG_BYTES: usize = 16_384;
+            let (display_log, clipped) = if read.text.len() > MAX_DISPLAY_LOG_BYTES {
+                let mut start = read.text.len() - MAX_DISPLAY_LOG_BYTES;
+                while start < read.text.len() && !read.text.is_char_boundary(start) {
+                    start += 1;
+                }
+                (&read.text[start..], true)
+            } else {
+                (read.text.as_str(), false)
+            };
+            let full_log = read.text.clone();
+            let log_title = match read.snapshot.detail.as_deref() {
+                Some(detail) if !detail.is_empty() => format!("{}  ·  {detail}", read.snapshot.label),
+                _ => read.snapshot.label.clone(),
+            };
+            page = page.child(
+                ui::card()
+                    .rounded(px(10.))
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::foreground()))
+                                    .child(log_title),
+                            )
+                            .child(ui::icon_button(
+                                "copy-job-logs",
+                                Icon::Copy,
+                                "Copy job logs",
+                                cx.listener(move |_, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(full_log.clone()));
+                                }),
+                            )),
+                    )
+                    .when(clipped || read.truncated, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme::muted_foreground()))
+                                .child("Showing latest output tail — use Copy for the full captured buffer."),
+                        )
+                    })
+                    .child(
+                        div()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(theme::border()))
+                            .bg(rgb(theme::input_bg()))
+                            .p(px(10.))
+                            .font_family(MONO)
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(rgb(theme::secondary_foreground()))
+                            .child(if display_log.is_empty() {
+                                if matches!(read.snapshot.status, JobStatus::Running) {
+                                    "Waiting for output…".to_string()
+                                } else {
+                                    "(no output)".to_string()
+                                }
+                            } else {
+                                display_log.to_string()
+                            }),
+                    ),
+            );
+        }
+
         page.into_any_element()
     }
 
