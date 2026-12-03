@@ -602,6 +602,13 @@ impl Workspace {
         })
         .detach();
         let owner = id.clone();
+        cx.subscribe_in(&view, window, move |ws, _, _: &native_view::ComposerOpenChanges, w, cx| {
+            ws.select_chat(&owner);
+            ws.popover = None;
+            ws.page(Panel::Changes, w, cx);
+        })
+        .detach();
+        let owner = id.clone();
         cx.subscribe_in(&view, window, move |ws, _, _: &native_view::ComposerOpenPr, w, cx| {
             ws.select_chat(&owner);
             ws.popover = None;
@@ -1921,6 +1928,7 @@ impl Workspace {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 ws.report.clone(),
                                             ));
+                                            ws.toast(ToastKind::Info, "Copied to clipboard", cx);
                                         }),
                                     )),
                             )
@@ -2818,8 +2826,9 @@ impl Workspace {
                                 "copy-job-logs",
                                 Icon::Copy,
                                 "Copy job logs",
-                                cx.listener(move |_, _, _, cx| {
+                                cx.listener(move |ws, _, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(full_log.clone()));
+                                    ws.toast(ToastKind::Info, "Copied job logs", cx);
                                 }),
                             )),
                     )

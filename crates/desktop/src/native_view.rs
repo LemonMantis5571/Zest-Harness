@@ -147,6 +147,8 @@ pub struct ShowContext(pub Point<Pixels>);
 impl EventEmitter<ShowContext> for Root {}
 pub struct ComposerOpenFolder;
 impl EventEmitter<ComposerOpenFolder> for Root {}
+pub struct ComposerOpenChanges;
+impl EventEmitter<ComposerOpenChanges> for Root {}
 pub struct ComposerOpenPr;
 impl EventEmitter<ComposerOpenPr> for Root {}
 pub struct ForkFromChat;
@@ -1196,6 +1198,11 @@ impl Root {
         let name = chat.project.path.file_name().unwrap_or_default().to_string_lossy().to_string();
         Some(
             div()
+                .id("branch-strip")
+                .role(Role::Button)
+                .aria_label("View branch changes in Workbench")
+                .tab_index(0)
+                .cursor_pointer()
                 .flex()
                 .items_center()
                 .gap_2()
@@ -1205,7 +1212,9 @@ impl Root {
                 .rounded(px(12.))
                 .border_1()
                 .border_color(rgb(theme::soft_border()))
+                .hover(|s| s.border_color(rgb(theme::border())).bg(rgb(theme::secondary())))
                 .bg(rgb(theme::card()))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposerOpenChanges)))
                 .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).child(name))
                 .when_some(branch, |d, branch| {
                     d.child(
@@ -1250,10 +1259,20 @@ impl Root {
                             .child(format!("#{number}")),
                     )
                 })
-                .child(crate::ui::icon_button("hide-branch-strip", Icon::X, "Hide branch bar", cx.listener(|root, _, _, cx| {
-                    root.strip_hidden = root.git_stats;
-                    cx.notify();
-                }))),
+                .child(
+                    div()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(crate::ui::icon_button(
+                            "hide-branch-strip",
+                            Icon::X,
+                            "Hide branch bar",
+                            cx.listener(|root, _, _, cx| {
+                                cx.stop_propagation();
+                                root.strip_hidden = root.git_stats;
+                                cx.notify();
+                            }),
+                        )),
+                ),
         )
     }
 
@@ -1365,19 +1384,23 @@ impl Root {
             .child(send)
     }
 
-    /// Slash command autocomplete popup shown above the composer when typing `/...`.
-    pub fn slash_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        use crate::theme::{self, alpha};
-        let chat = self.native.as_ref()?;
-        let text = self.composer.read(cx).text.trim_start();
-        let after_slash = text.strip_prefix('/')?;
-        // Only show while typing the command token (before the first space/newline).
+    fn slash_matches(&self, cx: &App) -> Vec<zest_core::commands::SlashCommand> {
+        let Some(chat) = self.native.as_ref() else {
+            return Vec::new();
+        };
+        let raw_text = &self.composer.read(cx).text;
+        if self.popup_dismissed_text.as_deref() == Some(raw_text.as_str()) {
+            return Vec::new();
+        }
+        let text = raw_text.trim_start();
+        let Some(after_slash) = text.strip_prefix('/') else {
+            return Vec::new();
+        };
         if after_slash.contains(char::is_whitespace) || after_slash.starts_with('/') {
-            return None;
+            return Vec::new();
         }
         let query = after_slash.to_ascii_lowercase();
-        let matches: Vec<_> = chat
-            .project
+        chat.project
             .list_commands()
             .into_iter()
             .filter(|cmd| {
@@ -1386,10 +1409,161 @@ impl Root {
                     || cmd.description.to_ascii_lowercase().contains(&query)
             })
             .take(8)
+            .collect()
+    }
+
+    fn mention_matches(&self, cx: &App) -> Option<(usize, usize, Vec<(String, bool)>)> {
+        self.native.as_ref()?;
+        let (text, cursor) = {
+            let c = self.composer.read(cx);
+            (c.text.clone(), c.cursor())
+        };
+        if self.popup_dismissed_text.as_deref() == Some(text.as_str()) {
+            return None;
+        }
+        let (at_start, query) = active_at_mention(&text, cursor)?;
+        let matches: Vec<(String, bool)> = filter_mention_paths(&self.mention_paths, query)
+            .into_iter()
+            .cloned()
             .collect();
         if matches.is_empty() {
             return None;
         }
+        Some((at_start, cursor.min(text.len()), matches))
+    }
+
+    pub fn active_popup_count(&self, cx: &App) -> usize {
+        let slash = self.slash_matches(cx).len();
+        if slash > 0 {
+            return slash;
+        }
+        self.mention_matches(cx).map_or(0, |(_, _, m)| m.len())
+    }
+
+    pub fn sync_popup_state(&mut self, cx: &mut Context<Self>) {
+        let current_text = self.composer.read(cx).text.clone();
+        if self.popup_dismissed_text.as_deref() != Some(current_text.as_str()) {
+            self.popup_dismissed_text = None;
+        }
+        let count = self.active_popup_count(cx);
+        if count == 0 {
+            self.popup_selected = 0;
+        } else if self.popup_selected >= count {
+            self.popup_selected = 0;
+        }
+        let active = count > 0;
+        if self.composer.read(cx).popup_active != active {
+            self.composer.update(cx, |c, _| c.popup_active = active);
+        }
+    }
+
+    pub fn step_popup_selection(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let count = self.active_popup_count(cx);
+        if count == 0 {
+            return;
+        }
+        let next = (self.popup_selected as i64 + delta as i64).rem_euclid(count as i64) as usize;
+        self.popup_selected = next;
+        cx.notify();
+    }
+
+    pub fn dismiss_active_popup(&mut self, cx: &mut Context<Self>) {
+        self.popup_dismissed_text = Some(self.composer.read(cx).text.clone());
+        self.popup_selected = 0;
+        self.composer.update(cx, |c, _| c.popup_active = false);
+        cx.notify();
+    }
+
+    fn apply_slash_command(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.popup_selected = 0;
+        self.popup_dismissed_text = None;
+        if name.eq_ignore_ascii_case("model") {
+            self.composer.update(cx, |c, cx| {
+                c.text.clear();
+                c.sel = 0..0;
+                c.popup_active = false;
+                cx.notify();
+            });
+            cx.emit(ChooseModel(None));
+            return;
+        }
+        if name.eq_ignore_ascii_case("compact") {
+            self.composer.update(cx, |c, cx| {
+                c.text.clear();
+                c.sel = 0..0;
+                c.popup_active = false;
+                cx.notify();
+            });
+            self.trigger_compact(cx);
+            return;
+        }
+        let filled = format!("/{name} ");
+        let len = filled.len();
+        self.composer.update(cx, |c, cx| {
+            c.text = filled;
+            c.sel = len..len;
+            c.popup_active = false;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn apply_mention(
+        &mut self,
+        at_start: usize,
+        replace_end: usize,
+        rel: &str,
+        is_dir: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.popup_selected = 0;
+        self.popup_dismissed_text = None;
+        let insertion = if is_dir {
+            format!("@{rel}/ ")
+        } else {
+            format!("@{rel} ")
+        };
+        self.composer.update(cx, |c, cx| {
+            if at_start <= replace_end
+                && replace_end <= c.text.len()
+                && c.text.is_char_boundary(at_start)
+                && c.text.is_char_boundary(replace_end)
+            {
+                c.text.replace_range(at_start..replace_end, &insertion);
+                let next = at_start + insertion.len();
+                c.sel = next..next;
+                c.reversed = false;
+                c.marked = None;
+                c.popup_active = false;
+                cx.notify();
+            }
+        });
+        cx.notify();
+    }
+
+    pub fn accept_active_popup(&mut self, cx: &mut Context<Self>) {
+        let slash = self.slash_matches(cx);
+        if !slash.is_empty() {
+            let idx = self.popup_selected.min(slash.len() - 1);
+            let name = slash[idx].name.clone();
+            self.apply_slash_command(&name, cx);
+            return;
+        }
+        if let Some((at_start, replace_end, matches)) = self.mention_matches(cx) {
+            let idx = self.popup_selected.min(matches.len() - 1);
+            let (rel, is_dir) = matches[idx].clone();
+            self.apply_mention(at_start, replace_end, &rel, is_dir, cx);
+        }
+    }
+
+    /// Slash command autocomplete popup shown above the composer when typing `/...`.
+    pub fn slash_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::theme::{self, alpha};
+        let matches = self.slash_matches(cx);
+        if matches.is_empty() {
+            return None;
+        }
+        let selected = self.popup_selected.min(matches.len() - 1);
         let mut list = div()
             .id("slash-command-menu")
             .rounded(px(10.))
@@ -1403,6 +1577,7 @@ impl Root {
             .gap(px(2.));
         for (i, cmd) in matches.into_iter().enumerate() {
             let name = cmd.name.clone();
+            let is_selected = i == selected;
             let kind_label = match cmd.kind {
                 zest_core::commands::SlashKind::Builtin => "built-in",
                 zest_core::commands::SlashKind::Skill => "skill",
@@ -1417,38 +1592,14 @@ impl Root {
                     .px(px(10.))
                     .py(px(6.))
                     .rounded(px(6.))
+                    .when(is_selected, |d| d.bg(alpha(theme::primary(), 0.16)))
                     .hover(|s| s.bg(alpha(theme::secondary(), 0.8)))
                     .flex()
                     .items_center()
                     .gap_2()
                     .on_click(cx.listener(move |root, _, window, cx| {
-                        if name.eq_ignore_ascii_case("model") {
-                            root.composer.update(cx, |c, cx| {
-                                c.text.clear();
-                                c.sel = 0..0;
-                                cx.notify();
-                            });
-                            cx.emit(ChooseModel(None));
-                            return;
-                        }
-                        if name.eq_ignore_ascii_case("compact") {
-                            root.composer.update(cx, |c, cx| {
-                                c.text.clear();
-                                c.sel = 0..0;
-                                cx.notify();
-                            });
-                            root.trigger_compact(cx);
-                            return;
-                        }
-                        let filled = format!("/{name} ");
-                        let len = filled.len();
-                        root.composer.update(cx, |c, cx| {
-                            c.text = filled;
-                            c.sel = len..len;
-                            cx.notify();
-                        });
+                        root.apply_slash_command(&name, cx);
                         window.focus(&root.composer.read(cx).focus.clone(), cx);
-                        cx.notify();
                     }))
                     .child(
                         div()
@@ -1471,8 +1622,8 @@ impl Root {
                         div()
                             .flex_none()
                             .text_size(px(10.))
-                            .text_color(rgb(theme::faint()))
-                            .child(kind_label),
+                            .text_color(rgb(if is_selected { theme::primary() } else { theme::faint() }))
+                            .child(if is_selected { "Tab ↵" } else { kind_label }),
                     ),
             );
         }
@@ -1490,6 +1641,7 @@ impl Root {
                 .await;
             let _ = this.update(cx, |root, cx| {
                 root.mention_paths = Arc::new(paths);
+                root.sync_popup_state(cx);
                 cx.notify();
             });
         })
@@ -1499,17 +1651,8 @@ impl Root {
     /// Fuzzy `@file` / `@folder` autocomplete popup shown above the composer while typing `@...`.
     pub fn mention_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         use crate::theme::{self, Icon, alpha};
-        self.native.as_ref()?;
-        let (text, cursor) = {
-            let c = self.composer.read(cx);
-            (c.text.clone(), c.cursor())
-        };
-        let (at_start, query) = active_at_mention(&text, cursor)?;
-        let matches = filter_mention_paths(&self.mention_paths, query);
-        if matches.is_empty() {
-            return None;
-        }
-        let replace_end = cursor.min(text.len());
+        let (at_start, replace_end, matches) = self.mention_matches(cx)?;
+        let selected = self.popup_selected.min(matches.len() - 1);
         let mut list = div()
             .id("mention-menu")
             .rounded(px(10.))
@@ -1521,9 +1664,8 @@ impl Root {
             .flex()
             .flex_col()
             .gap(px(2.));
-        for (i, (rel, is_dir)) in matches.into_iter().enumerate() {
-            let rel_owned = rel.clone();
-            let is_dir = *is_dir;
+        for (i, (rel_owned, is_dir)) in matches.into_iter().enumerate() {
+            let is_selected = i == selected;
             let display = if is_dir {
                 format!("{rel_owned}/")
             } else {
@@ -1539,32 +1681,14 @@ impl Root {
                     .px(px(10.))
                     .py(px(6.))
                     .rounded(px(6.))
+                    .when(is_selected, |d| d.bg(alpha(theme::primary(), 0.16)))
                     .hover(|s| s.bg(alpha(theme::secondary(), 0.8)))
                     .flex()
                     .items_center()
                     .gap_2()
                     .on_click(cx.listener(move |root, _, window, cx| {
-                        let insertion = if is_dir {
-                            format!("@{rel_owned}/ ")
-                        } else {
-                            format!("@{rel_owned} ")
-                        };
-                        root.composer.update(cx, |c, cx| {
-                            if at_start <= replace_end
-                                && replace_end <= c.text.len()
-                                && c.text.is_char_boundary(at_start)
-                                && c.text.is_char_boundary(replace_end)
-                            {
-                                c.text.replace_range(at_start..replace_end, &insertion);
-                                let next = at_start + insertion.len();
-                                c.sel = next..next;
-                                c.reversed = false;
-                                c.marked = None;
-                                cx.notify();
-                            }
-                        });
+                        root.apply_mention(at_start, replace_end, &rel_owned, is_dir, cx);
                         window.focus(&root.composer.read(cx).focus.clone(), cx);
-                        cx.notify();
                     }))
                     .child(
                         theme::icon(if is_dir { Icon::Folder } else { Icon::FileText }, 13.)
@@ -1580,18 +1704,121 @@ impl Root {
                             .text_color(rgb(theme::foreground()))
                             .child(display),
                     )
-                    .when(is_dir, |d| {
+                    .when(is_selected || is_dir, |d| {
                         d.child(
                             div()
                                 .flex_none()
                                 .text_size(px(10.))
-                                .text_color(rgb(theme::faint()))
-                                .child("folder"),
+                                .text_color(rgb(if is_selected { theme::primary() } else { theme::faint() }))
+                                .child(if is_selected { "Tab ↵" } else { "folder" }),
                         )
                     }),
             );
         }
         Some(list.into_any_element())
+    }
+
+    /// Clean empty-state welcome card for a brand-new chat with quick starter prompts.
+    pub fn empty_welcome(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::theme::{self, Icon, alpha};
+        let chat = self.native.as_ref()?;
+        if !self.msgs.is_empty() || self.turn_active {
+            return None;
+        }
+        let project_name = chat
+            .project
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "Workspace".into());
+        let branch = {
+            let thread = chat.thread.lock().unwrap();
+            thread
+                .git_context
+                .as_ref()
+                .and_then(|g| g.branch.clone())
+                .or_else(|| self.checkout_branch.clone())
+        };
+        const STARTERS: &[(&str, &str)] = &[
+            ("Explain this project", "Give me a concise overview of this project's architecture and key entry points."),
+            ("Review git changes", "Inspect the current git changes and flag any bugs, edge cases, or missing tests."),
+            ("Find issues or TODOs", "Scan the codebase for risky areas, subtle bugs, or unfinished TODOs worth fixing."),
+        ];
+        let mut chips = div().flex().flex_wrap().justify_center().gap_2();
+        for (idx, (label, prompt)) in STARTERS.iter().enumerate() {
+            let prompt_text = (*prompt).to_string();
+            chips = chips.child(
+                div()
+                    .id(SharedString::from(format!("welcome-starter-{idx}")))
+                    .role(Role::Button)
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .px_3()
+                    .py(px(7.))
+                    .rounded(px(999.))
+                    .border_1()
+                    .border_color(rgb(theme::border()))
+                    .bg(rgb(theme::card()))
+                    .hover(|s| s.bg(alpha(theme::secondary(), 0.85)).border_color(rgb(theme::primary())))
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::foreground()))
+                    .child(*label)
+                    .on_click(cx.listener(move |root, _, window, cx| {
+                        let len = prompt_text.len();
+                        root.composer.update(cx, |c, cx| {
+                            c.text = prompt_text.clone();
+                            c.sel = len..len;
+                            c.reversed = false;
+                            c.marked = None;
+                            cx.notify();
+                        });
+                        window.focus(&root.composer.read(cx).focus.clone(), cx);
+                    })),
+            );
+        }
+        Some(
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .px_6()
+                .pb_10()
+                .child(
+                    div()
+                        .max_w(px(520.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(20.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::foreground()))
+                                        .child(project_name),
+                                )
+                                .when_some(branch, |d, b| {
+                                    d.child(crate::ui::pill(Some(Icon::GitBranch), b))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgb(theme::muted_foreground()))
+                                .child("Ask about this project, type @ to mention files, or / for commands."),
+                        )
+                        .child(div().pt_2().child(chips)),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The interactive status line under the composer card: project, branch, PR,

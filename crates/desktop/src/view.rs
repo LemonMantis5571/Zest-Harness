@@ -41,6 +41,8 @@ pub struct Shared {
     /// for every item while the list follows the tail, so anything that must know where a row is
     /// at the tail has to record it at paint time.
     pub rows: HashMap<usize, Bounds<Pixels>>,
+    /// Recently copied code block key + timestamp for brief green checkmark feedback.
+    pub copied_code: Option<(usize, std::time::Instant)>,
 }
 
 pub type SharedRef = Rc<RefCell<Shared>>;
@@ -311,12 +313,47 @@ pub fn render_blocks(doc: &Rc<Doc>, msg: usize, shared: &SharedRef) -> Vec<AnyEl
                                     .child(if lang.is_empty() { "TEXT".to_string() } else { lang.to_uppercase() }),
                             )
                             .child(div().flex_1())
-                            .child(crate::ui::icon_button(
-                                ("copy-code", msg * 10_000 + *unit),
-                                crate::theme::Icon::Copy,
-                                "Copy code",
-                                move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())),
-                            )),
+                            .child({
+                                let code_key = msg * 10_000 + *unit;
+                                let copied = shared.borrow().copied_code.is_some_and(|(k, at)| {
+                                    k == code_key && at.elapsed() < std::time::Duration::from_millis(1500)
+                                });
+                                let shared_click = shared.clone();
+                                crate::ui::icon_button(
+                                    ("copy-code", code_key),
+                                    if copied { crate::theme::Icon::Check } else { crate::theme::Icon::Copy },
+                                    if copied { "Copied" } else { "Copy code" },
+                                    move |_, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                                        shared_click.borrow_mut().copied_code =
+                                            Some((code_key, std::time::Instant::now()));
+                                        window.refresh();
+                                        let handle = window.window_handle();
+                                        let shared_clear = shared_click.clone();
+                                        cx.spawn(async move |cx| {
+                                            cx.background_executor()
+                                                .timer(std::time::Duration::from_millis(1500))
+                                                .await;
+                                            let _ = cx.update(|cx| {
+                                                let should_clear = shared_clear
+                                                    .borrow()
+                                                    .copied_code
+                                                    .is_some_and(|(k, at)| {
+                                                        k == code_key
+                                                            && at.elapsed()
+                                                                >= std::time::Duration::from_millis(1450)
+                                                    });
+                                                if should_clear {
+                                                    shared_clear.borrow_mut().copied_code = None;
+                                                    let _ = handle.update(cx, |_, w, _| w.refresh());
+                                                }
+                                            });
+                                        })
+                                        .detach();
+                                    },
+                                )
+                                .when(copied, |d| d.text_color(rgb(crate::theme::primary())))
+                            }),
                     )
                     .child(
                         div()

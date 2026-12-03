@@ -196,6 +196,12 @@ struct Root {
     strip_hidden: Option<zest_core::workspace_changes::GitDiffStats>,
     /// Cached project-relative `(path, is_dir)` entries for `@file` / `@folder` autocomplete.
     mention_paths: std::sync::Arc<Vec<(String, bool)>>,
+    /// Highlighted index in the active `/slash` or `@mention` popup.
+    popup_selected: usize,
+    /// Composer text when the user pressed Esc to dismiss the popup (resets on next edit).
+    popup_dismissed_text: Option<String>,
+    /// Recently copied message index for brief checkmark feedback.
+    copied_msg: Option<usize>,
 }
 
 fn pct(v: &mut Vec<u64>, p: f64) -> f64 {
@@ -273,7 +279,11 @@ impl Root {
         cx.subscribe(&side_input, |this, _, ev: &ComposerEvent, cx| match ev {
             ComposerEvent::Send { text, .. } | ComposerEvent::Steer { text, .. } => this.ask_side(text, cx),
             ComposerEvent::Stop => this.side.cancel_current(),
-            ComposerEvent::Navigate(_) | ComposerEvent::PasteFiles(_) => {}
+            ComposerEvent::Navigate(_)
+            | ComposerEvent::PasteFiles(_)
+            | ComposerEvent::PopupNav(_)
+            | ComposerEvent::PopupAccept
+            | ComposerEvent::PopupDismiss => {}
         }).detach();
         cx.subscribe(&decision_input, |this, _, ev: &ComposerEvent, cx| {
             if let ComposerEvent::Send { text, .. } | ComposerEvent::Steer { text, .. } = ev {
@@ -282,6 +292,10 @@ impl Root {
                 }
             }
         }).detach();
+        cx.observe(&composer, |this, _, cx| {
+            this.sync_popup_state(cx);
+        })
+        .detach();
         cx.subscribe(&composer, |this, _, ev: &ComposerEvent, cx| match ev {
             ComposerEvent::Send { text, images } => {
                 if this.native.is_some() {
@@ -302,6 +316,9 @@ impl Root {
                     this.attach_paths(paths.clone(), cx);
                 }
             }
+            ComposerEvent::PopupNav(delta) => this.step_popup_selection(*delta, cx),
+            ComposerEvent::PopupAccept => this.accept_active_popup(cx),
+            ComposerEvent::PopupDismiss => this.dismiss_active_popup(cx),
             ComposerEvent::Stop => this.stop(cx),
             ComposerEvent::Navigate(_) => {}
         })
@@ -369,6 +386,9 @@ impl Root {
             checkout_branch: None,
             strip_hidden: None,
             mention_paths: std::sync::Arc::new(Vec::new()),
+            popup_selected: 0,
+            popup_dismissed_text: None,
+            copied_msg: None,
         }
     }
 
@@ -1108,9 +1128,32 @@ impl Root {
                                 .flex()
                                 .gap(px(2.))
                                 .opacity(0.7)
-                                .child(ui::icon_button(("copy-message", ix), theme::Icon::Copy, "Copy message", move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
-                                }))
+                                .child({
+                                    let copied = self.copied_msg == Some(ix);
+                                    ui::icon_button(
+                                        ("copy-message", ix),
+                                        if copied { theme::Icon::Check } else { theme::Icon::Copy },
+                                        if copied { "Copied" } else { "Copy message" },
+                                        cx.listener(move |root, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                                            root.copied_msg = Some(ix);
+                                            cx.notify();
+                                            cx.spawn(async move |this, cx| {
+                                                cx.background_executor()
+                                                    .timer(std::time::Duration::from_millis(1500))
+                                                    .await;
+                                                let _ = this.update(cx, |r, cx| {
+                                                    if r.copied_msg == Some(ix) {
+                                                        r.copied_msg = None;
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            })
+                                            .detach();
+                                        }),
+                                    )
+                                    .when(copied, |d| d.text_color(rgb(theme::primary())))
+                                })
                                 .child(ui::icon_button(
                                     ("download-message", ix),
                                     theme::Icon::Download,
@@ -1181,35 +1224,45 @@ impl Render for Root {
             .font_family(sans())
             .text_size(px(14.))
             .child(
-                div().id("transcript").when(self.args.a11y, |d| d.role(Role::List).aria_label("Conversation")).flex_1().min_h_0().relative().child(
-                    gpui::list(self.list.clone(), cx.processor(|this, ix, _w, cx| this.render_item(ix, cx)))
-                        .size_full(),
-                )
-                .child(self.mouse_layer(cx))
-                .child(
-                    div().absolute().bottom_2().left_0().right_0().flex().justify_center().child(
-                        div()
-                            .id("jump")
-                            .role(Role::Button).aria_label("Jump to latest").tab_index(0)
-                            .cursor_pointer()
-                            .when(following, |d| d.invisible())
-                            .h(px(28.))
-                            .px_3()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(rgb(theme::border()))
-                            .bg(rgb(theme::popover()))
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .hover(|s| s.bg(rgb(theme::accent())))
-                            .child(theme::icon(theme::Icon::ArrowDown, 14.).text_color(rgb(theme::foreground())))
-                            .child("Jump to latest")
-                            .on_click(move |_, _, _| list.set_follow_mode(FollowMode::Tail)),
-                    ),
-                ),
+                div()
+                    .id("transcript")
+                    .when(self.args.a11y, |d| d.role(Role::List).aria_label("Conversation"))
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(
+                        gpui::list(self.list.clone(), cx.processor(|this, ix, _w, cx| this.render_item(ix, cx)))
+                            .size_full(),
+                    )
+                    .children(self.empty_welcome(cx).map(|w| {
+                        div().absolute().inset_0().child(w)
+                    }))
+                    .child(self.mouse_layer(cx))
+                    .when(!following, |d| {
+                        d.child(
+                            div().absolute().bottom_2().left_0().right_0().flex().justify_center().child(
+                                div()
+                                    .id("jump")
+                                    .role(Role::Button).aria_label("Jump to latest").tab_index(0)
+                                    .cursor_pointer()
+                                    .h(px(28.))
+                                    .px_3()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(rgb(theme::border()))
+                                    .bg(rgb(theme::popover()))
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .hover(|s| s.bg(rgb(theme::accent())))
+                                    .child(theme::icon(theme::Icon::ArrowDown, 14.).text_color(rgb(theme::foreground())))
+                                    .child("Jump to latest")
+                                    .on_click(move |_, _, _| list.set_follow_mode(FollowMode::Tail)),
+                            ),
+                        )
+                    }),
             )
             .when(self.native.is_none(), |d| d.child(
                 div()
