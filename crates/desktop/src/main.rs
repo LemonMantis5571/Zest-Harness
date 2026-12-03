@@ -146,6 +146,7 @@ struct QueuedPrompt {
     text: String,
     images: usize,
     attachments: usize,
+    steer: bool,
 }
 
 struct Root {
@@ -252,9 +253,9 @@ impl Root {
         queue_input.update(cx, |c, _| c.placeholder = "Edit queued message");
         cx.subscribe(&queue_input, |this, _, ev: &ComposerEvent, cx| {
             if let Some(id) = this.editing.take() {
-                if let ComposerEvent::Send { text, .. } = ev {
+                if let ComposerEvent::Send { text, .. } | ComposerEvent::Steer { text, .. } = ev {
                     if let Some(chat) = &this.native {
-                        match chat.edit(|t| t.update_input(&id, text).map_err(zest_core::HarnessError::Other)) {
+                        match chat.update_queued_input(&id, text) {
                             Ok(true) => { if let Some(p) = this.pending.iter_mut().find(|p| p.saved_id.as_ref() == Some(&id)) { p.text = text.clone(); } }
                             Ok(false) => {}
                             Err(e) => this.note = e.to_string(),
@@ -268,12 +269,12 @@ impl Root {
         let side_input = cx.new(Composer::new);
         side_input.update(cx, |c, _| c.placeholder = "Ask a side question");
         cx.subscribe(&side_input, |this, _, ev: &ComposerEvent, cx| match ev {
-            ComposerEvent::Send { text, .. } => this.ask_side(text, cx),
+            ComposerEvent::Send { text, .. } | ComposerEvent::Steer { text, .. } => this.ask_side(text, cx),
             ComposerEvent::Stop => this.side.cancel_current(),
             ComposerEvent::Navigate(_) => {}
         }).detach();
         cx.subscribe(&decision_input, |this, _, ev: &ComposerEvent, cx| {
-            if let ComposerEvent::Send { text, .. } = ev {
+            if let ComposerEvent::Send { text, .. } | ComposerEvent::Steer { text, .. } = ev {
                 if !text.is_empty() && this.cards.front().is_some_and(|card| matches!(card.request, interaction::Request::Question { .. })) {
                     this.respond(interaction::Response::Answer(vec![text.clone()]), cx);
                 }
@@ -283,6 +284,13 @@ impl Root {
             ComposerEvent::Send { text, images } => {
                 if this.native.is_some() {
                     this.submit_native(text, images, cx);
+                } else {
+                    this.send(text.clone(), images.len(), cx);
+                }
+            }
+            ComposerEvent::Steer { text, images } => {
+                if this.native.is_some() {
+                    this.steer_native(text, images, cx);
                 } else {
                     this.send(text.clone(), images.len(), cx);
                 }
@@ -367,7 +375,7 @@ impl Root {
         let start_now = !self.turn_active && self.pending.is_empty();
         let id = self.next_prompt_id;
         self.next_prompt_id += 1;
-        self.pending.push_back(QueuedPrompt { id, text, images, attachments: images, saved_id: None });
+        self.pending.push_back(QueuedPrompt { id, text, images, attachments: images, saved_id: None, steer: false });
         if start_now {
             self.start_next();
         }
@@ -430,6 +438,15 @@ impl Root {
                 }
                 EvKind::Activity { id, title, status } => {
                     self.update_activity(id, title, status);
+                    dirty = true;
+                }
+                EvKind::SteerApplied { id, text } => {
+                    self.pending.retain(|p| p.saved_id.as_deref() != Some(id.as_str()));
+                    self.update_activity(
+                        format!("steer/{id}"),
+                        format!("Steered: {}", first_line(&text)),
+                        "done".into(),
+                    );
                     dirty = true;
                 }
                 EvKind::Start => {
@@ -830,7 +847,7 @@ impl Root {
     fn remove_queued(&mut self, id: usize, cx: &mut Context<Self>) {
         if let Some(chat) = &self.native {
             if let Some(saved_id) = self.pending.iter().find(|p| p.id == id).and_then(|p| p.saved_id.as_ref()) {
-                if let Err(e) = chat.edit(|t| Ok(t.remove_input(saved_id))) {
+                if let Err(e) = chat.remove_queued_input(saved_id) {
                     self.note = e.to_string();
                     cx.notify();
                     return;
@@ -860,6 +877,14 @@ impl Root {
             .flex()
             .justify_between()
             .child(format!("Queued ({})", self.pending.len()))
+            .when(self.turn_active && self.native.is_some(), |d| {
+                d.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(crate::theme::muted_foreground()))
+                        .child("Ctrl+Enter to steer mid-turn"),
+                )
+            })
             .when(!self.turn_active && !self.cmd_tx.is_closed(), |d| {
                 d.child(
                     div().id("resume-queue").tab_index(0).role(Role::Button)
@@ -872,8 +897,10 @@ impl Root {
                         })),
                 )
             });
+        let turn_active = self.turn_active;
         let rows = self.pending.iter().map(|prompt| {
             let id = prompt.id;
+            let is_steer = prompt.steer;
             let mut label = first_line(&prompt.text);
             if prompt.images > 0 {
                 if !label.is_empty() {
@@ -888,8 +915,28 @@ impl Root {
             }
             let remove_label = format!("Remove queued message: {label}");
             let saved_id = prompt.saved_id.clone();
+            let steer_key = saved_id.clone();
             div().flex().items_center().gap_2()
+                .when(is_steer, |d| {
+                    d.child(
+                        div()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(crate::theme::alpha(crate::theme::primary(), 0.18))
+                            .text_size(px(10.5))
+                            .text_color(rgb(crate::theme::primary_hover()))
+                            .child("Steer"),
+                    )
+                })
                 .child(div().flex_1().min_w_0().truncate().child(label))
+                .when(turn_active && !is_steer, |d| {
+                    d.when_some(steer_key, |d, key| {
+                        d.child(native_view::button(("steer-queued", id), "Steer", cx.listener(move |r, _, _, cx| {
+                            r.promote_queued_to_steer(&key, cx);
+                        })))
+                    })
+                })
                 .when_some(saved_id, |d, key| d.child(native_view::button(("edit-queued", id), "Edit", cx.listener(move |r, _, w, cx| {
                     r.edit_queued(&key, w, cx);
                 }))))

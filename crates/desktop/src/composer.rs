@@ -16,7 +16,7 @@ const CARET_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 actions!(
     zest_spike,
     [
-        Send, Newline, Backspace, Delete, Left, Right, Up, Down, SelectLeft, SelectRight, SelectUp,
+        Send, SendSteer, Newline, Backspace, Delete, Left, Right, Up, Down, SelectLeft, SelectRight, SelectUp,
         SelectDown, SelectAll, Home, End, CopySel, CutSel, PasteSel, Stop, ShowCharacterPalette,
         Quit,
     ]
@@ -25,6 +25,8 @@ actions!(
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("enter", Send, Some("Composer")),
+        KeyBinding::new("ctrl-enter", SendSteer, Some("Composer")),
+        KeyBinding::new("cmd-enter", SendSteer, Some("Composer")),
         KeyBinding::new("shift-enter", Newline, Some("Composer")),
         KeyBinding::new("backspace", Backspace, Some("Composer")),
         KeyBinding::new("delete", Delete, Some("Composer")),
@@ -56,6 +58,7 @@ fn ime_log(msg: String) {
 
 pub enum ComposerEvent {
     Send { text: String, images: Vec<Arc<Image>> },
+    Steer { text: String, images: Vec<Arc<Image>> },
     Stop,
     /// Up (-1) or Down (+1) in a field that drives a list (`list_nav`).
     Navigate(i32),
@@ -249,6 +252,23 @@ impl Composer {
         }
         let images = std::mem::take(&mut self.images);
         cx.emit(ComposerEvent::Send { text, images });
+        self.text.clear();
+        self.sel = 0..0;
+        self.reset_caret_blink();
+        window.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+
+    fn do_steer(&mut self, _: &SendSteer, window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.is_some() {
+            return;
+        }
+        let text = self.text.trim().to_string();
+        if text.is_empty() && self.images.is_empty() && !self.has_files {
+            return;
+        }
+        let images = std::mem::take(&mut self.images);
+        cx.emit(ComposerEvent::Steer { text, images });
         self.text.clear();
         self.sel = 0..0;
         self.reset_caret_blink();
@@ -755,6 +775,7 @@ impl Render for Composer {
             .key_context("Composer")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::do_send))
+            .on_action(cx.listener(Self::do_steer))
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))

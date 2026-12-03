@@ -119,6 +119,17 @@ enum ComposerPopover {
     ChatMenu(Point<Pixels>),
 }
 
+impl ComposerPopover {
+    fn tag(&self) -> &'static str {
+        match self {
+            Self::Model(_) => "model",
+            Self::Mode(_) => "mode",
+            Self::Context(_) => "context",
+            Self::ChatMenu(_) => "chat_menu",
+        }
+    }
+}
+
 pub struct Workspace {
     project: Project,
     board: board::Board,
@@ -135,6 +146,9 @@ pub struct Workspace {
     loading_history: Option<HashMap<String, ThreadSummary>>,
     panel: Panel,
     popover: Option<ComposerPopover>,
+    /// Tracks a just-dismissed popover so clicking its trigger button closes it
+    /// cleanly instead of MouseDown dismissing the backdrop and MouseUp re-opening it.
+    popover_dismissed: Option<(std::time::Instant, &'static str)>,
     filter: Entity<Composer>,
     hits: Vec<search::Hit>,
     search_term: String,
@@ -276,6 +290,7 @@ impl Workspace {
             loading_history: None,
             panel: Panel::Chat,
             popover: None,
+            popover_dismissed: None,
             filter,
             focus: cx.focus_handle(),
             toasts: toasts::Toasts::default(),
@@ -531,34 +546,19 @@ impl Workspace {
         let owner = id.clone();
         cx.subscribe(&view, move |ws, _, event: &native_view::ChooseModel, cx| {
             ws.select_chat(&owner);
-            ws.popover = if matches!(ws.popover, Some(ComposerPopover::Model(_))) {
-                None
-            } else {
-                Some(ComposerPopover::Model(event.0))
-            };
-            cx.notify();
+            ws.toggle_popover(ComposerPopover::Model(event.0), cx);
         })
         .detach();
         let owner = id.clone();
         cx.subscribe(&view, move |ws, _, event: &native_view::ChooseMode, cx| {
             ws.select_chat(&owner);
-            ws.popover = if matches!(ws.popover, Some(ComposerPopover::Mode(_))) {
-                None
-            } else {
-                Some(ComposerPopover::Mode(event.0))
-            };
-            cx.notify();
+            ws.toggle_popover(ComposerPopover::Mode(event.0), cx);
         })
         .detach();
         let owner = id.clone();
         cx.subscribe(&view, move |ws, _, event: &native_view::ShowContext, cx| {
             ws.select_chat(&owner);
-            ws.popover = if matches!(ws.popover, Some(ComposerPopover::Context(_))) {
-                None
-            } else {
-                Some(ComposerPopover::Context(event.0))
-            };
-            cx.notify();
+            ws.toggle_popover(ComposerPopover::Context(event.0), cx);
         })
         .detach();
         let owner = id.clone();
@@ -998,13 +998,7 @@ impl Workspace {
                 effort,
             };
             self.chats[&self.active].update(cx, |r, cx| {
-                let options = chat.options.lock().unwrap();
-                r.session_label = format!(
-                    "{}  ·  {}  ·  {}",
-                    options.provider,
-                    options.model.as_deref().unwrap_or("default model"),
-                    options.effort.as_deref().unwrap_or("default effort")
-                );
+                r.session_label = chat.session_label();
                 cx.notify();
             });
         }
@@ -2204,6 +2198,23 @@ fn format_tokens(n: u64) -> String {
 }
 
 impl Workspace {
+    fn toggle_popover(&mut self, next: ComposerPopover, cx: &mut Context<Self>) {
+        let tag = next.tag();
+        if self.popover.as_ref().is_some_and(|p| p.tag() == tag) {
+            self.popover = None;
+            self.popover_dismissed = None;
+        } else if self
+            .popover_dismissed
+            .take()
+            .is_some_and(|(at, prev)| prev == tag && at.elapsed() < std::time::Duration::from_millis(250))
+        {
+            self.popover = None;
+        } else {
+            self.popover = Some(next);
+        }
+        cx.notify();
+    }
+
     /// Floating anchored popovers for composer controls: Model/Provider, Approval Mode,
     /// and Context Usage.
     fn composer_popover_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2251,16 +2262,20 @@ impl Workspace {
                 .into_any_element(),
         };
 
+        let backdrop_tag = kind.tag();
         Some(
             div()
                 .id("composer-popover-backdrop")
                 .absolute()
                 .inset_0()
+                .occlude()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|ws, _, _, cx| {
+                    cx.listener(move |ws, _, _, cx| {
                         ws.popover = None;
+                        ws.popover_dismissed = Some((std::time::Instant::now(), backdrop_tag));
                         ws.delete_confirm = None;
+                        cx.stop_propagation();
                         cx.notify();
                     }),
                 )
@@ -3247,6 +3262,7 @@ pub fn launch_if_requested() -> bool {
             KeyBinding::new("ctrl-\\", ToggleSplit, Some("Workspace")),
             KeyBinding::new("escape", ClosePanel, Some("Workspace")),
         ]);
+        let root = root.or_else(|| (!demo).then(launcher::auto_resume_project).flatten());
         let result = match root {
             Some(path) => open_window(path, demo, test, cx),
             None => launch_picker(cx),

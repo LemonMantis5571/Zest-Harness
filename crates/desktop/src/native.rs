@@ -144,6 +144,7 @@ pub struct Chat {
     /// Acquire before the thread lock for any transcript write. Streaming
     /// checkpoints can then release the thread lock during disk I/O.
     transcript_writer: Arc<Mutex<()>>,
+    inbox: InputInbox,
     pub project: Project,
     pub thread: Arc<Mutex<Thread>>,
     pub options: Arc<Mutex<Selection>>,
@@ -194,9 +195,30 @@ impl Chat {
             thread: Arc::new(Mutex::new(thread)),
             browser: Arc::default(),
             transcript_writer: Arc::default(),
+            inbox: InputInbox::default(),
             options: Arc::new(Mutex::new(options)),
             policy: Arc::new(Mutex::new(ApprovalPolicy::new(initial_mode))),
             context_meter: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Formatted `provider · model · effort` line using the provider's real
+    /// default model when no explicit override is chosen, so the composer chip
+    /// displays the actual model name before the first turn runs.
+    pub fn session_label(&self) -> String {
+        let options = self.options.lock().unwrap().clone();
+        let model = options.model.clone().unwrap_or_else(|| {
+            if self.project.demo {
+                "demo".to_string()
+            } else if let Some(entry) = self.project.config.providers.get(&options.provider) {
+                zest_core::descriptor_from_config(&options.provider, entry).default_model
+            } else {
+                zest_core::provider::descriptor_for_picker_id(&options.provider).default_model
+            }
+        });
+        match options.effort.as_deref().filter(|e| !e.is_empty()) {
+            Some(effort) => format!("{}  ·  {}  ·  {}", options.provider, model, effort),
+            None => format!("{}  ·  {}", options.provider, model),
         }
     }
 
@@ -272,6 +294,48 @@ impl Chat {
             t.enqueue_input(ThreadInputTarget::Followup, text, files)
                 .map_err(error)
         })
+    }
+
+    /// Persist a step-scoped steering instruction and push it into the active
+    /// turn's live [`InputInbox`] so the agent claims it before its next round.
+    pub fn steer(&self, text: &str, files: Vec<ThreadInputAttachment>) -> Result<ThreadInput> {
+        let input = self.edit(|t| {
+            t.enqueue_input(ThreadInputTarget::Steer, text, files)
+                .map_err(error)
+        })?;
+        self.inbox.enqueue(input.clone());
+        Ok(input)
+    }
+
+    /// Promote an already-queued followup into a live mid-turn steer.
+    pub fn promote_to_steer(&self, input_id: &str) -> Result<Option<ThreadInput>> {
+        let promoted = self.edit(|t| {
+            let Some(item) = t.pending_inputs.iter_mut().find(|p| p.id == input_id) else {
+                return Ok(None);
+            };
+            item.target = ThreadInputTarget::Steer;
+            Ok(Some(item.clone()))
+        })?;
+        if let Some(input) = promoted.as_ref() {
+            self.inbox.enqueue(input.clone());
+        }
+        Ok(promoted)
+    }
+
+    pub fn update_queued_input(&self, input_id: &str, text: &str) -> Result<bool> {
+        let updated = self.edit(|t| t.update_input(input_id, text).map_err(error))?;
+        if updated {
+            self.inbox.update_text(input_id, text);
+        }
+        Ok(updated)
+    }
+
+    pub fn remove_queued_input(&self, input_id: &str) -> Result<bool> {
+        let removed = self.edit(|t| Ok(t.remove_input(input_id)))?;
+        if removed {
+            self.inbox.remove(input_id);
+        }
+        Ok(removed)
     }
 
     pub fn bridge(&self) -> Bridge {
@@ -564,8 +628,26 @@ impl Chat {
                 }));
             }
         };
+        {
+            let chat_for_claim = self.clone();
+            let events_for_claim = events.clone();
+            self.inbox.set_claim_observer(Arc::new(move |claimed| {
+                for input in claimed {
+                    if let Ok(mut t) = chat_for_claim.thread.lock() {
+                        let _ = t.claim_input(&input.id);
+                    }
+                    emit(
+                        &events_for_claim,
+                        EvKind::SteerApplied {
+                            id: input.id,
+                            text: input.text,
+                        },
+                    );
+                }
+            }));
+        }
         let result = agent
-            .send_blocks_cancellable(content, &mut on_event, Some(cancel))
+            .send_blocks_cancellable_with_inbox(content, &mut on_event, Some(cancel), Some(&self.inbox))
             .await
             .map_err(provider_failure);
         if let Some(task) = checkpoint
@@ -941,6 +1023,30 @@ mod tests {
         state.save(&real_project.path).unwrap();
         let saved_chat = Chat::new(real_project, Thread::new());
         assert_eq!(saved_chat.policy.lock().unwrap().mode(), ApprovalMode::AcceptEdits);
+    }
+
+    #[test]
+    fn steer_and_promote_to_steer_persist_and_feed_the_live_inbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open(dir.path().into(), true).unwrap();
+        let chat = Chat::new(project, Thread::new());
+
+        let steer = chat.steer("Focus on tests first", vec![]).unwrap();
+        assert_eq!(steer.target, ThreadInputTarget::Steer);
+        let claimed = chat.inbox.claim_next_step();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, steer.id);
+
+        let followup = chat.enqueue("Also update docs", vec![]).unwrap();
+        assert_eq!(followup.target, ThreadInputTarget::Followup);
+        assert!(chat.inbox.claim_next_step().is_empty());
+
+        let promoted = chat
+            .promote_to_steer(&followup.id)
+            .unwrap()
+            .expect("queued followup should promote");
+        assert_eq!(promoted.target, ThreadInputTarget::Steer);
+        assert_eq!(chat.inbox.claim_next_step().len(), 1);
     }
 }
 #[async_trait::async_trait]

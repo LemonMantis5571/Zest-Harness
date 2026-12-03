@@ -23,7 +23,7 @@ verify:
 # App shell and desktop plumbing
 
 ## Behavior
-- `zest-desktop` opens one window per project. With `--project DIR` it opens that folder; with no arguments it shows a folder picker. Installers start it with `--launcher`, which is accepted and ignored.
+- `zest-desktop` opens one window per project. With `--project DIR` it opens that folder; with no arguments (or `--launcher`, which installers pass) it reopens the most recent project directly when one exists with a ready provider, and shows the onboarding picker only on first launch or when no provider is ready.
 - `--demo` opens a temporary offline project with a built-in provider (see [offline demo mode](offline-fixture-mode.md)). `--selftest-workspace` runs the same project through the scripted workspace check that `npm run gpui:test` uses.
 - Outside the demo, startup loads `.env`, `~/.zest/.env` and `~/.zest/env`, then creates `~/.zest/zest.toml` from the embedded starter config if it is missing. An existing config is never overwritten; a failure is printed and the window still opens.
 - `--help` lists the workspace options. The rendering-spike modes (`--selftest`, `--selftest-queue`, `--bench`, `--scroll`, `--langs`, `--agent` and friends) still run the original stream fixtures and cannot be combined with `--project` or `--demo`.
