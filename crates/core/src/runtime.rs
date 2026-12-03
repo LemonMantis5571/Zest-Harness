@@ -452,16 +452,20 @@ impl RuntimeBuilder {
             .clone()
             .unwrap_or_else(|| crate::thread::new_id("session"));
         let mut base_system = if provider_owns_agent_loop {
+            let owned_default = match config.providers.get(&provider_id) {
+                Some(crate::config::ProviderConfig::ClaudeCode { .. }) => {
+                    crate::prompt::CLAUDE_CODE_PARENT_SYSTEM
+                }
+                _ => crate::prompt::PROVIDER_OWNED_PARENT_SYSTEM,
+            };
             match self.system {
                 // The CLI and desktop deliberately pass the normal Zest base
                 // prompt into every runtime. It describes Zest's local tools,
-                // which Claude Code owns itself, so replace that exact default
-                // with the parent-provider guidance.
-                Some(system) if system == DEFAULT_SYSTEM => {
-                    crate::prompt::CLAUDE_CODE_PARENT_SYSTEM.to_string()
-                }
+                // which CLI-owned providers replace with their own tool loop,
+                // so swap that exact default for the parent-provider guidance.
+                Some(system) if system == DEFAULT_SYSTEM => owned_default.to_string(),
                 Some(system) => system,
-                None => crate::prompt::CLAUDE_CODE_PARENT_SYSTEM.to_string(),
+                None => owned_default.to_string(),
             }
         } else {
             self.system.unwrap_or_else(|| DEFAULT_SYSTEM.to_string())

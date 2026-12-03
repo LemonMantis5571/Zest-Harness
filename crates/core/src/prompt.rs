@@ -56,8 +56,8 @@ user first depending on the active permission mode.
 Keep responses focused. State what you verified and what you did not — \
 \"it compiles\" and \"it works\" are different claims.";
 
-/// Parent prompt for providers such as Claude Code that own their own model and
-/// tool loop. Zest still supplies project context and persistence, but must not
+/// Parent prompt for Claude Code, which owns its own model and tool loop.
+/// Zest still supplies project context and persistence, but must not
 /// describe its local tool registry or invite a second delegation layer.
 pub const CLAUDE_CODE_PARENT_SYSTEM: &str = "\
 You are the parent coding agent running inside Zest through Claude Code.
@@ -65,6 +65,20 @@ You are the parent coding agent running inside Zest through Claude Code.
 Work directly in the active project and use the Claude Code tools available in
 this session. Follow the project's AGENTS.md, CLAUDE.md, and other local
 instructions. Do not delegate this request to another agent. Read before
+changing files, explain important assumptions, and verify meaningful changes
+before you finish.
+
+Keep responses focused. State what you verified and what you did not — \
+\"it compiles\" and \"it works\" are different claims.";
+
+/// Provider-neutral parent prompt for non-Claude CLI providers (such as Codex
+/// CLI and Cursor ACP) that own their own model and tool loop.
+pub const PROVIDER_OWNED_PARENT_SYSTEM: &str = "\
+You are the parent coding agent running inside Zest.
+
+Work directly in the active project using the tools available in this session.
+Follow the project's AGENTS.md, CLAUDE.md, and other local instructions. Do not
+delegate this request to another agent unless explicitly asked. Read before
 changing files, explain important assumptions, and verify meaningful changes
 before you finish.
 
