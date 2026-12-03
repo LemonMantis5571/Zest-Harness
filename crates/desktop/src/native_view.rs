@@ -9,8 +9,43 @@ pub struct ChatChanged;
 mod tests {
     use super::{
         HashMap, StoredMessage, active_at_mention, append_saved_rows, collect_workspace_paths,
-        filter_mention_paths, session_parts,
+        filter_mention_paths, parse_local_file_ref, session_parts,
     };
+
+    #[test]
+    fn parse_local_file_ref_resolves_relative_and_file_urls_with_lines() {
+        let dir = std::env::temp_dir().join(format!("zest-fileref-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let file = dir.join("src/main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        assert_eq!(
+            parse_local_file_ref("src/main.rs:42", &dir),
+            Some(("src/main.rs".into(), Some(42)))
+        );
+        assert_eq!(
+            parse_local_file_ref("./src/main.rs:12:5", &dir),
+            Some(("src/main.rs".into(), Some(12)))
+        );
+        assert_eq!(
+            parse_local_file_ref("src/main.rs#L10-L20", &dir),
+            Some(("src/main.rs".into(), Some(10)))
+        );
+        let file_url = format!(
+            "file:///{}#L7",
+            file.to_string_lossy().replace('\\', "/").trim_start_matches('/')
+        );
+        assert_eq!(
+            parse_local_file_ref(&file_url, &dir),
+            Some(("src/main.rs".into(), Some(7)))
+        );
+        assert_eq!(parse_local_file_ref("https://example.com/src/main.rs", &dir), None);
+        assert_eq!(parse_local_file_ref("../outside.rs", &dir), None);
+        assert_eq!(parse_local_file_ref("src/missing.rs:3", &dir), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn active_at_mention_extracts_tokens_and_ignores_emails() {
@@ -116,6 +151,128 @@ pub struct ComposerOpenPr;
 impl EventEmitter<ComposerOpenPr> for Root {}
 pub struct ForkFromChat;
 impl EventEmitter<ForkFromChat> for Root {}
+pub struct OpenLocalFile {
+    pub rel_path: String,
+    pub line: Option<usize>,
+}
+impl EventEmitter<OpenLocalFile> for Root {}
+
+/// Parses a Markdown link destination or inline-code token like `src/main.rs:42`,
+/// `src/main.rs#L10-L20`, or `file:///.../src/main.rs#L7` and resolves it safely inside
+/// `project_root`. Returns `(project_relative_forward_slash_path, optional_1_based_line)`.
+pub(crate) fn parse_local_file_ref(
+    raw: &str,
+    project_root: &std::path::Path,
+) -> Option<(String, Option<usize>)> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '`' | '\'' | '"' | '(' | ')' | '<' | '>'));
+    if trimmed.is_empty()
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("mailto:")
+    {
+        return None;
+    }
+
+    let mut path_part = trimmed;
+    let mut line: Option<usize> = None;
+
+    // Extract `#L123` or `#L123-L145` fragment if present.
+    if let Some((before, frag)) = path_part.split_once('#') {
+        path_part = before;
+        let frag = frag.strip_prefix('L').or_else(|| frag.strip_prefix('l')).unwrap_or(frag);
+        let digits: String = frag.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = digits.parse::<usize>()
+            && n > 0
+        {
+            line = Some(n);
+        }
+    }
+
+    // Handle `file://` URLs.
+    if let Some(rest) = path_part.strip_prefix("file://") {
+        let mut decoded = rest.replace("%20", " ");
+        // Strip leading slash before Windows drive letters like `/D:/...`.
+        if decoded.len() >= 3
+            && decoded.starts_with('/')
+            && decoded.as_bytes()[1].is_ascii_alphabetic()
+            && decoded.as_bytes()[2] == b':'
+        {
+            decoded.remove(0);
+        }
+        return resolve_file_candidate(&decoded, line, project_root, true);
+    }
+
+    // Extract trailing `:line` or `:line:col` when not clobbering a Windows drive prefix (`C:\...`).
+    if line.is_none() {
+        let mut candidate = path_part;
+        // Strip optional `:col` then `:line`, keeping drive letter colon intact (index > 1).
+        if let Some((head, tail)) = candidate.rsplit_once(':')
+            && head.len() > 1
+            && !tail.is_empty()
+            && tail.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(last_num) = tail.parse::<usize>()
+        {
+            if let Some((head2, mid)) = head.rsplit_once(':')
+                && head2.len() > 1
+                && !mid.is_empty()
+                && mid.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(line_num) = mid.parse::<usize>()
+            {
+                candidate = head2;
+                if line_num > 0 {
+                    line = Some(line_num);
+                }
+            } else {
+                candidate = head;
+                if last_num > 0 {
+                    line = Some(last_num);
+                }
+            }
+        }
+        path_part = candidate;
+    }
+
+    resolve_file_candidate(path_part, line, project_root, false)
+}
+
+fn resolve_file_candidate(
+    path_part: &str,
+    line: Option<usize>,
+    project_root: &std::path::Path,
+    allow_absolute: bool,
+) -> Option<(String, Option<usize>)> {
+    let cleaned = path_part.trim();
+    if cleaned.is_empty() || cleaned.contains('\0') {
+        return None;
+    }
+    let root_canon = std::fs::canonicalize(project_root).ok()?;
+    let candidate = std::path::PathBuf::from(cleaned);
+    let target = if candidate.is_absolute() {
+        if !allow_absolute && !cleaned.contains('/') && !cleaned.contains('\\') {
+            return None;
+        }
+        candidate
+    } else {
+        let rel = cleaned.strip_prefix("./").or_else(|| cleaned.strip_prefix(".\\")).unwrap_or(cleaned);
+        if rel.split(['/', '\\']).any(|seg| seg == "..") {
+            return None;
+        }
+        project_root.join(rel)
+    };
+    let target_canon = std::fs::canonicalize(&target).ok()?;
+    if !target_canon.is_file() {
+        return None;
+    }
+    let rel = target_canon.strip_prefix(&root_canon).ok()?;
+    let rel_str = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    (!rel_str.is_empty()).then_some((rel_str, line))
+}
 
 pub fn button(
     id: impl Into<ElementId>,
