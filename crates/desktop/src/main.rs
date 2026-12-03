@@ -253,7 +253,7 @@ impl Root {
         }
         println!("seed: {} messages parsed+highlighted in {:?}", msgs.len(), t.elapsed());
 
-        let list = ListState::new(msgs.len(), ListAlignment::Bottom, px(800.));
+        let list = ListState::new(msgs.len(), ListAlignment::Top, px(800.));
         list.set_follow_mode(FollowMode::Tail);
         let composer = cx.new(Composer::new);
         let decision_input = cx.new(Composer::new);
@@ -1079,7 +1079,7 @@ impl Root {
                     .max_w(px(theme::CHAT_MAX))
                     .pl_8()
                     .pr_4()
-                    .pt(px(if m.trace.is_some() && !first_of_turn { 4. } else { 12. }))
+                    .pt(px(if ix == 0 { 24. } else if m.trace.is_some() && !first_of_turn { 4. } else { 12. }))
                     .pb(px(if m.trace.is_some() { 4. } else { 12. }))
                     .flex()
                     .flex_col()
@@ -1517,3 +1517,38 @@ fn main() {
 
 include!("selftest.rs");
 include!("selftest_trace.rs");
+
+#[cfg(test)]
+mod transcript_layout_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn short_chat_starts_at_top_while_keeping_tail_follow() {
+        let mut app = gpui::TestAppContext::single();
+        let window = app.open_window(size(px(800.), px(600.)), |w, cx| {
+            let (tx, _rx_cmd) = tokio::sync::mpsc::unbounded_channel();
+            let (_tx_ev, rx) = futures::channel::mpsc::unbounded();
+            let bridge = Bridge { tx, rx: Some(rx) };
+            let args = Args { history: 0, ..Default::default() };
+            let mut root = Root::new(args, bridge, w.window_handle(), cx);
+            root.push(Msg::user("hello", 0));
+            root.push(Msg::assistant(Doc::plain("hi there")));
+            root
+        });
+        let cx = gpui::VisualTestContext::from_window(window.into(), &mut app);
+        cx.run_until_parked();
+        let root = window.root(&mut app).unwrap();
+        let (following, scroll_top, first_top) = root.read_with(&app, |r, _| {
+            let top = r.shared.borrow().hits.get(&(0, 0)).map(|h| h.bounds.top());
+            (r.list.is_following_tail(), r.list.logical_scroll_top(), top)
+        });
+        assert!(following, "new chat should keep FollowMode::Tail enabled");
+        assert_eq!(scroll_top.item_ix, 0);
+        assert_eq!(scroll_top.offset_in_item, px(0.));
+        let top = first_top.expect("first message should be painted");
+        assert!(
+            top < px(120.),
+            "short chat should start near the top of the viewport, got top={top:?}"
+        );
+    }
+}
