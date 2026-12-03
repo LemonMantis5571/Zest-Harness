@@ -538,6 +538,157 @@ fn diff_cached_args() -> Vec<&'static str> {
     ]
 }
 
+/// Split a unified diff into `(file_path, file_patch)` pairs in patch order.
+pub fn split_diff_by_file(unified_diff: &str) -> Vec<(String, String)> {
+    let mut files: Vec<(String, String)> = Vec::new();
+    for line in unified_diff.split_inclusive('\n') {
+        if let Some(path) = diff_path(line.trim_end_matches(['\r', '\n'])) {
+            files.push((path, String::from(line)));
+        } else if let Some((_, patch)) = files.last_mut() {
+            patch.push_str(line);
+        }
+    }
+    files
+}
+
+async fn run_cmd_with_timeout(
+    program: &str,
+    root: &Path,
+    args: &[&str],
+    limit: Duration,
+) -> Result<std::process::Output> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    timeout(limit, command.output())
+        .await
+        .map_err(|_| HarnessError::Other(format!("{program} command timed out")))?
+        .map_err(|error| HarnessError::Other(format!("could not run {program}: {error}")))
+}
+
+fn command_error(program: &str, output: &std::process::Output) -> HarnessError {
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let detail = if !stderr.is_empty() {
+        stderr
+    } else if !stdout.is_empty() {
+        stdout
+    } else {
+        format!("exited with status {}", output.status)
+    };
+    HarnessError::Other(format!("{program} failed: {detail}"))
+}
+
+/// Stage all tracked/untracked changes in `root` and create a Git commit with `message`.
+pub async fn stage_all_and_commit(root: impl AsRef<Path>, message: &str) -> Result<String> {
+    let root = root.as_ref();
+    let message = message.trim();
+    if message.is_empty() {
+        return Err(HarnessError::Other("commit message cannot be empty".into()));
+    }
+    let add = run_cmd_with_timeout("git", root, &["add", "-A"], GIT_COMMAND_TIMEOUT).await?;
+    if !add.status.success() {
+        return Err(command_error("git add", &add));
+    }
+    let commit =
+        run_cmd_with_timeout("git", root, &["commit", "-m", message], GIT_COMMAND_TIMEOUT).await?;
+    if !commit.status.success() {
+        return Err(command_error("git commit", &commit));
+    }
+    let summary = String::from_utf8_lossy(&commit.stdout)
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or("Committed changes.")
+        .to_string();
+    Ok(summary)
+}
+
+/// Push the current checked-out branch in `root`, setting upstream on `origin` if unset.
+pub async fn push_current_branch(root: impl AsRef<Path>) -> Result<String> {
+    let root = root.as_ref();
+    let branch_out = run_cmd_with_timeout(
+        "git",
+        root,
+        &["symbolic-ref", "--short", "-q", "HEAD"],
+        GIT_COMMAND_TIMEOUT,
+    )
+    .await?;
+    if !branch_out.status.success() {
+        return Err(HarnessError::Other(
+            "cannot push from detached HEAD; check out a branch first".into(),
+        ));
+    }
+    let branch = String::from_utf8_lossy(&branch_out.stdout)
+        .trim()
+        .to_string();
+    if !is_safe_git_ref(&branch) {
+        return Err(HarnessError::Other(format!(
+            "refusing to push unsafe branch name `{branch}`"
+        )));
+    }
+    let upstream = run_cmd_with_timeout(
+        "git",
+        root,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        GIT_COMMAND_TIMEOUT,
+    )
+    .await?;
+    let push_timeout = Duration::from_secs(60);
+    let output = if upstream.status.success() {
+        run_cmd_with_timeout("git", root, &["push"], push_timeout).await?
+    } else {
+        run_cmd_with_timeout(
+            "git",
+            root,
+            &["push", "-u", "origin", branch.as_str()],
+            push_timeout,
+        )
+        .await?
+    };
+    if !output.status.success() {
+        return Err(command_error("git push", &output));
+    }
+    Ok(format!("Pushed `{branch}`."))
+}
+
+/// Create a GitHub pull request for the current branch using the `gh` CLI.
+pub async fn create_pull_request(
+    root: impl AsRef<Path>,
+    title: &str,
+    body: &str,
+) -> Result<String> {
+    let root = root.as_ref();
+    let title = title.trim();
+    let body = body.trim();
+    let mut args: Vec<&str> = vec!["pr", "create"];
+    if title.is_empty() {
+        args.push("--fill");
+    } else {
+        args.push("--title");
+        args.push(title);
+        args.push("--body");
+        args.push(body);
+    }
+    let output = run_cmd_with_timeout("gh", root, &args, Duration::from_secs(60)).await?;
+    if !output.status.success() {
+        return Err(command_error("gh pr create", &output));
+    }
+    let url = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or("Pull request created.")
+        .to_string();
+    Ok(url)
+}
+
 async fn run_git(root: &Path, args: &[&str]) -> Result<std::process::Output> {
     let mut command = Command::new("git");
     command.args(args).current_dir(root).kill_on_drop(true);
@@ -1343,5 +1494,65 @@ mod tests {
         let bin_diff = format_untracked_diff("foo/bar.bin", binary_content);
         let bin_str = String::from_utf8(bin_diff).unwrap();
         assert!(bin_str.contains("Binary files /dev/null and b/foo/bar.bin differ\n"));
+    }
+
+    #[test]
+    fn split_diff_by_file_extracts_each_file_patch() {
+        let diff = concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+            "diff --git a/src/b.rs b/src/b.rs\n",
+            "--- a/src/b.rs\n",
+            "+++ b/src/b.rs\n",
+            "@@ -1 +1 @@\n",
+            "-foo\n",
+            "+bar\n",
+        );
+        let parts = split_diff_by_file(diff);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].0, "src/a.rs");
+        assert!(parts[0].1.contains("+new"));
+        assert!(!parts[0].1.contains("+bar"));
+        assert_eq!(parts[1].0, "src/b.rs");
+        assert!(parts[1].1.contains("+bar"));
+    }
+
+    #[tokio::test]
+    async fn stage_all_and_commit_creates_commit_and_rejects_empty_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .args(["config", "user.name", "Zest Test"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .args(["config", "user.email", "zest-test@example.invalid"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+
+        std::fs::write(root.join("hello.txt"), "hello world\n").unwrap();
+        assert!(stage_all_and_commit(root, "   ").await.is_err());
+
+        let summary = stage_all_and_commit(root, "feat: initial hello")
+            .await
+            .unwrap();
+        assert!(summary.contains("feat: initial hello"), "summary={summary}");
+
+        let snapshot = inspect(root, None, None).await.unwrap();
+        assert!(snapshot.changed_files.is_empty());
     }
 }

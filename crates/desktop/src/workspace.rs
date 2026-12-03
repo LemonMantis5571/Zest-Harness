@@ -130,6 +130,14 @@ impl ComposerPopover {
     }
 }
 
+struct ChangesState {
+    snapshot: Option<zest_core::WorkspaceChangeSet>,
+    selected_file: Option<String>,
+    commit_input: Entity<Composer>,
+    busy_action: Option<&'static str>,
+    action_notice: Option<(bool, String)>,
+}
+
 pub struct Workspace {
     project: Project,
     board: board::Board,
@@ -170,12 +178,14 @@ pub struct Workspace {
     advisor_draft: advisor::AdvisorDraft,
     /// The last Workbench > Activity workspace check result.
     workspace_check: Option<String>,
+    changes: ChangesState,
     report: String,
     report_epoch: usize,
     login: Option<zest_core::auth::LoginProcess>,
     directory: String,
     entries: Vec<workspace_files::WorkspaceFileView>,
     preview: Option<workspace_files::WorkspaceFileContent>,
+    preview_line: Option<usize>,
     /// Places visited, for the sidebar's back and forward arrows.
     nav: Vec<(Panel, String)>,
     nav_index: usize,
@@ -273,6 +283,14 @@ impl Workspace {
             },
         )
         .detach();
+        let commit_input = cx.new(Composer::new);
+        commit_input.update(cx, |field, _| field.placeholder = "Commit message…");
+        cx.subscribe(&commit_input, |ws, _, ev: &ComposerEvent, cx| {
+            if let ComposerEvent::Send { text, .. } | ComposerEvent::Steer { text, .. } = ev {
+                ws.run_git_commit(text.clone(), cx);
+            }
+        })
+        .detach();
         let board = board::Board::new(&project, cx);
         let branch = zest_core::worktree_chat::chat_git_baseline(&project.path).and_then(|(_, b)| b);
         let mut ws = Self {
@@ -303,12 +321,20 @@ impl Workspace {
             providers_page: providers::ProvidersPage::default(),
             advisor_draft: advisor::AdvisorDraft::default(),
             workspace_check: None,
+            changes: ChangesState {
+                snapshot: None,
+                selected_file: None,
+                commit_input,
+                busy_action: None,
+                action_notice: None,
+            },
             report: String::new(),
             report_epoch: 0,
             login: None,
             directory: String::new(),
             entries: vec![],
             preview: None,
+            preview_line: None,
             hits: vec![],
             search_term: String::new(),
             search_task: None,
@@ -582,6 +608,20 @@ impl Workspace {
             ws.fork(None, w, cx);
         })
         .detach();
+        let owner = id.clone();
+        cx.subscribe_in(
+            &view,
+            window,
+            move |ws, _, event: &native_view::OpenLocalFile, _, cx| {
+                ws.select_chat(&owner);
+                ws.popover = None;
+                ws.panel = Panel::Files;
+                ws.preview_line = event.line;
+                ws.browse(event.rel_path.clone(), false, cx);
+                cx.notify();
+            },
+        )
+        .detach();
         window.focus(&view.read(cx).composer.read(cx).focus.clone(), cx);
         let focused = id.clone();
         cx.on_focus_in(
@@ -841,64 +881,11 @@ impl Workspace {
                 });
                 window.focus(&self.filter.read(cx).focus.clone(), cx);
             }
-            Panel::Files => self.browse(self.directory.clone(), true, cx),
-            Panel::Changes => {
-                let epoch = self.report_epoch;
-                let path = self.project.path.clone();
-                let context = self
-                    .chat(cx)
-                    .thread
-                    .lock()
-                    .unwrap()
-                    .git_context
-                    .clone()
-                    .unwrap_or_default();
-                self.report = "Reading Git changes…".into();
-                let task = native::executor().spawn(async move {
-                    zest_core::workspace_changes::inspect(
-                        path,
-                        context.start_commit.as_deref(),
-                        context.base_branch.as_deref(),
-                    )
-                    .await
-                });
-                cx.spawn(async move |this, cx| {
-                    let text = match task.await {
-                        Ok(Ok(s)) if s.unavailable => {
-                            "Git changes unavailable for this folder.".to_string()
-                        }
-                        Ok(Ok(s)) if s.changed_files.is_empty() => {
-                            "Working tree clean.".to_string()
-                        }
-                        Ok(Ok(s)) => format!(
-                            "{} files  ·  +{}  −{}\n\n{}\n\n{}{}",
-                            s.changed_files.len(),
-                            s.additions,
-                            s.deletions,
-                            s.changed_files
-                                .iter()
-                                .map(|f| format!("{}  {}", f.status, f.path))
-                                .collect::<Vec<_>>()
-                                .join("\n"),
-                            s.diff,
-                            if s.truncated {
-                                "\n[Patch truncated]"
-                            } else {
-                                ""
-                            }
-                        ),
-                        Ok(Err(e)) => e.to_string(),
-                        Err(e) => e.to_string(),
-                    };
-                    let _ = this.update(cx, |ws, cx| {
-                        if ws.report_epoch == epoch {
-                            ws.report = text;
-                            cx.notify();
-                        }
-                    });
-                })
-                .detach();
+            Panel::Files => {
+                self.preview_line = None;
+                self.browse(self.directory.clone(), true, cx);
             }
+            Panel::Changes => self.load_changes(cx),
             Panel::Worktrees => self.load_worktrees(cx),
             Panel::PullRequests => {
                 self.filter.update(cx, |field, cx| {
@@ -1089,6 +1076,7 @@ impl Workspace {
             Panel::Advisor => body = body.child(self.advisor_body(cx)),
             Panel::Activity => body = body.child(self.activity_body(cx)),
             Panel::Outline => body = body.child(self.outline_body(cx)),
+            Panel::Changes => body = body.child(self.changes_body(cx)),
             Panel::Search => {
                 let query = self.filter.read(cx).text.to_lowercase();
                 body = body.child(self.filter.clone());
@@ -1524,12 +1512,43 @@ impl Workspace {
                     ));
                 }
                 if let Some(file) = &self.preview {
-                    body = body.child(file.path.clone()).child(
-                        div()
-                            .font_family(MONO)
-                            .text_size(px(13.))
-                            .child(file.content.clone()),
-                    );
+                    let abs_file = self.project.path.join(&file.path);
+                    let line = self.preview_line;
+                    let header_label = match line {
+                        Some(n) => format!("{}:{n}", file.path),
+                        None => file.path.clone(),
+                    };
+                    body = body
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_family(MONO)
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(crate::theme::foreground()))
+                                        .child(header_label),
+                                )
+                                .child(crate::ui::button(
+                                    "open-preview-in-editor",
+                                    crate::ui::Variant::Outline,
+                                    Some(crate::theme::Icon::ExternalLink),
+                                    "Open in Editor",
+                                    cx.listener(move |ws, _, _, cx| {
+                                        ws.open_in_editor_target(abs_file.clone(), line, cx);
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .font_family(MONO)
+                                .text_size(px(13.))
+                                .child(file.content.clone()),
+                        );
                     if file.truncated {
                         body = body.child(format!(
                             "Preview truncated ({} bytes on disk)",
@@ -1964,6 +1983,563 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    fn open_in_editor_target(&mut self, path: PathBuf, line: Option<usize>, cx: &mut Context<Self>) {
+        let task = native::executor().spawn_blocking(move || open_path_in_editor(&path, line));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(err)) = task.await {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.toast(ToastKind::Error, err, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn load_changes(&mut self, cx: &mut Context<Self>) {
+        self.report_epoch += 1;
+        let epoch = self.report_epoch;
+        let path = self.project.path.clone();
+        let context = self
+            .chat(cx)
+            .thread
+            .lock()
+            .unwrap()
+            .git_context
+            .clone()
+            .unwrap_or_default();
+        self.report = "Reading Git changes…".into();
+        let task = native::executor().spawn(async move {
+            zest_core::workspace_changes::inspect(
+                path,
+                context.start_commit.as_deref(),
+                context.base_branch.as_deref(),
+            )
+            .await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.report_epoch != epoch {
+                    return;
+                }
+                match result {
+                    Ok(Ok(snapshot)) => {
+                        ws.report = if snapshot.unavailable {
+                            "Git changes unavailable for this folder.".to_string()
+                        } else if snapshot.changed_files.is_empty() {
+                            "Working tree clean.".to_string()
+                        } else {
+                            format!(
+                                "{} files  ·  +{}  −{}\n\n{}\n\n{}{}",
+                                snapshot.changed_files.len(),
+                                snapshot.additions,
+                                snapshot.deletions,
+                                snapshot
+                                    .changed_files
+                                    .iter()
+                                    .map(|f| format!("{}  {}", f.status, f.path))
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                                snapshot.diff,
+                                if snapshot.truncated {
+                                    "\n[Patch truncated]"
+                                } else {
+                                    ""
+                                }
+                            )
+                        };
+                        let keep_selected = ws
+                            .changes
+                            .selected_file
+                            .as_ref()
+                            .is_some_and(|sel| snapshot.changed_files.iter().any(|f| &f.path == sel));
+                        if !keep_selected {
+                            ws.changes.selected_file =
+                                snapshot.changed_files.first().map(|f| f.path.clone());
+                        }
+                        ws.changes.snapshot = Some(snapshot);
+                    }
+                    Ok(Err(e)) => {
+                        ws.report = e.to_string();
+                        ws.changes.snapshot = None;
+                    }
+                    Err(e) => {
+                        ws.report = e.to_string();
+                        ws.changes.snapshot = None;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn run_git_commit(&mut self, message: String, cx: &mut Context<Self>) {
+        let message = message.trim().to_string();
+        if message.is_empty() || self.changes.busy_action.is_some() || self.project.demo {
+            return;
+        }
+        let root = self.project.path.clone();
+        self.changes.busy_action = Some("Committing…");
+        self.changes.action_notice = None;
+        cx.notify();
+        let task = native::executor()
+            .spawn(async move { zest_core::workspace_changes::stage_all_and_commit(root, &message).await });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.changes.busy_action = None;
+                match result {
+                    Ok(Ok(summary)) => {
+                        ws.changes.action_notice = Some((false, summary.clone()));
+                        ws.changes.commit_input.update(cx, |c, cx| {
+                            c.text.clear();
+                            c.sel = 0..0;
+                            cx.notify();
+                        });
+                        ws.toast(ToastKind::Info, summary, cx);
+                        ws.load_changes(cx);
+                        if let Some(chat_root) = ws.chats.get(&ws.active).cloned() {
+                            chat_root.update(cx, |r, cx| r.refresh_git_stats(cx));
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        ws.changes.action_notice = Some((true, msg.clone()));
+                        ws.toast(ToastKind::Error, msg, cx);
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        ws.changes.action_notice = Some((true, msg.clone()));
+                        ws.toast(ToastKind::Error, msg, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_git_push(&mut self, cx: &mut Context<Self>) {
+        if self.changes.busy_action.is_some() || self.project.demo {
+            return;
+        }
+        let root = self.project.path.clone();
+        self.changes.busy_action = Some("Pushing…");
+        self.changes.action_notice = None;
+        cx.notify();
+        let task = native::executor()
+            .spawn(async move { zest_core::workspace_changes::push_current_branch(root).await });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.changes.busy_action = None;
+                match result {
+                    Ok(Ok(summary)) => {
+                        ws.changes.action_notice = Some((false, summary.clone()));
+                        ws.toast(ToastKind::Info, summary, cx);
+                        ws.load_changes(cx);
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        ws.changes.action_notice = Some((true, msg.clone()));
+                        ws.toast(ToastKind::Error, msg, cx);
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        ws.changes.action_notice = Some((true, msg.clone()));
+                        ws.toast(ToastKind::Error, msg, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_git_create_pr(&mut self, cx: &mut Context<Self>) {
+        if self.changes.busy_action.is_some() || self.project.demo {
+            return;
+        }
+        let root = self.project.path.clone();
+        let title = self.changes.commit_input.read(cx).text.trim().to_string();
+        self.changes.busy_action = Some("Creating PR…");
+        self.changes.action_notice = None;
+        cx.notify();
+        let task = native::executor().spawn(async move {
+            zest_core::workspace_changes::create_pull_request(root, &title, "").await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.changes.busy_action = None;
+                match result {
+                    Ok(Ok(url)) => {
+                        ws.changes.action_notice = Some((false, format!("PR created: {url}")));
+                        ws.toast(ToastKind::Info, format!("Pull request created: {url}"), cx);
+                        if url.starts_with("http://") || url.starts_with("https://") {
+                            cx.open_url(&url);
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        ws.changes.action_notice = Some((true, msg.clone()));
+                        ws.toast(ToastKind::Error, msg, cx);
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        ws.changes.action_notice = Some((true, msg.clone()));
+                        ws.toast(ToastKind::Error, msg, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn changes_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::theme::{self, Icon, alpha};
+        use crate::ui::{self, Variant};
+        let mut page = div().flex().flex_col().gap_4();
+
+        let project_root = self.project.path.clone();
+        let branch = self
+            .changes
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.branch.clone())
+            .or_else(|| self.branch.clone());
+        let stats_summary = self.changes.snapshot.as_ref().map(|s| {
+            (s.changed_files.len(), s.additions, s.deletions, s.unavailable)
+        });
+
+        let mut header_actions = div().flex().flex_wrap().items_center().gap_2();
+        header_actions = header_actions
+            .child(ui::button(
+                "changes-refresh",
+                Variant::Outline,
+                Some(Icon::RefreshCw),
+                "Refresh",
+                cx.listener(|ws, _, _, cx| ws.load_changes(cx)),
+            ))
+            .child(ui::button(
+                "changes-open-editor",
+                Variant::Outline,
+                Some(Icon::ExternalLink),
+                "Open in Editor",
+                cx.listener(move |ws, _, _, cx| {
+                    ws.open_in_editor_target(project_root.clone(), None, cx);
+                }),
+            ));
+
+        let mut header_left = div().flex().flex_wrap().items_center().gap_2();
+        if let Some(b) = branch {
+            header_left = header_left.child(ui::pill(Some(Icon::GitBranch), b));
+        }
+        if let Some((count, add, del, false)) = stats_summary {
+            header_left = header_left.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::muted_foreground()))
+                    .child(format!("{count} {}", if count == 1 { "file" } else { "files" }))
+                    .child(div().text_color(rgb(theme::primary())).child(format!("+{add}")))
+                    .child(div().text_color(rgb(theme::destructive())).child(format!("−{del}"))),
+            );
+        }
+
+        page = page.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(header_left)
+                .child(header_actions),
+        );
+
+        let git_available = self
+            .changes
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| !s.unavailable);
+        let has_changes = self
+            .changes
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| !s.changed_files.is_empty());
+
+        if !self.project.demo && git_available {
+            let busy = self.changes.busy_action;
+            let commit_text = self.changes.commit_input.read(cx).text.trim().to_string();
+            let can_commit = busy.is_none() && has_changes && !commit_text.is_empty();
+            let mut actions_card = ui::card()
+                .rounded(px(10.))
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(self.changes.commit_input.clone())
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div().when(!can_commit, |d| d.opacity(0.5)).child(ui::button(
+                                "git-commit-all",
+                                Variant::Primary,
+                                Some(Icon::GitCommitHorizontal),
+                                if busy == Some("Committing…") {
+                                    "Committing…"
+                                } else {
+                                    "Stage & Commit"
+                                },
+                                cx.listener(move |ws, _, _, cx| {
+                                    if can_commit {
+                                        let msg = ws.changes.commit_input.read(cx).text.clone();
+                                        ws.run_git_commit(msg, cx);
+                                    }
+                                }),
+                            )),
+                        )
+                        .child(ui::button(
+                            "git-push-branch",
+                            Variant::Outline,
+                            Some(Icon::ArrowUp),
+                            if busy == Some("Pushing…") {
+                                "Pushing…"
+                            } else {
+                                "Push"
+                            },
+                            cx.listener(|ws, _, _, cx| ws.run_git_push(cx)),
+                        ))
+                        .child(ui::button(
+                            "git-create-pr",
+                            Variant::Outline,
+                            Some(Icon::GitPullRequest),
+                            if busy == Some("Creating PR…") {
+                                "Creating PR…"
+                            } else {
+                                "Create PR"
+                            },
+                            cx.listener(|ws, _, _, cx| ws.run_git_create_pr(cx)),
+                        )),
+                );
+            if let Some((is_err, msg)) = &self.changes.action_notice {
+                actions_card = actions_card.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(if *is_err {
+                            theme::destructive()
+                        } else {
+                            theme::muted_foreground()
+                        }))
+                        .child(msg.clone()),
+                );
+            }
+            page = page.child(actions_card);
+        }
+
+        let Some(snapshot) = &self.changes.snapshot else {
+            return page
+                .child(ui::hint(if self.report.is_empty() {
+                    "Reading Git changes…".to_string()
+                } else {
+                    self.report.clone()
+                }))
+                .into_any_element();
+        };
+
+        if snapshot.unavailable {
+            return page
+                .child(ui::empty_state(
+                    Icon::FileDiff,
+                    "Git changes unavailable",
+                    "This folder is not inside a Git working tree.",
+                ))
+                .into_any_element();
+        }
+
+        if snapshot.changed_files.is_empty() {
+            return page
+                .child(ui::empty_state(
+                    Icon::Check,
+                    "Working tree clean",
+                    "Modified and untracked files appear here with per-file diffs and quick commit/push actions.",
+                ))
+                .into_any_element();
+        }
+
+        let mut file_list = ui::card()
+            .rounded(px(10.))
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap(px(2.));
+        let all_selected = self.changes.selected_file.is_none();
+        file_list = file_list.child(
+            div()
+                .id("changes-all-files")
+                .role(Role::Button)
+                .tab_index(0)
+                .cursor_pointer()
+                .px_2()
+                .py(px(5.))
+                .rounded(px(6.))
+                .when(all_selected, |d| d.bg(alpha(theme::primary(), 0.16)))
+                .hover(|s| s.bg(alpha(theme::secondary(), 0.75)))
+                .text_size(px(12.))
+                .font_weight(if all_selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                .text_color(rgb(theme::foreground()))
+                .child(format!("All changed files ({})", snapshot.changed_files.len()))
+                .on_click(cx.listener(|ws, _, _, cx| {
+                    ws.changes.selected_file = None;
+                    cx.notify();
+                })),
+        );
+
+        for (index, file) in snapshot.changed_files.iter().enumerate() {
+            let selected = self.changes.selected_file.as_deref() == Some(file.path.as_str());
+            let file_path = file.path.clone();
+            let abs_path = self.project.path.join(&file.path);
+            let badge = match file.status.as_str() {
+                "added" => ("A", theme::primary()),
+                "deleted" => ("D", theme::destructive()),
+                "renamed" => ("R", theme::WARNING),
+                "untracked" => ("?", theme::muted_foreground()),
+                _ => ("M", theme::link()),
+            };
+            file_list = file_list.child(
+                div()
+                    .id(SharedString::from(format!("changes-file-{index}")))
+                    .role(Role::Button)
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .px_2()
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(selected, |d| d.bg(alpha(theme::primary(), 0.16)))
+                    .hover(|s| s.bg(alpha(theme::secondary(), 0.75)))
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.changes.selected_file = Some(file_path.clone());
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(16.))
+                            .font_family(MONO)
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(badge.1))
+                            .child(badge.0),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(MONO)
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::foreground()))
+                            .child(file.path.clone()),
+                    )
+                    .when(file.additions > 0, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme::primary()))
+                                .child(format!("+{}", file.additions)),
+                        )
+                    })
+                    .when(file.deletions > 0, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme::destructive()))
+                                .child(format!("−{}", file.deletions)),
+                        )
+                    })
+                    .child(ui::icon_button_xs(
+                        SharedString::from(format!("changes-open-file-{index}")),
+                        Icon::ExternalLink,
+                        "Open in Editor",
+                        cx.listener(move |ws, _, _, cx| {
+                            ws.open_in_editor_target(abs_path.clone(), None, cx);
+                        }),
+                    )),
+            );
+        }
+        page = page.child(file_list);
+
+        // Render colored unified diff for the selected file (or all files).
+        let per_file = zest_core::workspace_changes::split_diff_by_file(&snapshot.diff);
+        let patch_text: String = match &self.changes.selected_file {
+            Some(sel) => per_file
+                .iter()
+                .find(|(p, _)| p == sel)
+                .map(|(_, patch)| patch.clone())
+                .unwrap_or_else(|| "No text diff available for this file.".into()),
+            None => snapshot.diff.clone(),
+        };
+
+        let mut diff_box = div()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(theme::border()))
+            .bg(rgb(theme::input_bg()))
+            .py_2()
+            .font_family(MONO)
+            .text_size(px(12.))
+            .line_height(px(18.))
+            .flex()
+            .flex_col();
+
+        const MAX_DIFF_LINES: usize = 1_500;
+        let all_lines: Vec<&str> = patch_text.lines().collect();
+        for line in all_lines.iter().take(MAX_DIFF_LINES) {
+            let (bg, color) = if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff --git") || line.starts_with("index ") {
+                (None, rgb(theme::muted_foreground()))
+            } else if line.starts_with("@@") {
+                (Some(alpha(theme::link(), 0.12)), rgb(theme::link()))
+            } else if line.starts_with('+') {
+                (Some(alpha(theme::primary(), 0.14)), rgb(theme::primary()))
+            } else if line.starts_with('-') {
+                (Some(alpha(theme::destructive(), 0.14)), rgb(theme::destructive()))
+            } else {
+                (None, rgb(theme::secondary_foreground()))
+            };
+            diff_box = diff_box.child(
+                div()
+                    .px(px(10.))
+                    .when_some(bg, |d, c| d.bg(c))
+                    .text_color(color)
+                    .child(if line.is_empty() { " ".to_string() } else { (*line).to_string() }),
+            );
+        }
+        if all_lines.len() > MAX_DIFF_LINES || snapshot.truncated {
+            diff_box = diff_box.child(
+                div()
+                    .px(px(10.))
+                    .pt_2()
+                    .text_color(rgb(theme::muted_foreground()))
+                    .child("[Diff truncated for display — open file in editor to inspect full patch]"),
+            );
+        }
+        page = page.child(diff_box);
+        page.into_any_element()
     }
 
     fn browse(&mut self, path: String, folder: bool, cx: &mut Context<Self>) {
@@ -3091,6 +3667,94 @@ impl Render for Workspace {
             .children(self.composer_popover_overlay(cx))
             .children(self.palette_overlay(cx))
     }
+}
+
+/// Opens a local file (optionally at a 1-based line) or folder in the user's editor
+/// (`ZEST_EDITOR`, `VISUAL`, `EDITOR`, VS Code, or Cursor) with an OS-default fallback.
+fn open_path_in_editor(path: &std::path::Path, line: Option<usize>) -> Result<(), String> {
+    fn find_in_path(names: &[&str]) -> Option<PathBuf> {
+        let path_env = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&path_env) {
+            for name in names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    let is_file = path.is_file();
+    let target_with_line = match line.filter(|_| is_file) {
+        Some(n) => format!("{}:{n}", path.display()),
+        None => path.display().to_string(),
+    };
+
+    // 1. Explicit editor override via env var.
+    for var in ["ZEST_EDITOR", "VISUAL", "EDITOR"] {
+        if let Ok(editor) = std::env::var(var) {
+            let editor = editor.trim();
+            if !editor.is_empty() {
+                let lower = editor.to_ascii_lowercase();
+                let mut cmd = std::process::Command::new(editor);
+                if (lower.contains("code") || lower.contains("cursor")) && line.is_some() && is_file {
+                    cmd.args(["-g", &target_with_line]);
+                } else {
+                    cmd.arg(path);
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
+                if cmd.spawn().is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    // 2. VS Code or Cursor on PATH.
+    #[cfg(windows)]
+    let candidates: &[&str] = &["code.cmd", "code.exe", "cursor.cmd", "cursor.exe"];
+    #[cfg(not(windows))]
+    let candidates: &[&str] = &["code", "cursor"];
+
+    if let Some(bin) = find_in_path(candidates) {
+        let mut cmd = std::process::Command::new(&bin);
+        if line.is_some() && is_file {
+            cmd.args(["-g", &target_with_line]);
+        } else {
+            cmd.arg(path);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        if cmd.spawn().is_ok() {
+            return Ok(());
+        }
+    }
+
+    // 3. OS-default handler fallback.
+    #[cfg(windows)]
+    let spawn = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &path.display().to_string()])
+            .creation_flags(0x0800_0000)
+            .spawn()
+    };
+    #[cfg(target_os = "macos")]
+    let spawn = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let spawn = std::process::Command::new("xdg-open").arg(path).spawn();
+
+    spawn
+        .map(|_| ())
+        .map_err(|e| format!("Could not open {}: {e}", path.display()))
 }
 
 /// Set by `--no-focus`: windows open without taking focus from the app the user is in.

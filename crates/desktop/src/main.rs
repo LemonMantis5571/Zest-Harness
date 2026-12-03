@@ -766,15 +766,44 @@ impl Root {
         let pos = self.shared.borrow().exact_pos_at(p);
         let Some(pos) = pos else { return };
         let Some(unit) = self.msgs.get(pos.msg).and_then(|m| m.doc.units.get(pos.unit)) else { return };
+        let project_root = self.native.as_ref().map(|c| c.project.path.clone());
         for (r, k) in &unit.spans {
-            if let md::SpanKind::Link(url) = k {
-                if r.contains(&pos.off) && (url.starts_with("http://") || url.starts_with("https://")) {
-                    self.last_link = Some(url.clone());
-                    if !self.args.selftest {
-                        cx.open_url(url);
+            if !r.contains(&pos.off) {
+                continue;
+            }
+            match k {
+                md::SpanKind::Link(url) => {
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        self.last_link = Some(url.clone());
+                        if !self.args.selftest {
+                            cx.open_url(url);
+                        }
+                        return;
                     }
-                    return;
+                    if let Some(root) = &project_root
+                        && let Some((rel_path, line)) = native_view::parse_local_file_ref(url, root)
+                    {
+                        self.last_link = Some(url.clone());
+                        cx.emit(native_view::OpenLocalFile { rel_path, line });
+                        return;
+                    }
                 }
+                md::SpanKind::Code => {
+                    if let Some(root) = &project_root
+                        && r.end <= unit.text.len()
+                        && unit.text.is_char_boundary(r.start)
+                        && unit.text.is_char_boundary(r.end)
+                    {
+                        let token = &unit.text[r.clone()];
+                        if let Some((rel_path, line)) = native_view::parse_local_file_ref(token, root)
+                        {
+                            self.last_link = Some(token.to_string());
+                            cx.emit(native_view::OpenLocalFile { rel_path, line });
+                            return;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }

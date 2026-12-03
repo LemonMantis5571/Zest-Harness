@@ -43,11 +43,14 @@ verify:
 - The counts refresh when a chat view opens and when each of its turns ends.
   Nothing polls in the background.
 - **Workbench > Changes** (the header's Workbench button opens on it) reads the
-  diff each time the tab is opened. It shows "Reading Git changes…", then
-  "<n> files · +<a> −<d>", one "<status>  <path>" line per file, and the full
-  patch in a monospace block with a Copy button, ending in "[Patch truncated]"
-  when capped. A clean tree reads "Working tree clean."; an unavailable snapshot
-  reads "Git changes unavailable for this folder."
+  diff each time the tab is opened (`load_changes`). It shows the current branch,
+  file count and +/- counts, Refresh and **Open in Editor** buttons, a clickable
+  per-file list with status badges and per-file Open-in-Editor buttons, and a
+  color-tinted unified diff viewer (single file or All changed files). Outside
+  demo mode in a Git repository, it also provides **Stage & Commit**, **Push**,
+  and **Create PR** actions backed by `zest_core::workspace_changes`. A clean
+  tree shows "Working tree clean."; an unavailable snapshot shows "Git changes
+  unavailable".
 - A tool row that edited a file shows its diff when expanded in the transcript.
   A pull request's diff is shown on the Pull requests page; see
   [pull-requests](pull-requests.md).
