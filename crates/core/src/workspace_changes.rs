@@ -317,7 +317,7 @@ pub async fn inspect(
             .unwrap_or_default(),
         Ok(_) | Err(_) => return Ok(WorkspaceChangeSet::unavailable("git")),
     };
-    for entry in entries.iter().filter(|entry| entry.status == "??") {
+    for entry in entries.iter().filter(|entry| entry.status == "untracked") {
         if is_sensitive_path(&entry.path) {
             raw_diff.extend_from_slice(
                 format!(
@@ -1554,5 +1554,46 @@ mod tests {
 
         let snapshot = inspect(root, None, None).await.unwrap();
         assert!(snapshot.changed_files.is_empty());
+    }
+
+    /// `parse_status` names untracked entries "untracked"; the patch pass must use that name,
+    /// or untracked files are listed with no body to read.
+    #[tokio::test]
+    async fn untracked_file_bodies_are_in_the_patch() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        for args in [
+            &["init", "--quiet"][..],
+            &[
+                "-c",
+                "user.name=Zest Test",
+                "-c",
+                "user.email=zest-test@example.invalid",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "base",
+            ][..],
+        ] {
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success());
+        }
+        std::fs::write(root.join("notes.txt"), "first line\nsecond line\n").unwrap();
+
+        let snapshot = inspect(root, None, None).await.unwrap();
+        assert_eq!(snapshot.changed_files[0].status, "untracked");
+        assert!(
+            snapshot
+                .diff
+                .contains("+++ b/notes.txt\n@@ -0,0 +1,2 @@\n+first line\n+second line\n"),
+            "{}",
+            snapshot.diff
+        );
+        assert_eq!(snapshot.additions, 2);
     }
 }
