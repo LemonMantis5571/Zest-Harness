@@ -15,6 +15,7 @@ mod extras;
 mod projects;
 mod toasts;
 mod palette;
+mod model_picker;
 mod mcp;
 mod providers;
 mod launcher;
@@ -173,6 +174,7 @@ pub struct Workspace {
     /// Delegation card statuses at the last check, for alerting on changes; `None` before the first.
     delegation_seen: Option<HashMap<String, zest_coordinator::DelegationStatus>>,
     palette: Option<palette::Palette>,
+    model_picker: model_picker::Picker,
     mcp_page: mcp::McpPage,
     providers_page: providers::ProvidersPage,
     advisor_draft: advisor::AdvisorDraft,
@@ -298,6 +300,7 @@ impl Workspace {
         let board = board::Board::new(&project, cx);
         let branch = zest_core::worktree_chat::chat_git_baseline(&project.path).and_then(|(_, b)| b);
         let project_actions = zest_core::jobs::discover_project_actions(&project.path);
+        let model_picker = model_picker::Picker::new(window, cx);
         let mut ws = Self {
             board,
             projects: projects::ProjectPanels::default(),
@@ -322,6 +325,7 @@ impl Workspace {
             unread: Default::default(),
             delegation_seen: None,
             palette: None,
+            model_picker,
             mcp_page: mcp::McpPage::default(),
             providers_page: providers::ProvidersPage::default(),
             advisor_draft: advisor::AdvisorDraft::default(),
@@ -577,9 +581,12 @@ impl Workspace {
         )
         .detach();
         let owner = id.clone();
-        cx.subscribe(&view, move |ws, _, event: &native_view::ChooseModel, cx| {
+        cx.subscribe_in(&view, window, move |ws, _, event: &native_view::ChooseModel, w, cx| {
             ws.select_chat(&owner);
             ws.toggle_popover(ComposerPopover::Model(event.0), cx);
+            if matches!(ws.popover, Some(ComposerPopover::Model(_))) {
+                ws.open_model_picker(w, cx);
+            }
         })
         .detach();
         let owner = id.clone();
@@ -989,8 +996,13 @@ impl Workspace {
             return;
         }
         let owner = chat.thread.lock().unwrap().provider_id.clone();
+        let before = self.active.clone();
         if owner.as_deref().is_some_and(|id| id != provider) && !self.switch_provider(provider, window, cx) {
-            // The conversation continues in a copy on the new provider, or the switch failed.
+            // The conversation continues in a copy on the new provider, which is now the
+            // active chat and gets the choice; or the switch failed.
+            if self.active != before {
+                self.select_model(provider, model, effort, window, cx);
+            }
             cx.notify();
             return;
         }
@@ -3126,10 +3138,15 @@ impl Workspace {
         let positioned: AnyElement = match kind {
             ComposerPopover::Model(maybe_anchor) => {
                 let menu = self.render_model_popover(cx);
-                match maybe_anchor {
+                // Open on the chip as it is drawn now, which a resized window may have moved.
+                let chip = self.chats[&self.active].read(cx).model_chip.get();
+                let anchor = chip
+                    .map(|b| point(b.left(), b.top() - px(6.)))
+                    .or(maybe_anchor.map(|a| point(a.x - px(24.), a.y - px(20.))));
+                match anchor {
                     Some(anchor) => anchored()
                         .anchor(Anchor::BottomLeft)
-                        .position(point(anchor.x - px(24.), anchor.y - px(20.)))
+                        .position(anchor)
                         .snap_to_window_with_margin(px(12.))
                         .child(menu)
                         .into_any_element(),
@@ -3172,7 +3189,10 @@ impl Workspace {
                 .occlude()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |ws, _, _, cx| {
+                    cx.listener(move |ws, _, w, cx| {
+                        if backdrop_tag == "model" {
+                            ws.close_model_picker(w, cx);
+                        }
                         ws.popover = None;
                         ws.popover_dismissed = Some((std::time::Instant::now(), backdrop_tag));
                         ws.delete_confirm = None;
@@ -3648,289 +3668,6 @@ impl Workspace {
         }
 
         panel.into_any_element()
-    }
-
-    fn render_model_popover(&self, cx: &mut Context<Self>) -> AnyElement {
-        use crate::theme::{self, Icon};
-        let chat = self.chat(cx);
-        let selected = chat.options.lock().unwrap().clone();
-        let busy = self.chats[&self.active].read(cx).turn_active;
-
-        let mut menu = div()
-            .id("model-menu-popover")
-            .w(px(320.))
-            .max_h(px(420.))
-            .overflow_y_scroll()
-            .rounded(px(10.))
-            .bg(rgb(theme::popover()))
-            .border_1()
-            .border_color(rgb(theme::border()))
-            .shadow_lg()
-            .p_2()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-
-        if busy {
-            menu = menu.child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_size(px(11.5))
-                    .text_color(rgb(theme::muted_foreground()))
-                    .child("Model changes apply when this turn finishes."),
-            );
-        }
-
-        if self.project.demo {
-            menu = menu.child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_size(px(12.))
-                    .text_color(rgb(theme::muted_foreground()))
-                    .child("Offline demo provider"),
-            );
-        } else if self.project.config.providers.is_empty() {
-            menu = menu.child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_size(px(12.))
-                    .text_color(rgb(theme::muted_foreground()))
-                    .child("No providers configured yet."),
-            );
-        } else {
-            // Providers
-            let mut provider_list = div()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .px_2()
-                        .py(px(3.))
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme::muted_foreground()))
-                        .child("PROVIDER"),
-                );
-            for id in self.project.config.providers.keys() {
-                let is_selected = *id == selected.provider;
-                let id_click = id.clone();
-                provider_list = provider_list.child(
-                    div()
-                        .id(SharedString::from(format!("menu-provider-{id}")))
-                        .role(Role::Button)
-                        .tab_index(0)
-                        .cursor_pointer()
-                        .px_2()
-                        .py(px(6.))
-                        .rounded(px(6.))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_size(px(12.5))
-                        .when(is_selected, |d| d.bg(rgb(theme::secondary())))
-                        .hover(|s| s.bg(rgb(theme::secondary())))
-                        .on_click(cx.listener(move |ws, _, w, cx| {
-                            ws.select_model(&id_click, None, None, w, cx);
-                        }))
-                        .child(theme::provider_icon(id, None, 14.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(if is_selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .child(id.clone()),
-                        )
-                        .when(is_selected, |d| {
-                            d.child(theme::icon(Icon::Check, 13.).text_color(rgb(theme::primary())))
-                        }),
-                );
-            }
-            menu = menu.child(provider_list);
-
-            // Models & reasoning effort for the selected provider
-            if let Some(cfg) = self.project.config.providers.get(&selected.provider) {
-                let descriptor = zest_core::descriptor_from_config(&selected.provider, cfg);
-                let current = selected
-                    .model
-                    .as_deref()
-                    .unwrap_or(&descriptor.default_model);
-
-                let mut model_list = div()
-                    .pt_1()
-                    .border_t_1()
-                    .border_color(theme::alpha(theme::border(), 0.7))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .px_2()
-                            .py(px(3.))
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme::muted_foreground()))
-                            .child("MODEL"),
-                    );
-                for spec in &descriptor.models {
-                    let is_selected = current == spec.id;
-                    let (provider, model_id) = (selected.provider.clone(), spec.id.clone());
-                    model_list = model_list.child(
-                        div()
-                            .id(SharedString::from(format!("menu-model-{}", spec.id)))
-                            .role(Role::Button)
-                            .tab_index(0)
-                            .cursor_pointer()
-                            .px_2()
-                            .py(px(6.))
-                            .rounded(px(6.))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_size(px(12.5))
-                            .when(is_selected, |d| d.bg(rgb(theme::secondary())))
-                            .hover(|s| s.bg(rgb(theme::secondary())))
-                            .on_click(cx.listener(move |ws, _, w, cx| {
-                                ws.select_model(&provider, Some(model_id.clone()), None, w, cx);
-                                ws.popover = None;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_weight(if is_selected {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .child(spec.id.clone()),
-                            )
-                            .when(is_selected, |d| {
-                                d.child(
-                                    theme::icon(Icon::Check, 13.).text_color(rgb(theme::primary())),
-                                )
-                            }),
-                    );
-                }
-                menu = menu.child(model_list);
-
-                if let Some(spec) = descriptor.models.iter().find(|m| m.id == current)
-                    && !spec.efforts.is_empty()
-                {
-                    let mut efforts = div().px_1().flex().flex_wrap().gap_1();
-                    for e in &spec.efforts {
-                        let is_selected = selected.effort.as_deref() == Some(e.as_str());
-                        let (p, model_id, effort) =
-                            (selected.provider.clone(), spec.id.clone(), e.clone());
-                        efforts = efforts.child(
-                            div()
-                                .id(SharedString::from(format!("menu-effort-{e}")))
-                                .role(Role::Button)
-                                .tab_index(0)
-                                .cursor_pointer()
-                                .px(px(10.))
-                                .py(px(4.))
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(if is_selected {
-                                    theme::alpha(theme::primary(), 0.5)
-                                } else {
-                                    rgb(theme::border()).into()
-                                })
-                                .bg(if is_selected {
-                                    theme::alpha(theme::primary(), 0.14)
-                                } else {
-                                    rgb(theme::secondary()).into()
-                                })
-                                .text_size(px(11.5))
-                                .font_weight(if is_selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .hover(|s| s.bg(rgb(theme::accent())))
-                                .on_click(cx.listener(move |ws, _, w, cx| {
-                                    ws.select_model(
-                                        &p,
-                                        Some(model_id.clone()),
-                                        Some(effort.clone()),
-                                        w,
-                                        cx,
-                                    );
-                                    ws.popover = None;
-                                    cx.notify();
-                                }))
-                                .child(e.clone()),
-                        );
-                    }
-                    menu = menu.child(
-                        div()
-                            .pt_1()
-                            .border_t_1()
-                            .border_color(theme::alpha(theme::border(), 0.7))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py(px(3.))
-                                    .text_size(px(10.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(theme::muted_foreground()))
-                                    .child("REASONING EFFORT"),
-                            )
-                            .child(efforts),
-                    );
-                }
-            }
-        }
-
-        // Footer shortcut to Customize > Providers
-        menu = menu.child(
-            div()
-                .pt_1()
-                .border_t_1()
-                .border_color(theme::alpha(theme::border(), 0.7))
-                .child(
-                    div()
-                        .id("menu-manage-providers")
-                        .role(Role::Button)
-                        .tab_index(0)
-                        .cursor_pointer()
-                        .px_2()
-                        .py(px(6.))
-                        .rounded(px(6.))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_size(px(12.))
-                        .text_color(rgb(theme::muted_foreground()))
-                        .hover(|s| {
-                            s.bg(rgb(theme::secondary()))
-                                .text_color(rgb(theme::foreground()))
-                        })
-                        .on_click(cx.listener(|ws, _, w, cx| {
-                            ws.popover = None;
-                            ws.page(Panel::Providers, w, cx);
-                        }))
-                        .child(theme::icon(Icon::Settings, 13.))
-                        .child("Manage providers…"),
-                ),
-        );
-
-        menu.into_any_element()
     }
 }
 

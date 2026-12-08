@@ -194,6 +194,9 @@ struct Root {
     checkout_branch: Option<String>,
     /// The counts the user dismissed the branch strip at; it returns when they change.
     strip_hidden: Option<zest_core::workspace_changes::GitDiffStats>,
+    /// Where the composer's model chip was last painted, so the model picker opens on it
+    /// wherever the window has moved it since.
+    pub model_chip: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     /// Cached project-relative `(path, is_dir)` entries for `@file` / `@folder` autocomplete.
     mention_paths: std::sync::Arc<Vec<(String, bool)>>,
     /// Highlighted index in the active `/slash` or `@mention` popup.
@@ -385,6 +388,7 @@ impl Root {
             git_stats: None,
             checkout_branch: None,
             strip_hidden: None,
+            model_chip: Default::default(),
             mention_paths: std::sync::Arc::new(Vec::new()),
             popup_selected: 0,
             popup_dismissed_text: None,

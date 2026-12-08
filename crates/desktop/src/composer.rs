@@ -548,6 +548,12 @@ impl Composer {
             return;
         }
         let text = self.text.trim().to_string();
+        if self.list_nav {
+            // Enter picks the list's selection, which the owner finds from the text, so the
+            // text stays put; an empty search still has a selection to pick.
+            cx.emit(ComposerEvent::Send { text, images: Vec::new() });
+            return;
+        }
         if text.is_empty() && self.images.is_empty() && !self.has_files {
             return;
         }

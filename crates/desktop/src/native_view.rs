@@ -1313,14 +1313,15 @@ impl Root {
             );
         }
         let model = session_parts(&self.session_label).0;
-        let (provider_id, effort) = self
+        let (provider_id, effort, provider_config) = self
             .native
             .as_ref()
             .map(|c| {
                 let opts = c.options.lock().unwrap();
-                (opts.provider.clone(), opts.effort.clone())
+                (opts.provider.clone(), opts.effort.clone(), c.project.config.providers.get(&opts.provider).cloned())
             })
             .unwrap_or_default();
+        let chip_bounds = self.model_chip.clone();
         let model_label = match effort.as_deref().filter(|e| !e.is_empty()) {
             Some(effort) => format!("{model} · {effort}"),
             None => model,
@@ -1342,7 +1343,21 @@ impl Root {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(crate::theme::model_text()))
                 .hover(|s| s.bg(alpha(theme::secondary(), 0.7)))
-                .child(theme::provider_icon(&provider_id, None, 14.))
+                .relative()
+                .child(
+                    canvas(
+                        move |bounds, window, _| {
+                            // The picker anchors to this; draw again when the chip has moved.
+                            if chip_bounds.replace(Some(bounds)) != Some(bounds) {
+                                window.refresh();
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .child(theme::provider_icon_for(&provider_id, provider_config.as_ref(), 14.))
                 .child(div().max_w(px(220.)).truncate().child(model_label))
                 .child(theme::icon(Icon::ChevronDown, 12.).opacity(0.6))
                 .on_click(cx.listener(|_, event: &ClickEvent, _, cx| {

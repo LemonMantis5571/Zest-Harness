@@ -483,11 +483,109 @@ pub(super) async fn check(handle: WindowHandle<Workspace>, cx: &mut AsyncApp) {
             "Edited after restart"
         );
     });
+    model_picker_check(handle, cx).await;
     println!(
-        "SELFTEST native_workspace: PASS chat, queue edit and resume after reopen, run records, wire context, checkpoint fork, split, committed changes after reopen, deny/allow, question, file attachment, file preview, transcript search, side chat isolation and workbench"
+        "SELFTEST native_workspace: PASS chat, queue edit and resume after reopen, run records, wire context, checkpoint fork, split, model picker, committed changes after reopen, deny/allow, question, file attachment, file preview, transcript search, side chat isolation and workbench"
     );
     board::selftest::check(handle, cx).await;
     cx.update(|cx| cx.quit());
+}
+
+/// The model picker: `/model` opens it with the search field focused, typing narrows it across
+/// providers, Enter picks the highlighted model (staying open for its effort), a running turn
+/// refuses a pick, and Escape closes it. Then Enter in the command palette runs what its search
+/// found.
+async fn model_picker_check(handle: WindowHandle<Workspace>, cx: &mut AsyncApp) {
+    let root = handle
+        .update(cx, |ws, w, cx| {
+            ws.new_chat(w, cx);
+            for id in ["anthropic", "anthropic-work"] {
+                ws.project.config.providers.insert(
+                    id.into(),
+                    zest_core::ProviderConfig::Anthropic {
+                        api_key_env: "ZEST_SELFTEST_NO_KEY".into(),
+                        model: None,
+                        credential: None,
+                    },
+                );
+            }
+            ws.chats[&ws.active].clone()
+        })
+        .unwrap();
+    root.update(cx, |r, cx| r.submit_native("/model", &[], cx));
+    settle(cx, 50).await;
+    handle
+        .update(cx, |ws, w, cx| {
+            assert!(matches!(ws.popover, Some(ComposerPopover::Model(None))));
+            assert!(ws.model_picker.input.read(cx).focus.is_focused(w));
+            assert_eq!(ws.model_rows(cx).len(), 2 * zest_core::provider::ANTHROPIC_KNOWN_MODELS.len());
+            let _ = ws.render_model_popover(cx);
+            let input = ws.model_picker.input.clone();
+            input.update(cx, |c, cx| c.replace_text_in_range(None, "work haiku", w, cx));
+        })
+        .unwrap();
+    settle(cx, 50).await;
+    handle
+        .update(cx, |ws, _, cx| {
+            assert_eq!(ws.model_rows(cx).len(), 1);
+        })
+        .unwrap();
+    handle
+        .update(cx, |_, w, cx| w.dispatch_keystroke(key("enter"), cx))
+        .unwrap();
+    settle(cx, 50).await;
+    handle
+        .update(cx, |ws, w, cx| {
+            let picked = ws.chat(cx).options.lock().unwrap().clone();
+            assert_eq!(picked.provider, "anthropic-work");
+            assert_eq!(picked.model.as_deref(), Some("claude-haiku-5-5"));
+            assert!(
+                matches!(ws.popover, Some(ComposerPopover::Model(_))),
+                "a model with efforts keeps the picker open"
+            );
+            assert!(ws.model_picker.input.read(cx).text.is_empty(), "the search clears for the effort step");
+            let _ = ws.render_model_popover(cx);
+            ws.select_model("anthropic-work", Some("claude-haiku-5-5".into()), Some("high".into()), w, cx);
+            ws.chats[&ws.active].update(cx, |r, _| r.turn_active = true);
+            ws.pick_model("anthropic".into(), "claude-opus-5-5".into(), w, cx);
+            assert_eq!(ws.chat(cx).options.lock().unwrap().provider, "anthropic-work", "a running turn refuses a pick");
+            ws.chats[&ws.active].update(cx, |r, _| r.turn_active = false);
+            ws.pick_model("anthropic-work".into(), "claude-haiku-5-5".into(), w, cx);
+            assert_eq!(
+                ws.chat(cx).options.lock().unwrap().effort.as_deref(),
+                Some("high"),
+                "picking the current model again keeps its effort"
+            );
+        })
+        .unwrap();
+    handle
+        .update(cx, |_, w, cx| w.dispatch_keystroke(key("escape"), cx))
+        .unwrap();
+    settle(cx, 50).await;
+    handle
+        .update(cx, |ws, w, cx| {
+            assert!(ws.popover.is_none(), "Escape closes the picker");
+            assert!(ws.chats[&ws.active].read(cx).composer.read(cx).focus.is_focused(w));
+            ws.project.config.providers.remove("anthropic");
+            ws.project.config.providers.remove("anthropic-work");
+            // The palette's field keeps its text on Enter, so Enter runs the filtered selection.
+            ws.toggle_palette(w, cx);
+            let input = ws.palette.as_ref().unwrap().input.clone();
+            input.update(cx, |c, cx| c.replace_text_in_range(None, "appearance", w, cx));
+        })
+        .unwrap();
+    settle(cx, 50).await;
+    handle
+        .update(cx, |_, w, cx| w.dispatch_keystroke(key("enter"), cx))
+        .unwrap();
+    settle(cx, 50).await;
+    handle
+        .update(cx, |ws, w, cx| {
+            assert!(ws.palette.is_none());
+            assert_eq!(ws.panel, Panel::Appearance, "Enter runs the item the search found");
+            ws.page(Panel::Chat, w, cx);
+        })
+        .unwrap();
 }
 
 #[cfg(test)]
