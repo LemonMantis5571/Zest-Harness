@@ -1,4 +1,5 @@
 //! Read-only GitHub pull request inspection for desktop frontends.
+use crate::process_job::HideConsoleWindow;
 use crate::{PullRequestLink, ThreadGitContext, WorkspaceChangeSet};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -69,6 +70,7 @@ async fn lookup_pull_request(root: &Path) -> PullRequestLookup {
     let output = match tokio::time::timeout(
         Duration::from_secs(3),
         Command::new("gh")
+            .hide_console_window()
             .args([
                 "pr",
                 "view",
@@ -110,6 +112,7 @@ async fn fetch_github_pull_request_diff(root: &Path, number: u64) -> Option<Vec<
     let output = match tokio::time::timeout(
         Duration::from_secs(30),
         Command::new("gh")
+            .hide_console_window()
             .args(["pr", "diff", &number.to_string()])
             .current_dir(root)
             .stdout(Stdio::piped())
@@ -229,6 +232,7 @@ pub async fn status(root: &Path, number: u64) -> Result<PullRequestStatus, Strin
     let output = tokio::time::timeout(
         Duration::from_secs(10),
         Command::new("gh")
+            .hide_console_window()
             .args([
                 "pr",
                 "view",

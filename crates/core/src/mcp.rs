@@ -31,6 +31,7 @@
 
 mod http;
 
+use crate::process_job::HideConsoleWindow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -507,6 +508,7 @@ impl McpServer {
 
     async fn spawn_process(&self) -> Result<StdioConnection, String> {
         let mut command = Command::new(resolve_program(&self.config.command));
+        command.hide_console_window();
         command
             .args(&self.config.args)
             .current_dir(&self.cwd)
