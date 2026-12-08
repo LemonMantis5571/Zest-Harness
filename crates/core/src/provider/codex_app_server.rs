@@ -23,8 +23,11 @@ use crate::anthropic::types::Usage;
 use crate::auth::{detect_codex_cli, AuthStatus};
 use crate::config::DEFAULT_CODEX_MODEL;
 use crate::error::{HarnessError, Result, PROVIDER_MESSAGE_PREFIX};
+use crate::secret_guard::SecretSnapshot;
 use crate::thread::new_id;
-use crate::tools::approval::{ApprovalDecision, ApprovalPolicy, PolicyOutcome, ToolRisk};
+use crate::tools::approval::{
+    ApprovalDecision, ApprovalMode, ApprovalPolicy, PolicyOutcome, ToolRisk,
+};
 use crate::tools::bash::auto_eligible_for_external_provider;
 use crate::tools::external_agent::{
     prepare_external_command, resolve_program, scrub_secret_environment,
@@ -56,6 +59,33 @@ fn allowed(decision: ApprovalDecision) -> bool {
     )
 }
 
+/// Close the card an approval drew. The card is keyed by the approval id,
+/// which no later Codex item reuses, so without this it stayed
+/// `awaiting_approval` after the user decided.
+fn settle_card(
+    on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
+    tool_name: &str,
+    approval_id: &str,
+    subject: &str,
+    allowed: bool,
+) {
+    let verdict = if allowed { "Allowed" } else { "Denied" };
+    let summary = if subject.is_empty() {
+        verdict.to_string()
+    } else {
+        format!("{verdict}: {subject}")
+    };
+    on_event(StreamEvent::ToolCallResult {
+        name: tool_name,
+        id: approval_id,
+        summary: &summary,
+        is_error: !allowed,
+        path: None,
+        diff: None,
+        metadata: None,
+    });
+}
+
 /// Record "Allow for session" so the next call does not ask again.
 ///
 /// Without this the button was indistinguishable from Allow once, which is the
@@ -77,21 +107,50 @@ fn remember(
     }
 }
 
-/// How Zest launches a Codex turn.
+/// How Zest launches a Codex turn, by the chat's approval mode.
 ///
-/// `on-request` + `workspace-write` is Codex Auto: in-workspace edits never
-/// raise `item/fileChange/requestApproval`. A host that never sees the write
-/// cannot deny it — that is how safety-fence leaked `.env` after Zest had
-/// already blocked the `.git` delete. A hosted turn therefore uses a read-only
-/// sandbox so every write has to ask. No host keeps the old unattended pair.
+/// Auto and Accept edits get Codex's own Auto (`on-request` + `workspace-write`):
+/// in-workspace edits and commands run without asking, anything that needs more
+/// asks. Running them read-only instead made every edit, build and test ask, so
+/// Auto behaved like Ask. Under a write sandbox Zest no longer sees a write
+/// before it lands, so secret files are guarded after the fact (`guards_secrets`,
+/// [`crate::secret_guard`]) — the `.env` that safety-fence once leaked still asks.
+/// Ask and Plan stay read-only so every write asks or is refused.
 struct CodexLaunchPolicy {
     approval_policy: &'static str,
     thread_sandbox: &'static str,
     turn_sandbox: &'static str,
 }
 
-fn launch_policy(has_host: bool, allow_tool_use: bool, bypass_mode: bool) -> CodexLaunchPolicy {
-    if has_host && !(allow_tool_use && bypass_mode) {
+impl CodexLaunchPolicy {
+    /// Whether secret files have to be checked when the turn ends: Codex may write
+    /// without asking, and the user has not chosen Bypass.
+    fn guards_secrets(&self, mode: Option<ApprovalMode>) -> bool {
+        self.thread_sandbox == THREAD_SANDBOX_WRITE && mode != Some(ApprovalMode::Bypass)
+    }
+}
+
+fn launch_policy(
+    has_host: bool,
+    allow_tool_use: bool,
+    mode: Option<ApprovalMode>,
+) -> CodexLaunchPolicy {
+    let write = |approval_policy| CodexLaunchPolicy {
+        approval_policy,
+        thread_sandbox: THREAD_SANDBOX_WRITE,
+        turn_sandbox: TURN_SANDBOX_WRITE,
+    };
+    if has_host && allow_tool_use {
+        match mode {
+            Some(ApprovalMode::Bypass) => write("never"),
+            Some(ApprovalMode::Auto | ApprovalMode::AcceptEdits) => write("on-request"),
+            _ => CodexLaunchPolicy {
+                approval_policy: "on-request",
+                thread_sandbox: THREAD_SANDBOX_READ_ONLY,
+                turn_sandbox: TURN_SANDBOX_READ_ONLY,
+            },
+        }
+    } else if has_host {
         CodexLaunchPolicy {
             approval_policy: "on-request",
             thread_sandbox: THREAD_SANDBOX_READ_ONLY,
@@ -391,18 +450,12 @@ impl CodexAppServerProvider {
             }
         };
 
-        let bypass_mode = req
+        let mode = req
             .interaction
             .as_ref()
             .and_then(|host| host.approval_policy())
-            .and_then(|policy| {
-                policy
-                    .lock()
-                    .ok()
-                    .map(|guard| guard.mode() == crate::tools::approval::ApprovalMode::Bypass)
-            })
-            .unwrap_or(false);
-        let policy = launch_policy(req.interaction.is_some(), req.allow_tool_use, bypass_mode);
+            .and_then(|policy| policy.lock().ok().map(|guard| guard.mode()));
+        let policy = launch_policy(req.interaction.is_some(), req.allow_tool_use, mode);
         let thread_params = thread_start_params(
             &self.root,
             &req.model,
@@ -530,6 +583,14 @@ impl CodexAppServerProvider {
             });
         }
         let prompt = prompt_for_turn(req, req.provider_session.is_none() || !resumed);
+        let secrets = if policy.guards_secrets(mode) {
+            let root = self.root.clone();
+            tokio::task::spawn_blocking(move || SecretSnapshot::take(&root))
+                .await
+                .ok()
+        } else {
+            None
+        };
         let turn_response = rpc_request(
             &mut process,
             &mut request_id,
@@ -552,48 +613,56 @@ impl CodexAppServerProvider {
         .await?;
         let mut turn_id = parse_turn_id(&turn_response);
 
-        loop {
-            let message = match process.next(self.timeout(), req.cancel.as_ref()).await {
-                Ok(Some(message)) => message,
-                Ok(None) => return Err(HarnessError::PrematureEof),
-                Err(HarnessError::Cancelled) => {
-                    if let Some(turn_id) = turn_id.as_deref() {
-                        let _ = process
-                            .send(&json!({
-                                "id": request_id,
-                                "method": "turn/interrupt",
-                                "params": {"threadId": thread_id, "turnId": turn_id}
-                            }))
-                            .await;
+        let outcome: Result<()> = async {
+            loop {
+                let message = match process.next(self.timeout(), req.cancel.as_ref()).await {
+                    Ok(Some(message)) => message,
+                    Ok(None) => return Err(HarnessError::PrematureEof),
+                    Err(HarnessError::Cancelled) => {
+                        if let Some(turn_id) = turn_id.as_deref() {
+                            let _ = process
+                                .send(&json!({
+                                    "id": request_id,
+                                    "method": "turn/interrupt",
+                                    "params": {"threadId": thread_id, "turnId": turn_id}
+                                }))
+                                .await;
+                        }
+                        let _ = process.kill().await;
+                        return Err(HarnessError::Cancelled);
                     }
-                    let _ = process.kill().await;
-                    return Err(HarnessError::Cancelled);
+                    Err(error) => return Err(error),
+                };
+                if is_response_for(&message, request_id.saturating_sub(1)) {
+                    if let Some(value) = message.get("result") {
+                        turn_id = parse_turn_id(value).or(turn_id);
+                    }
+                    if message.get("error").is_some() {
+                        return Err(protocol_error(&message));
+                    }
+                    continue;
                 }
-                Err(error) => return Err(error),
-            };
-            if is_response_for(&message, request_id.saturating_sub(1)) {
-                if let Some(value) = message.get("result") {
-                    turn_id = parse_turn_id(value).or(turn_id);
-                }
-                if message.get("error").is_some() {
-                    return Err(protocol_error(&message));
-                }
-                continue;
-            }
-            if message.get("method").is_some() {
-                let done = handle_message(
-                    &mut process,
-                    &message,
-                    &mut state,
-                    req.interaction.clone(),
-                    on_event,
-                )
-                .await?;
-                if done {
-                    break;
+                if message.get("method").is_some() {
+                    let done = handle_message(
+                        &mut process,
+                        &message,
+                        &mut state,
+                        req.interaction.clone(),
+                        on_event,
+                    )
+                    .await?;
+                    if done {
+                        break;
+                    }
                 }
             }
+            Ok(())
         }
+        .await;
+        if let Some(secrets) = secrets {
+            settle_secrets(&secrets, outcome.is_ok(), req.interaction.clone(), on_event).await;
+        }
+        outcome?;
 
         if state.text.trim().is_empty() {
             return Err(HarnessError::Other(
@@ -857,6 +926,92 @@ async fn handle_message(
         _ => {}
     }
     Ok(false)
+}
+
+/// Checks the secret files after a turn that could write them without asking.
+/// After a finished turn each change is put to the user like a file-change
+/// approval (a session grant or the mode may already allow it); a refused,
+/// unanswered or interrupted one is undone. Each outcome shows as an activity row.
+async fn settle_secrets(
+    snapshot: &SecretSnapshot,
+    finished: bool,
+    interaction: Option<Arc<dyn ProviderInteractionHost>>,
+    on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
+) {
+    let changes = {
+        let snapshot = snapshot.clone();
+        tokio::task::spawn_blocking(move || snapshot.changes())
+            .await
+            .unwrap_or_default()
+    };
+    let policy = interaction.as_ref().and_then(|host| host.approval_policy());
+    for (index, change) in changes.iter().enumerate() {
+        let keep = if !finished {
+            false
+        } else {
+            match preview_permission(
+                policy.as_ref(),
+                FILE_CHANGE_TOOL,
+                &change.path,
+                ToolRisk::Sensitive,
+                false,
+            ) {
+                PolicyOutcome::Allow => true,
+                PolicyOutcome::Block(_) => false,
+                PolicyOutcome::Ask => match interaction.as_ref() {
+                    Some(host) => {
+                        let approval_id = new_id("secret-change");
+                        host.prepare_file_change_approval(&approval_id).await;
+                        let reason = format!(
+                            "Codex {} without asking. Keep it? Deny puts the file back as it was.",
+                            change.describe()
+                        );
+                        on_event(StreamEvent::ApprovalNeeded {
+                            approval_id: approval_id.clone(),
+                            tool_name: FILE_CHANGE_TOOL.into(),
+                            tool_call_id: approval_id.clone(),
+                            risk: ToolRisk::Sensitive,
+                            path: change.path.clone(),
+                            summary: reason.clone(),
+                            diff: String::new(),
+                        });
+                        let keep = allowed(
+                            host.decide_file_change(ProviderFileChangeRequest {
+                                approval_id: approval_id.clone(),
+                                path: Some(change.path.clone()),
+                                diff: None,
+                                reason: Some(reason),
+                            })
+                            .await,
+                        );
+                        settle_card(on_event, FILE_CHANGE_TOOL, &approval_id, &change.path, keep);
+                        keep
+                    }
+                    None => false,
+                },
+            }
+        };
+        let id = format!("secret-guard-{index}");
+        let (title, status) = if keep {
+            (format!("Kept: Codex {}", change.describe()), "done")
+        } else {
+            match snapshot.undo(change) {
+                Ok(()) => (
+                    format!("Undone: Codex {} without approval", change.describe()),
+                    "failed",
+                ),
+                Err(error) => (
+                    format!("Could not undo: Codex {} ({error})", change.describe()),
+                    "failed",
+                ),
+            }
+        };
+        on_event(StreamEvent::ProviderActivity {
+            id: &id,
+            title: &title,
+            status,
+        });
+    }
 }
 
 async fn server_request_result(
@@ -1699,28 +1854,46 @@ mod tests {
     }
 
     #[test]
-    fn a_hosted_turn_asks_before_workspace_writes() {
-        // `on-request` + `workspace-write` is Codex Auto: in-repo edits never
-        // raise a file-change card. A host has to force the read-only pair
-        // unless the user explicitly chose Bypass mode.
-        let policy = launch_policy(true, true, false);
-        assert_eq!(policy.approval_policy, "on-request");
-        assert_eq!(policy.thread_sandbox, "read-only");
-        assert_eq!(policy.turn_sandbox, "readOnly");
-        let turn = turn_sandbox_policy(policy.turn_sandbox, std::path::Path::new("C:/workspace"));
-        assert_eq!(turn["type"], "readOnly");
-        assert!(turn.get("writableRoots").is_none());
-
-        let bypass = launch_policy(true, true, true);
+    fn each_approval_mode_gets_the_matching_codex_sandbox() {
+        // Ask and Plan: read-only, so every write asks or is refused.
+        for mode in [Some(ApprovalMode::Manual), Some(ApprovalMode::Plan), None] {
+            let policy = launch_policy(true, true, mode);
+            assert_eq!(policy.approval_policy, "on-request", "{mode:?}");
+            assert_eq!(policy.thread_sandbox, "read-only", "{mode:?}");
+            assert_eq!(policy.turn_sandbox, "readOnly", "{mode:?}");
+            assert!(!policy.guards_secrets(mode));
+            let turn =
+                turn_sandbox_policy(policy.turn_sandbox, std::path::Path::new("C:/workspace"));
+            assert_eq!(turn["type"], "readOnly");
+            assert!(turn.get("writableRoots").is_none());
+        }
+        // Auto and Accept edits: Codex's own Auto, with secret files checked after the turn.
+        for mode in [Some(ApprovalMode::Auto), Some(ApprovalMode::AcceptEdits)] {
+            let policy = launch_policy(true, true, mode);
+            assert_eq!(policy.approval_policy, "on-request", "{mode:?}");
+            assert_eq!(policy.thread_sandbox, "workspace-write", "{mode:?}");
+            assert_eq!(policy.turn_sandbox, "workspaceWrite", "{mode:?}");
+            assert!(policy.guards_secrets(mode), "{mode:?}");
+        }
+        // Bypass: nothing asks and nothing is checked.
+        let bypass = launch_policy(true, true, Some(ApprovalMode::Bypass));
         assert_eq!(bypass.approval_policy, "never");
         assert_eq!(bypass.thread_sandbox, "workspace-write");
         assert_eq!(bypass.turn_sandbox, "workspaceWrite");
+        assert!(!bypass.guards_secrets(Some(ApprovalMode::Bypass)));
+        // A hosted turn without tools stays read-only whatever the mode.
+        let side = launch_policy(true, false, Some(ApprovalMode::Bypass));
+        assert_eq!(side.thread_sandbox, "read-only");
     }
 
     #[test]
     fn an_unhosted_turn_keeps_the_unattended_write_sandbox() {
-        let policy = launch_policy(false, true, false);
+        let policy = launch_policy(false, true, None);
         assert_eq!(policy.approval_policy, "never");
+        assert!(
+            policy.guards_secrets(None),
+            "no one is there to ask, so secret writes are undone"
+        );
         assert_eq!(policy.thread_sandbox, "workspace-write");
         assert_eq!(policy.turn_sandbox, "workspaceWrite");
         let turn = turn_sandbox_policy(policy.turn_sandbox, std::path::Path::new("C:/workspace"));
@@ -1730,7 +1903,7 @@ mod tests {
 
     #[test]
     fn a_side_turn_is_ephemeral_and_read_only_without_a_host() {
-        let policy = launch_policy(false, false, true);
+        let policy = launch_policy(false, false, Some(ApprovalMode::Bypass));
         assert_eq!(policy.approval_policy, "never");
         assert_eq!(policy.thread_sandbox, THREAD_SANDBOX_READ_ONLY);
         assert_eq!(policy.turn_sandbox, TURN_SANDBOX_READ_ONLY);
