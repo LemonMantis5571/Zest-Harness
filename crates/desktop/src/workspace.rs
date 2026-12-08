@@ -3419,6 +3419,9 @@ impl Workspace {
                 div()
                     .id(SharedString::from(format!("mode-opt-{index}")))
                     .role(Role::Button)
+                    // Named so screen readers and gpui-control can pick a mode.
+                    .aria_label(format!("{label} mode"))
+                    .aria_description(hint)
                     .tab_index(0)
                     .cursor_pointer()
                     .px_2()
