@@ -58,12 +58,44 @@ impl Drop for ProcessJob {
     }
 }
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Start a console program without a console window of its own.
+///
+/// The desktop app has no console, so Windows gives each console child it
+/// starts a new one, which Windows 11 shows as a Windows Terminal window: a
+/// turn that ran `git`, `reg.exe` or an MCP server opened one window each.
+/// Every spawn goes through this or [`windows_creation_flags`]; the
+/// `every_spawn_hides_its_console_window` test holds the crate to that.
+pub trait HideConsoleWindow {
+    fn hide_console_window(&mut self) -> &mut Self;
+}
+
+impl HideConsoleWindow for std::process::Command {
+    fn hide_console_window(&mut self) -> &mut Self {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            self.creation_flags(CREATE_NO_WINDOW);
+        }
+        self
+    }
+}
+
+impl HideConsoleWindow for tokio::process::Command {
+    fn hide_console_window(&mut self) -> &mut Self {
+        #[cfg(windows)]
+        self.creation_flags(CREATE_NO_WINDOW);
+        self
+    }
+}
+
 /// Flags for a GUI-hosted command that must not flash a console, and that
 /// stays suspended until it is in a job — otherwise `cmd` can start `ping`
 /// before assignment and that child survives the timeout.
 #[cfg(windows)]
 pub fn windows_creation_flags() -> u32 {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
     CREATE_NO_WINDOW | CREATE_SUSPENDED
 }
@@ -138,6 +170,7 @@ pub fn terminate_process_tree(pid: u32) {
     #[cfg(windows)]
     {
         let _ = std::process::Command::new("taskkill")
+            .hide_console_window()
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -226,4 +259,79 @@ fn close_handle(handle: windows_sys::Win32::Foundation::HANDLE) {
 #[cfg(windows)]
 fn valid_handle(handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
     !handle.is_null() && handle != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    /// Spawns that never run on Windows, or whose callers set the flags.
+    const EXEMPT: &[&str] = &[
+        // `bash::shell_command`: every caller applies `windows_creation_flags`.
+        "tokio::process::Command::new(\"cmd\")",
+        "Command::new(\"sh\")",
+        "Command::new(\"kill\")",
+        "Command::new(\"open\")",
+        "Command::new(\"xdg-open\")",
+    ];
+
+    const HIDDEN: &[&str] = &[
+        "hide_console_window",
+        "creation_flags",
+        "prepare_sync_external_command",
+        "spawn_command",
+    ];
+
+    fn production_source(text: &str) -> &str {
+        text.find("#[cfg(test)]\nmod tests")
+            .map_or(text, |end| &text[..end])
+    }
+
+    fn unhidden_spawns(dir: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                unhidden_spawns(&path, found);
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            if !name.ends_with(".rs") || name.ends_with("_test.rs") || name == "tests.rs" {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("\r\n", "\n");
+            let lines: Vec<&str> = production_source(&text).lines().collect();
+            for (index, line) in lines.iter().enumerate() {
+                if !line.contains("Command::new(") || line.trim_start().starts_with("//") {
+                    continue;
+                }
+                if EXEMPT.iter().any(|exempt| line.contains(exempt)) {
+                    continue;
+                }
+                let window = &lines[index..lines.len().min(index + 45)];
+                if !window
+                    .iter()
+                    .any(|line| HIDDEN.iter().any(|hidden| line.contains(hidden)))
+                {
+                    found.push(format!("{}:{}: {}", path.display(), index + 1, line.trim()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_spawn_hides_its_console_window() {
+        let mut found = Vec::new();
+        unhidden_spawns(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        assert!(
+            found.is_empty(),
+            "these spawns open a console window from the desktop app; call \
+             `.hide_console_window()` on them:\n{}",
+            found.join("\n")
+        );
+    }
 }

@@ -580,6 +580,8 @@ pub enum TraceKind {
     Recorded { label: String, status: String },
     Thinking { live: bool, secs: f32 },
     Tool { name: String, status: ToolStatus, secs: f32 },
+    /// The `steps` rows right after this one, folded away; `secs` from their saved times.
+    Fold { steps: usize, secs: Option<f32>, failed: usize },
 }
 
 /// One collapsible row of an agent turn (reasoning or a tool call). Its body is an ordinary `Doc`, so
@@ -599,54 +601,72 @@ pub fn render_trace(
     tr: &Trace,
     doc: &Rc<Doc>,
     shared: &SharedRef,
-    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    root: Option<&std::path::Path>,
+    on_toggle: Rc<dyn Fn(&mut Window, &mut App)>,
 ) -> AnyElement {
     use crate::theme::{self, Icon};
-    let (label, badge, badge_color, glyph, running) = match &tr.kind {
+    // One quiet line per step: an icon, what happened in plain words, and the
+    // command or path it touched. Failure tints the icon instead of adding words.
+    let (step, badge, running, failed) = match &tr.kind {
         TraceKind::Recorded { label, status } => {
-            let failed = matches!(status.as_str(), "error" | "failed");
+            let running = status == "running";
             (
-                label.clone(),
-                status.clone(),
-                if failed { theme::destructive() } else { muted() },
-                if failed { Icon::X } else { trace_icon(label) },
-                status == "running",
+                describe_step(label, &tr.title, running, root),
+                String::new(),
+                running,
+                matches!(status.as_str(), "error" | "failed"),
             )
         }
-        TraceKind::Thinking { live: true, .. } => ("Thinking".to_string(), String::new(), muted(), Icon::Brain, true),
-        TraceKind::Thinking { secs, .. } => ("Thought".to_string(), format!("for {:.0}s", secs.max(1.0)), muted(), Icon::Brain, false),
-        TraceKind::Tool { name, status, secs, .. } => (
-            name.clone(),
-            match status {
-                ToolStatus::Running => "running\u{2026}".to_string(),
-                ToolStatus::Ok | ToolStatus::Error => format!("{secs:.1}s"),
+        TraceKind::Thinking { live, secs } => (
+            Step {
+                icon: Icon::Brain,
+                text: if *live { "Thinking" } else { "Thought" }.to_string(),
+                detail: None,
+                mono: false,
             },
-            match status {
-                ToolStatus::Error => theme::destructive(),
-                _ => muted(),
-            },
-            match status {
-                ToolStatus::Error => Icon::X,
-                _ => trace_icon(name),
-            },
-            *status == ToolStatus::Running,
+            if *live { String::new() } else { format!("{:.0}s", secs.max(1.0)) },
+            *live,
+            false,
         ),
+        TraceKind::Fold { steps, secs, failed } => (
+            Step { icon: Icon::ListChecks, text: fold_label(*steps, *secs, *failed), detail: None, mono: false },
+            String::new(),
+            false,
+            *failed > 0,
+        ),
+        TraceKind::Tool { name, status, secs, .. } => {
+            let running = *status == ToolStatus::Running;
+            (
+                describe_step(name, &tr.title, running, root),
+                if running { String::new() } else { format!("{secs:.1}s") },
+                running,
+                *status == ToolStatus::Error,
+            )
+        }
     };
-    let failed = badge_color == theme::destructive();
     let is_thinking = matches!(tr.kind, TraceKind::Thinking { .. });
-    let has_body = !doc.units.is_empty();
+    // A fold has no body of its own: its steps are the rows after it.
+    let has_body = !doc.units.is_empty() || matches!(tr.kind, TraceKind::Fold { .. });
     let sh = shared.clone();
     let group = SharedString::from(format!("trace-{msg}"));
-    let aria = format!("{label} {}", tr.title);
-    let title_el = if running {
-        div()
-            .flex_none()
-            .child(theme::shimmer_text(("trace-shimmer", msg), label, muted(), fg(), 2000))
-            .into_any_element()
-    } else {
-        div().flex_none().child(label).into_any_element()
+    let aria = match &step.detail {
+        Some(detail) => format!("{} {detail}", step.text),
+        None => step.text.clone(),
+    } + if failed && !matches!(tr.kind, TraceKind::Fold { .. }) { ", failed" } else { "" };
+    let text_el = {
+        let base = div().when(step.mono, |d| d.font_family(MONO).text_size(px(13.)));
+        if running {
+            base.flex_none().child(theme::shimmer_text(("trace-shimmer", msg), step.text.clone(), muted(), fg(), 2000))
+                .into_any_element()
+        } else if step.detail.is_none() {
+            // A row that is only its text (a command) truncates it instead of the detail.
+            base.min_w_0().truncate().child(step.text.clone()).into_any_element()
+        } else {
+            base.flex_none().child(step.text.clone()).into_any_element()
+        }
     };
-    let chevron = theme::icon(Icon::ChevronRight, 16.)
+    let icon_color = if failed { theme::destructive() } else { muted() };
+    let chevron = theme::icon(Icon::ChevronRight, 14.)
         .with_transformation(Transformation::rotate(radians(if tr.open {
             std::f32::consts::FRAC_PI_2
         } else {
@@ -679,18 +699,58 @@ pub fn render_trace(
                 .gap_2()
                 .cursor_pointer()
                 .text_size(px(14.))
-                .text_color(rgb(if failed { theme::destructive() } else { muted() }))
+                .text_color(rgb(muted()))
                 .hover(|s| s.text_color(rgb(fg())))
                 .child(
-                    theme::icon(glyph, 16.)
-                        .text_color(rgb(if failed { theme::destructive() } else { muted() }))
-                        .group_hover(group, |s| s.text_color(rgb(fg()))),
+                    div()
+                        .flex_none()
+                        .w(px(18.))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            theme::icon(step.icon, 15.)
+                                .text_color(if failed {
+                                    theme::alpha(icon_color, 0.75)
+                                } else {
+                                    theme::alpha(icon_color, 0.8)
+                                })
+                                .group_hover(group, |s| s.text_color(rgb(fg()))),
+                        ),
                 )
-                .child(title_el)
-                .child(div().min_w_0().truncate().font_family(MONO).text_size(px(13.)).child(tr.title.clone()))
-                .child(div().flex_none().text_size(px(12.)).text_color(rgb(badge_color)).child(badge))
+                .child(text_el)
+                .when_some(step.detail.clone(), |d, detail| {
+                    d.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(MONO)
+                            .text_size(px(12.5))
+                            .text_color(theme::alpha(muted(), 0.8))
+                            .child(detail),
+                    )
+                })
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(theme::alpha(muted(), 0.7))
+                        .child(badge),
+                )
                 .when(has_body, |d| d.child(chevron))
-                .on_click(on_toggle),
+                // Screen readers (and gpui-control) open and close a row through
+                // Expand / Collapse rather than a click.
+                .on_a11y_action(accesskit::Action::Expand, {
+                    let toggle = on_toggle.clone();
+                    let open = tr.open;
+                    move |_, window, cx| if !open { toggle(window, cx) }
+                })
+                .on_a11y_action(accesskit::Action::Collapse, {
+                    let toggle = on_toggle.clone();
+                    let open = tr.open;
+                    move |_, window, cx| if open { toggle(window, cx) }
+                })
+                .on_click(move |_, window, cx| on_toggle(window, cx)),
         )
         .when(tr.open && has_body, |d| {
             let body = div()
@@ -712,6 +772,212 @@ pub fn render_trace(
             d.child(body)
         })
         .into_any_element()
+}
+
+/// What one step row says: an icon and plain words for what happened, with the
+/// command or path it touched. Modelled on t3code's work log and Detent's
+/// agent chat: Codex's `$ "C:\\...\\powershell.exe" -Command 'cargo test'`
+/// reads `cargo test`, and `Editing C:\\project\\src\\lib.rs` reads
+/// `Edited src/lib.rs`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Step {
+    pub icon: crate::theme::Icon,
+    pub text: String,
+    pub detail: Option<String>,
+    /// The text is itself a command, so it is set in the code face.
+    pub mono: bool,
+}
+
+pub(crate) fn describe_step(name: &str, title: &str, running: bool, root: Option<&std::path::Path>) -> Step {
+    use crate::theme::Icon;
+    let tense = |now: &str, past: &str| if running { now } else { past }.to_string();
+    let step = |icon, text: String, detail: Option<String>| Step {
+        icon,
+        text,
+        detail: detail.filter(|d| !d.is_empty()),
+        mono: false,
+    };
+    let command = |line: &str| {
+        let line = line.strip_prefix("$ ").unwrap_or(line);
+        Step {
+            icon: Icon::Terminal,
+            text: zest_core::tools::bash::display_command(line),
+            detail: None,
+            mono: true,
+        }
+    };
+    let title = title.trim();
+    let lower = name.to_ascii_lowercase();
+    if lower == "provider" {
+        // Provider-owned activity (Codex, Cursor, the secret guard): the title
+        // is all there is, written by `describe_started_item` and friends.
+        if title.starts_with("$ ") {
+            return command(title);
+        }
+        if let Some(path) = title.strip_prefix("Editing ") {
+            return match path {
+                "files" => step(Icon::SquarePen, tense("Editing files", "Edited files"), None),
+                path => step(Icon::SquarePen, tense("Editing", "Edited"), Some(relative_to(path, root))),
+            };
+        }
+        if let Some(tool) = title.strip_prefix("MCP ") {
+            return step(Icon::Plug, tool.to_string(), None);
+        }
+        if let Some(rest) = title.strip_prefix("Searching web") {
+            let query = rest.trim_start_matches(':').trim();
+            return step(Icon::Globe, tense("Searching the web", "Searched the web"), Some(query.to_string()));
+        }
+        if let Some(rest) = title.strip_prefix("Kept:") {
+            return step(Icon::ShieldCheck, "Kept".into(), Some(rest.trim().to_string()));
+        }
+        if title.starts_with("Undone:") || title.starts_with("Could not undo") {
+            return step(Icon::Shield, title.to_string(), None);
+        }
+        return step(Icon::Activity, title.to_string(), None);
+    }
+    let detail = (!title.is_empty()).then(|| relative_to(title, root));
+    match lower.as_str() {
+        "bash" | "shell" | "run_command" | "command" | "codex_command" => {
+            if title.is_empty() {
+                step(Icon::Terminal, tense("Running command", "Ran command"), None)
+            } else {
+                command(title)
+            }
+        }
+        "read_file" | "read" => step(Icon::Eye, tense("Reading", "Read"), detail),
+        "edit_file" | "edit" | "multi_edit" | "apply_patch" => step(Icon::SquarePen, tense("Editing", "Edited"), detail),
+        "write_file" | "write" => step(Icon::SquarePen, tense("Writing", "Wrote"), detail),
+        "codex_file_change" | "file_change" => step(Icon::SquarePen, "File change".into(), detail),
+        "glob" | "grep" | "search" | "list_dir" | "ls" => step(Icon::Search, tense("Searching", "Searched"), detail),
+        "web_search" => step(Icon::Globe, tense("Searching the web", "Searched the web"), detail),
+        "web_fetch" => step(Icon::Globe, tense("Fetching", "Fetched"), detail),
+        "delegate_external" | "delegate" => step(Icon::Bot, tense("Delegating", "Delegated"), detail),
+        "ask_user" | "question" => step(Icon::MessageSquare, "Asked".into(), detail),
+        "thought" | "thinking" => step(Icon::Brain, "Thought".into(), detail),
+        _ => step(trace_icon(name), humanize_tool(name), detail),
+    }
+}
+
+/// `mcp__github__create_issue` reads "Create issue", `browser_click` "Browser click".
+fn humanize_tool(name: &str) -> String {
+    let base = name.rsplit("__").next().unwrap_or(name).replace(['_', '-'], " ");
+    let mut chars = base.trim().chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => name.to_string(),
+    }
+}
+
+/// `text` with the project's own path removed, so `D:\\work\\app\\src\\lib.rs`
+/// reads `src/lib.rs`. Paths outside the project stay as they are.
+pub(crate) fn relative_to(text: &str, root: Option<&std::path::Path>) -> String {
+    let Some(root) = root.map(|r| r.to_string_lossy().replace('\\', "/")) else {
+        return text.to_string();
+    };
+    // `canonicalize` gives `\\?\C:\...` on Windows; the text never carries that prefix.
+    let root = root.strip_prefix("//?/").unwrap_or(&root).trim_end_matches('/');
+    if root.is_empty() {
+        return text.to_string();
+    }
+    let unified = text.replace("\\\\", "/").replace('\\', "/");
+    let lower = unified.to_ascii_lowercase();
+    let needle = format!("{}/", root.to_ascii_lowercase());
+    let mut out = String::with_capacity(unified.len());
+    let mut at = 0;
+    while let Some(found) = lower[at..].find(&needle) {
+        out.push_str(&unified[at..at + found]);
+        at += found + needle.len();
+    }
+    if at == 0 {
+        // Nothing was under the project: keep the original separators.
+        return text.to_string();
+    }
+    out.push_str(&unified[at..]);
+    out
+}
+
+/// "Worked for 42s · 6 steps · 1 failed"; "6 steps" when the steps saved no times.
+pub(crate) fn fold_label(steps: usize, secs: Option<f32>, failed: usize) -> String {
+    let mut label = match secs {
+        Some(secs) => {
+            let secs = secs.round().max(1.0) as u64;
+            let took = if secs < 60 { format!("{secs}s") } else { format!("{}m {}s", secs / 60, secs % 60) };
+            format!("Worked for {took} \u{b7} {steps} steps")
+        }
+        None => format!("{steps} steps"),
+    };
+    if failed > 0 {
+        label.push_str(&format!(" \u{b7} {failed} failed"));
+    }
+    label
+}
+
+/// The line a finished tool row shows from its result summary: the command for
+/// a shell run, whose summary opens with `cwd: ...`, otherwise the first line.
+pub(crate) fn summary_title(summary: &str) -> String {
+    let mut lines = summary.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next().unwrap_or("");
+    let line = if first.starts_with("cwd: ") { lines.next().unwrap_or(first) } else { first };
+    line.chars().take(120).collect()
+}
+
+#[cfg(test)]
+mod step_tests {
+    use super::{describe_step, relative_to, summary_title};
+    use crate::theme::Icon;
+    use std::path::Path;
+
+    #[::core::prelude::v1::test]
+    fn a_codex_command_reads_as_the_command_inside_its_shell() {
+        let step = describe_step(
+            "Provider",
+            r#"$ "C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'cargo test'"#,
+            false,
+            None,
+        );
+        assert_eq!((step.icon, step.text.as_str(), step.mono), (Icon::Terminal, "cargo test", true));
+    }
+
+    #[::core::prelude::v1::test]
+    fn an_edit_names_the_file_relative_to_the_project() {
+        let root = Path::new(r"C:\Users\me\app");
+        let done = describe_step("Provider", r"Editing C:\Users\me\app\src\lib.rs", false, Some(root));
+        assert_eq!((done.icon, done.text.as_str()), (Icon::SquarePen, "Edited"));
+        assert_eq!(done.detail.as_deref(), Some("src/lib.rs"));
+        let live = describe_step("Provider", r"Editing C:\Users\me\app\src\lib.rs", true, Some(root));
+        assert_eq!(live.text, "Editing");
+    }
+
+    #[::core::prelude::v1::test]
+    fn zest_tools_get_a_verb_and_unknown_ones_a_readable_name() {
+        let read = describe_step("read_file", "src/main.rs", false, None);
+        assert_eq!((read.icon, read.text.as_str()), (Icon::Eye, "Read"));
+        assert_eq!(describe_step("bash", "$ npm test", false, None).text, "npm test");
+        assert_eq!(describe_step("mcp__github__create_issue", "", false, None).text, "Create issue");
+    }
+
+    #[::core::prelude::v1::test]
+    fn paths_outside_the_project_stay_whole() {
+        let root = Path::new("/work/app");
+        assert_eq!(relative_to("/work/app/src/a.rs", Some(root)), "src/a.rs");
+        assert_eq!(relative_to("/work/other/a.rs", Some(root)), "/work/other/a.rs");
+        assert_eq!(relative_to("/WORK/APP/b.rs", Some(root)), "b.rs");
+        let verbatim = Path::new(r"\\?\C:\Users\me\app");
+        assert_eq!(relative_to(r"C:\Users\me\app\.env", Some(verbatim)), ".env");
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_fold_says_how_long_the_work_took() {
+        assert_eq!(super::fold_label(6, Some(42.4), 0), "Worked for 42s \u{b7} 6 steps");
+        assert_eq!(super::fold_label(3, Some(185.0), 1), "Worked for 3m 5s \u{b7} 3 steps \u{b7} 1 failed");
+        assert_eq!(super::fold_label(2, None, 0), "2 steps");
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_shell_summary_is_titled_by_its_command_not_its_cwd() {
+        assert_eq!(summary_title("cwd: D:\\app\n$ cargo test\nexit 0"), "$ cargo test");
+        assert_eq!(summary_title("Wrote 3 lines"), "Wrote 3 lines");
+    }
 }
 
 /// The icon for a tool or recorded step.

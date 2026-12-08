@@ -6,6 +6,7 @@
 //! patch for the desktop. Callers do not need to know which Git commands or
 //! path cases are involved.
 
+use crate::process_job::HideConsoleWindow;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -691,6 +692,7 @@ pub async fn create_pull_request(
 
 async fn run_git(root: &Path, args: &[&str]) -> Result<std::process::Output> {
     let mut command = Command::new("git");
+    command.hide_console_window();
     command.args(args).current_dir(root).kill_on_drop(true);
     timeout(GIT_COMMAND_TIMEOUT, command.output())
         .await

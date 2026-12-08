@@ -5,6 +5,7 @@
 //! same atomic-file conventions as chat lifecycle records.  The desktop owns
 //! scheduling; this module owns the invariants that must survive a restart.
 
+use crate::process_job::HideConsoleWindow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -2262,6 +2263,7 @@ pub fn capture_workspace_snapshot(root: &Path) -> WorkspaceSnapshot {
 
 fn git_output(root: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
+        .hide_console_window()
         .args(args)
         .current_dir(root)
         .output()
@@ -2275,6 +2277,7 @@ fn git_output(root: &Path, args: &[&str]) -> Option<String> {
 
 fn git_bytes(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let output = Command::new("git")
+        .hide_console_window()
         .args(args)
         .current_dir(root)
         .output()
@@ -2458,6 +2461,7 @@ impl Drop for MergeWorktrees<'_> {
     fn drop(&mut self) {
         for path in &self.paths {
             let _ = Command::new("git")
+                .hide_console_window()
                 .args(["worktree", "remove", "--force"])
                 .arg(path)
                 .current_dir(self.root)
@@ -2468,6 +2472,7 @@ impl Drop for MergeWorktrees<'_> {
 
 fn git_checked(cwd: &Path, args: &[&std::ffi::OsStr]) -> std::result::Result<String, String> {
     let output = Command::new("git")
+        .hide_console_window()
         .args(args)
         .current_dir(cwd)
         .output()
@@ -2572,6 +2577,7 @@ fn three_way_patch(root: &Path, diff: &str, base: &str) -> std::result::Result<S
 fn git_apply_patch(root: &Path, diff: &str, check_only: bool) -> Result<()> {
     if check_only {
         let check = Command::new("git")
+            .hide_console_window()
             .args(["apply", "--check", "--binary", "--whitespace=nowarn", "-"])
             .current_dir(root)
             .stdin(std::process::Stdio::piped())
@@ -2582,6 +2588,7 @@ fn git_apply_patch(root: &Path, diff: &str, check_only: bool) -> Result<()> {
         return apply_to_child(check, diff, "check");
     }
     let apply = Command::new("git")
+        .hide_console_window()
         .args(["apply", "--binary", "--whitespace=nowarn", "-"])
         .current_dir(root)
         .stdin(std::process::Stdio::piped())

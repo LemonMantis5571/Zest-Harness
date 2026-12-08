@@ -14,6 +14,7 @@ paths:
   - crates/core/src/provider/session.rs
   - crates/core/src/provider/stream_contract.rs
   - crates/core/src/provider/turn_spec.rs
+  - crates/core/src/secret_guard.rs
   - scripts/acp-probe.mjs
   - scripts/acp-timing-report.mjs
 verify:
@@ -28,6 +29,7 @@ verify:
   - cargo test -p zest-core --lib provider::cursor_models
   - cargo test -p zest-core --lib provider::stream_contract
   - cargo test -p zest-core --lib provider::turn_spec
+  - cargo test -p zest-core --lib secret_guard
 ---
 
 # CLI agent providers
@@ -104,12 +106,19 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   (using `PROVIDER_OWNED_PARENT_SYSTEM`, never Claude Code wording) instead of
   overwriting Codex's native cached `baseInstructions`, and `JsonlProcess`
   drains child `stderr` to EOF while bounding retained bytes at 64 KiB so chatty
-  MCP/CLI logs cannot back-pressure or stall the transport pipe. With an approval
-  host in non-Bypass modes the thread runs
-  `on-request` + read-only sandbox so every write asks (including `.env`);
-  Bypass mode and hostless tool turns get `never` + `workspace-write`; hostless
-  maintenance turns stay read-only. "Allow for session" is remembered per
-  command / per path. Accessible Codex models are discovered via `model/list`
+  MCP/CLI logs cannot back-pressure or stall the transport pipe. The sandbox
+  follows the chat's approval mode (`launch_policy`): Bypass gets `never` +
+  `workspace-write`; Auto and Accept edits get `on-request` + `workspace-write`,
+  Codex's own Auto, so edits and builds inside the project run without a card;
+  Manual and Plan stay `on-request` + read-only so every write asks. Hostless
+  tool turns get `never` + `workspace-write`; hostless maintenance turns stay
+  read-only. A command escalation Codex asks about is auto-approved in Auto when
+  it is on the verification allowlist (`cargo test`, `npm test`, ...), also when
+  Codex wraps it as `powershell -NoProfile -Command '...'`, `bash -lc '...'` or
+  `cmd /c ...` (`unwrap_shell` in `tools/bash.rs`). "Allow for session" is
+  remembered per command / per path. A decided card is closed with a
+  `ToolCallResult` (`settle_card`), since no later Codex item reuses the
+  approval id. Accessible Codex models are discovered via `model/list`
   (`codex_models`), cached 24 h in `<data dir>/zest/codex-models.json` and
   invalidated whenever the CLI binary changes on disk, falling back to
   `CODEX_KNOWN_MODELS`; upstream JSON error envelopes inside `error.message` are
@@ -122,6 +131,14 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   grants (`AllowSession`) never cover it, and the card omits its diff
   (`risk_for` in `claude_control.rs`, the `item/fileChange` handler in
   `codex_app_server.rs`).
+- Secret guard (`secret_guard.rs`): a writable Codex sandbox writes without
+  asking, `.env` included. Before such a turn (any mode but Bypass) Zest
+  snapshots the project's likely secret files (`is_sensitive_path`, at most
+  6 levels deep, 1 MiB each, build and dependency folders skipped). After the
+  turn each changed, created or deleted secret is put to the session policy:
+  allowed is kept, blocked is undone, and otherwise a card asks "Keep it?" with
+  Deny restoring the file. A cancelled or failed turn undoes every change. Each
+  outcome shows as a `secret-guard-N` activity row ("Kept: ..." or "Undone: ...").
 - Cursor (`cursor_acp`): `cursor-agent acp` over JSON-RPC. Cursor asks permission
   only for shell commands; file edits are never gated, so `mode = "plan"` or
   `ask` is the only way to stop edits. Answers are always `allow-once` /

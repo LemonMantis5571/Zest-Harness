@@ -282,8 +282,136 @@ fn browse_x_argv(command: &str) -> Option<Vec<String>> {
 /// providers execute the command in their own shell after we answer their
 /// permission request, so the fixed-host quoted HTTP exception is deliberately
 /// not carried across that boundary.
+///
+/// Codex asks about the shell invocation it will run, such as
+/// `powershell.exe -NoProfile -Command 'cargo test'`, so one plain shell wrapper
+/// is taken off first and the command inside has to pass the same check.
 pub(crate) fn auto_eligible_for_external_provider(command: &str) -> bool {
-    !command.contains(SHELL_METACHARACTERS) && classify(command, &[], &[]) == Clearance::AutoRun
+    let eligible = |command: &str| {
+        !command.contains(SHELL_METACHARACTERS) && classify(command, &[], &[]) == Clearance::AutoRun
+    };
+    eligible(command) || unwrap_shell(command).is_some_and(|inner| eligible(&inner))
+}
+
+/// The command to show for `command`: the script inside a plain shell wrapper
+/// (`"C:\...\powershell.exe" -Command 'cargo test'` shows `cargo test`),
+/// else the command as given.
+pub fn display_command(command: &str) -> String {
+    unwrap_shell(command)
+        .or_else(|| loose_shell_script(command))
+        .unwrap_or_else(|| command.to_string())
+}
+
+/// For display only, never for a safety decision: the script after a shell's
+/// `-Command` / `-c` / `/c` when the line was cut short and its quote never
+/// closes, as older saved rows were (`... -Command 'Get-Location; Get`).
+fn loose_shell_script(command: &str) -> Option<String> {
+    let lower = command.to_ascii_lowercase();
+    let shells = [
+        "powershell.exe",
+        "powershell",
+        "pwsh.exe",
+        "pwsh",
+        "cmd.exe",
+        "bash",
+        "sh",
+    ];
+    let after_shell = shells.iter().find_map(|shell| {
+        let at = lower.find(shell)?;
+        let end = at + shell.len();
+        lower[end..].starts_with(['"', ' ']).then_some(end)
+    })?;
+    let (at, flag) = [" -command ", " -c ", " /c ", " -lc "]
+        .iter()
+        .filter_map(|flag| {
+            lower[after_shell..]
+                .find(flag)
+                .map(|at| (after_shell + at, flag.len()))
+        })
+        .min()?;
+    let script = command[at + flag..].trim();
+    let script = match script.strip_prefix(['\'', '"']) {
+        Some(inner) => inner.strip_suffix(['\'', '"']).unwrap_or(inner),
+        None => script,
+    };
+    (!script.is_empty()).then(|| script.to_string())
+}
+
+/// The command a plain shell wrapper runs: `pwsh -NoProfile -Command 'cargo test'`,
+/// `bash -lc 'cargo test'` or `cmd /c cargo test` give `cargo test`. Only flags that
+/// change nothing about what runs may come before the command; anything else, such
+/// as `-EncodedCommand` or an execution policy, keeps the wrapper.
+fn unwrap_shell(command: &str) -> Option<String> {
+    let tokens = split_quoted(command)?;
+    let (program, rest) = tokens.split_first()?;
+    let name = program.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    let (benign, runs, joins): (&[&str], &[&str], bool) = match name {
+        "powershell" | "pwsh" => (
+            &["-noprofile", "-nop", "-nologo", "-noninteractive"],
+            &["-command", "-c"],
+            true,
+        ),
+        "bash" | "sh" | "zsh" => (
+            &["-l", "--login", "--noprofile", "--norc"],
+            &["-c", "-lc"],
+            false,
+        ),
+        "cmd" => (&["/d", "/s", "/q"], &["/c"], true),
+        _ => return None,
+    };
+    let lower: Vec<String> = rest.iter().map(|t| t.to_ascii_lowercase()).collect();
+    let at = lower.iter().position(|t| runs.contains(&t.as_str()))?;
+    if !lower[..at].iter().all(|t| benign.contains(&t.as_str())) {
+        return None;
+    }
+    match &rest[at + 1..] {
+        [] => None,
+        [one] => Some(one.clone()),
+        // A POSIX shell treats words after the script as its arguments, not as more script.
+        many if joins => Some(many.join(" ")),
+        _ => None,
+    }
+}
+
+/// Splits a command line into words, honouring double quotes and single quotes
+/// (PowerShell's `''` is a literal quote). `None` when a quote is left open.
+fn split_quoted(command: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' | '\'' => {
+                started = true;
+                loop {
+                    match chars.next()? {
+                        c if c == ch && ch == '\'' && chars.peek() == Some(&'\'') => {
+                            chars.next();
+                            word.push('\'');
+                        }
+                        c if c == ch => break,
+                        c => word.push(c),
+                    }
+                }
+            }
+            c if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            c => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    Some(words)
 }
 
 /// How a command may be executed.
@@ -1236,6 +1364,42 @@ mod tests {
         assert!(output.contains(&visible_cwd), "{output}");
         assert!(external.join("marker.txt").is_file());
         assert!(!root.join("marker.txt").exists());
+    }
+
+    #[test]
+    fn a_cut_off_wrapper_still_displays_its_script_but_is_never_auto_run() {
+        let cut = r#""C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'Get-Location; Get"#;
+        assert_eq!(display_command(cut), "Get-Location; Get");
+        assert_eq!(unwrap_shell(cut), None);
+        assert_eq!(display_command("cargo test"), "cargo test");
+    }
+
+    #[test]
+    fn a_plain_shell_wrapper_is_unwrapped_before_the_auto_run_check() {
+        for wrapped in [
+            r#""C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command 'cargo test'"#,
+            "pwsh -NoLogo -NonInteractive -Command cargo test",
+            "/bin/bash -lc 'cargo test'",
+            "cmd /d /c cargo test",
+        ] {
+            assert!(auto_eligible_for_external_provider(wrapped), "{wrapped}");
+        }
+        for unsafe_command in [
+            "powershell -NoProfile -Command 'cargo test; Remove-Item -Recurse src'",
+            "powershell -EncodedCommand Y2FyZ28gdGVzdA== -Command 'cargo test'",
+            "powershell -ExecutionPolicy Bypass -Command 'cargo test'",
+            "bash -c 'cargo test' && rm -rf src",
+            "bash -c 'rm -rf src'",
+            "bash -lc 'cargo test' extra",
+            "powershell -Command 'cargo test",
+            "python -c 'cargo test'",
+        ] {
+            assert!(
+                !auto_eligible_for_external_provider(unsafe_command),
+                "{unsafe_command}"
+            );
+        }
+        assert_eq!(unwrap_shell("pwsh -c 'it''s'").as_deref(), Some("it's"));
     }
 
     #[tokio::test]

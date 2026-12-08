@@ -79,6 +79,14 @@ function Activate($el) {
     if ($patterns -contains 'TogglePatternIdentifiers.Pattern') {
         $el.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle(); return 'toggle'
     }
+    # Transcript rows that open and close (a tool step, a "Worked for ..." fold).
+    if ($patterns -contains 'ExpandCollapsePatternIdentifiers.Pattern') {
+        $pattern = $el.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+        if ($pattern.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Collapsed) {
+            $pattern.Expand(); return 'expand'
+        }
+        $pattern.Collapse(); return 'collapse'
+    }
     throw "'$($el.Current.Name)' cannot be activated through UI Automation."
 }
 

@@ -412,7 +412,7 @@ impl Chat {
                         options.provider
                     ))
                 })?;
-            let mut builder = RuntimeBuilder::new(&self.project.path)
+            let builder = RuntimeBuilder::new(&self.project.path)
                 .with_config(self.project.config.clone())
                 .with_provider(&options.provider)
                 .with_approver(host.clone())
@@ -424,15 +424,31 @@ impl Chat {
                 .with_policy(self.policy.clone())
                 .with_job_owner(&thread_id)
                 .with_parent_thread_id(&thread_id);
-            if let Some(model) = &options.model {
-                builder = builder.with_model(model);
-            }
-            if let Some(effort) = &options.effort {
-                builder = builder.with_effort(effort);
-            }
-            let session = builder.build()?;
+            // Remembered, not explicit: the choice is usually restored from
+            // disk, and the picker only offers what the catalogue lists. A
+            // model Codex or Claude stopped listing moves to its successor (or
+            // the default) instead of refusing every turn in the chat.
+            let session = builder
+                .with_remembered_options(options.model.clone(), options.effort.clone())
+                .build()?;
             for warning in session.warnings {
                 emit(events, EvKind::Notice(warning));
+            }
+            if options.model.as_deref() != Some(session.model.as_str())
+                && options.model.is_some()
+            {
+                // Keep the chip, the next turn and the saved choice on the model
+                // that actually ran, so the move is announced once, not per chat.
+                let mut current = self.options.lock().map_err(error)?;
+                current.model = Some(session.model.clone());
+                current.effort = Some(session.effort.clone()).filter(|e| !e.is_empty());
+                let mut prefs = ProjectSessionState::load(&self.project.path, &options.provider);
+                let saved = prefs.providers.entry(options.provider.clone()).or_default();
+                saved.model = current.model.clone();
+                saved.effort = current.effort.clone();
+                if let Err(e) = prefs.save(&self.project.path) {
+                    emit(events, EvKind::Notice(format!("Could not save the model choice: {e}")));
+                }
             }
             (session.agent, cfg.kind_tag())
         };
@@ -899,6 +915,48 @@ mod tests {
         assert_eq!(saved.pending_inputs[0].id, input.id);
         assert!(saved.messages.is_empty());
         assert!(saved.agent_messages.is_empty());
+    }
+
+    /// A chat whose remembered model the provider stopped listing still runs:
+    /// it moves to a model the provider offers instead of refusing every turn.
+    #[test]
+    fn a_model_the_provider_no_longer_lists_moves_instead_of_refusing() {
+        const KEY: &str = "ZEST_NATIVE_TEST_STALE_MODEL_KEY";
+        // SAFETY: a variable only this test reads.
+        unsafe { std::env::set_var(KEY, "test-key") };
+        let dir = tempfile::tempdir().unwrap();
+        let mut project = Project::open(dir.path().into(), true).unwrap();
+        project.demo = false;
+        project.config.providers.insert(
+            "anthropic".into(),
+            zest_core::config::ProviderConfig::Anthropic {
+                api_key_env: KEY.into(),
+                model: None,
+                credential: None,
+            },
+        );
+        let chat = Chat::new(project, Thread::new());
+        *chat.options.lock().unwrap() = Selection {
+            provider: "anthropic".into(),
+            model: Some("claude-retired-1".into()),
+            effort: None,
+        };
+        let (events, mut rx) = mpsc::unbounded();
+        assert!(chat.agent(&events).is_ok(), "the stale model refused the turn");
+        let model = chat.options.lock().unwrap().model.clone().unwrap();
+        assert_ne!(model, "claude-retired-1");
+        let saved = ProjectSessionState::load(&chat.project.path, "anthropic");
+        assert_eq!(saved.get("anthropic").model.as_deref(), Some(model.as_str()), "the move was not saved");
+        let mut notices = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let EvKind::Notice(text) = ev.kind {
+                notices.push(text);
+            }
+        }
+        assert!(
+            notices.iter().any(|n| n.contains("claude-retired-1")),
+            "the move was not announced: {notices:?}"
+        );
     }
 
     #[test]

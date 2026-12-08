@@ -9,7 +9,7 @@ pub struct ChatChanged;
 mod tests {
     use super::{
         HashMap, StoredMessage, active_at_mention, append_saved_rows, collect_workspace_paths,
-        filter_mention_paths, parse_local_file_ref, session_parts,
+        filter_mention_paths, parse_local_file_ref, session_parts, Trace, TraceKind,
     };
 
     #[test]
@@ -110,6 +110,66 @@ mod tests {
     }
     use serde_json::json;
 
+    /// A finished turn reads as its answer: each run of two or more finished
+    /// steps sits behind one "Worked for ..." row, a lone step stays visible,
+    /// a failed step folds too and is counted, and a step still waiting on the
+    /// user stays in view and splits the run.
+    #[test]
+    fn finished_steps_fold_behind_one_row_and_count_failures() {
+        let messages: Vec<StoredMessage> = serde_json::from_value(json!([
+            {"role":"user","id":"q","text":"go"},
+            {"role":"assistant","id":"a","text":"done",
+             "steps":[{"kind":"activity","id":"1"},{"kind":"activity","id":"2"},
+                      {"kind":"activity","id":"x"},{"kind":"activity","id":"3"}],
+             "providerActivity":[
+                {"id":"1","title":"$ cargo build","status":"done","startedAt":1000,"finishedAt":3000},
+                {"id":"2","title":"$ cargo test","status":"done","startedAt":3000,"finishedAt":43400},
+                {"id":"x","title":"$ npm test","status":"failed"},
+                {"id":"3","title":"Editing a.rs","status":"done"}]},
+            {"role":"assistant","id":"b","text":"waiting",
+             "steps":[{"kind":"activity","id":"4"},{"kind":"activity","id":"w"},{"kind":"activity","id":"5"}],
+             "providerActivity":[
+                {"id":"4","title":"$ ls","status":"done"},
+                {"id":"w","title":"$ rm x","status":"awaiting_approval"},
+                {"id":"5","title":"$ pwd","status":"done"}]}
+        ]))
+        .unwrap();
+        let mut rows = Vec::new();
+        let mut index = HashMap::new();
+        append_saved_rows(&messages, &mut rows, &mut index);
+        let shape: Vec<String> = rows
+            .iter()
+            .map(|m| {
+                let what = match &m.trace {
+                    Some(Trace { kind: TraceKind::Fold { steps, secs, failed }, .. }) => {
+                        crate::view::fold_label(*steps, *secs, *failed)
+                    }
+                    Some(Trace { title, .. }) => title.clone(),
+                    None if m.user => "user".into(),
+                    None => "answer".into(),
+                };
+                if m.hidden { format!("({what})") } else { what }
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                "user",
+                "Worked for 42s \u{b7} 4 steps \u{b7} 1 failed",
+                "($ cargo build)",
+                "($ cargo test)",
+                "($ npm test)",
+                "(Editing a.rs)",
+                "answer",
+                "$ ls",
+                "$ rm x",
+                "$ pwd",
+                "answer",
+            ]
+        );
+        assert_eq!(index["a"], 6);
+    }
+
     #[test]
     fn search_indexes_the_visible_answer_after_traces_across_appends() {
         let prefix = serde_json::from_value(json!([
@@ -132,7 +192,8 @@ mod tests {
             let messages: Vec<StoredMessage> = batch;
             append_saved_rows(&messages, &mut rows, &mut index);
         }
-        assert_eq!((index["q"], index["legacy"], index["new"]), (0, 2, 6));
+        // "new" has three finished steps, folded behind one row before its answer.
+        assert_eq!((index["q"], index["legacy"], index["new"]), (0, 2, 7));
         assert!(rows[index["new"]].trace.is_none());
         assert_eq!(rows[index["new"]].doc.units[0].text.as_ref(), "new answer");
         assert!(!index.contains_key("empty"));
@@ -456,6 +517,68 @@ fn recorded(label: &str, status: &str, title: String, body: Doc) -> Msg {
     )
 }
 
+fn span(started: Option<u64>, finished: Option<u64>) -> Option<(u64, u64)> {
+    let started = started.or(finished)?;
+    Some((started, finished.unwrap_or(started)))
+}
+
+/// A finished step that can go behind a fold. A running or waiting step stays
+/// in view and splits the run around it. A failed one folds too, and the fold
+/// counts it: a command that exits non-zero is routine for an agent.
+fn foldable(m: &Msg) -> bool {
+    matches!(
+        &m.trace,
+        Some(Trace { kind: TraceKind::Recorded { status, .. }, .. })
+            if !matches!(status.as_str(), "running" | "awaiting_approval")
+    )
+}
+
+fn failed(m: &Msg) -> bool {
+    matches!(
+        &m.trace,
+        Some(Trace { kind: TraceKind::Recorded { status, .. }, .. })
+            if matches!(status.as_str(), "error" | "failed")
+    )
+}
+
+/// Puts each run of two or more finished steps in `rows[from..]` behind one
+/// "Worked for 42s · 6 steps" row (with "· 1 failed" when one did), after Detent's agent chat: a finished turn
+/// reads as its answer, and the steps are a click away. A single step stays a
+/// row of its own.
+fn fold_steps(rows: &mut Vec<Msg>, from: usize) {
+    let mut i = from;
+    while i < rows.len() {
+        if !foldable(&rows[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < rows.len() && foldable(&rows[i]) {
+            i += 1;
+        }
+        let steps = i - start;
+        if steps < 2 {
+            continue;
+        }
+        let run = &rows[start..i];
+        let first = run.iter().filter_map(|m| m.span.map(|s| s.0)).min();
+        let last = run.iter().filter_map(|m| m.span.map(|s| s.1)).max();
+        let secs = first.zip(last).filter(|(a, b)| b >= a).map(|(a, b)| (b - a) as f32 / 1000.);
+        let failures = run.iter().filter(|m| failed(m)).count();
+        for m in &mut rows[start..i] {
+            m.hidden = true;
+        }
+        let fold = Trace {
+            kind: TraceKind::Fold { steps, secs, failed: failures },
+            title: String::new(),
+            open: false,
+            user_toggled: false,
+        };
+        rows.insert(start, Msg::trace(fold, Doc::default()));
+        i += 1;
+    }
+}
+
 fn append_saved_rows(
     messages: &[StoredMessage],
     rows: &mut Vec<Msg>,
@@ -483,15 +606,19 @@ fn append_saved_rows(
                     let mut row = recorded(
                         &t.name,
                         &t.status,
-                        first_line(summary),
+                        crate::view::summary_title(summary),
                         tool_body(summary, t.diff.as_deref()),
                     );
                     row.artifacts.extend(crate::artifact::metadata_document(t.metadata.as_ref()).map(crate::artifact::Artifact::Html));
+                    row.span = span(t.started_at, t.finished_at);
                     row
                 };
                 let activity = |a: &zest_core::thread::ActivityPart| {
-                    recorded("Provider", &a.status, a.title.clone(), Doc::default())
+                    let mut row = recorded("Provider", &a.status, a.title.clone(), Doc::default());
+                    row.span = span(a.started_at, a.finished_at);
+                    row
                 };
+                let first_step = rows.len();
                 if steps.is_empty() {
                     if !thinking.is_empty() {
                         rows.push(think(thinking));
@@ -518,6 +645,7 @@ fn append_saved_rows(
                         }
                     }
                 }
+                fold_steps(rows, first_step);
                 if !text.is_empty() {
                     text_rows.insert(id.clone(), rows.len());
                     let mut row = Msg::assistant(md::parse(text));
@@ -1313,14 +1441,15 @@ impl Root {
             );
         }
         let model = session_parts(&self.session_label).0;
-        let (provider_id, effort) = self
+        let (provider_id, effort, provider_config) = self
             .native
             .as_ref()
             .map(|c| {
                 let opts = c.options.lock().unwrap();
-                (opts.provider.clone(), opts.effort.clone())
+                (opts.provider.clone(), opts.effort.clone(), c.project.config.providers.get(&opts.provider).cloned())
             })
             .unwrap_or_default();
+        let chip_bounds = self.model_chip.clone();
         let model_label = match effort.as_deref().filter(|e| !e.is_empty()) {
             Some(effort) => format!("{model} · {effort}"),
             None => model,
@@ -1342,7 +1471,21 @@ impl Root {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(crate::theme::model_text()))
                 .hover(|s| s.bg(alpha(theme::secondary(), 0.7)))
-                .child(theme::provider_icon(&provider_id, None, 14.))
+                .relative()
+                .child(
+                    canvas(
+                        move |bounds, window, _| {
+                            // The picker anchors to this; draw again when the chip has moved.
+                            if chip_bounds.replace(Some(bounds)) != Some(bounds) {
+                                window.refresh();
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .child(theme::provider_icon_for(&provider_id, provider_config.as_ref(), 14.))
                 .child(div().max_w(px(220.)).truncate().child(model_label))
                 .child(theme::icon(Icon::ChevronDown, 12.).opacity(0.6))
                 .on_click(cx.listener(|_, event: &ClickEvent, _, cx| {
@@ -1752,6 +1895,7 @@ impl Root {
                 div()
                     .id(SharedString::from(format!("welcome-starter-{idx}")))
                     .role(Role::Button)
+                    .aria_label(*label)
                     .tab_index(0)
                     .cursor_pointer()
                     .px_3()

@@ -12,6 +12,7 @@
 //! intentional escape hatch for non-Git/read-only projects and is gated as an
 //! exec-risk tool before the child starts.
 
+use crate::process_job::HideConsoleWindow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -849,6 +850,7 @@ fn session_evidence_for(
     config: &ExternalAgentConfig,
 ) -> ExternalSessionEvidence {
     let branch = std::process::Command::new("git")
+        .hide_console_window()
         .args(["branch", "--show-current"])
         .current_dir(cwd)
         .output()
@@ -1666,6 +1668,7 @@ fn effective_search_path() -> Option<std::ffi::OsString> {
 #[cfg(windows)]
 fn windows_user_path() -> Option<std::ffi::OsString> {
     let output = std::process::Command::new("reg.exe")
+        .hide_console_window()
         .args(["query", "HKCU\\Environment", "/v", "Path"])
         .output()
         .ok()?;
@@ -2653,6 +2656,7 @@ async fn create_acp_terminal(session: &mut AcpSession, params: &Value) -> Result
         .min(MAX_ACP_TERMINAL_OUTPUT_BYTES as u64) as usize;
 
     let mut command = Command::new(command_name);
+    command.hide_console_window();
     command
         .args(args)
         .current_dir(cwd)
