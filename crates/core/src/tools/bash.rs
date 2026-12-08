@@ -293,6 +293,50 @@ pub(crate) fn auto_eligible_for_external_provider(command: &str) -> bool {
     eligible(command) || unwrap_shell(command).is_some_and(|inner| eligible(&inner))
 }
 
+/// The command to show for `command`: the script inside a plain shell wrapper
+/// (`"C:\...\powershell.exe" -Command 'cargo test'` shows `cargo test`),
+/// else the command as given.
+pub fn display_command(command: &str) -> String {
+    unwrap_shell(command)
+        .or_else(|| loose_shell_script(command))
+        .unwrap_or_else(|| command.to_string())
+}
+
+/// For display only, never for a safety decision: the script after a shell's
+/// `-Command` / `-c` / `/c` when the line was cut short and its quote never
+/// closes, as older saved rows were (`... -Command 'Get-Location; Get`).
+fn loose_shell_script(command: &str) -> Option<String> {
+    let lower = command.to_ascii_lowercase();
+    let shells = [
+        "powershell.exe",
+        "powershell",
+        "pwsh.exe",
+        "pwsh",
+        "cmd.exe",
+        "bash",
+        "sh",
+    ];
+    let after_shell = shells.iter().find_map(|shell| {
+        let at = lower.find(shell)?;
+        let end = at + shell.len();
+        lower[end..].starts_with(['"', ' ']).then_some(end)
+    })?;
+    let (at, flag) = [" -command ", " -c ", " /c ", " -lc "]
+        .iter()
+        .filter_map(|flag| {
+            lower[after_shell..]
+                .find(flag)
+                .map(|at| (after_shell + at, flag.len()))
+        })
+        .min()?;
+    let script = command[at + flag..].trim();
+    let script = match script.strip_prefix(['\'', '"']) {
+        Some(inner) => inner.strip_suffix(['\'', '"']).unwrap_or(inner),
+        None => script,
+    };
+    (!script.is_empty()).then(|| script.to_string())
+}
+
 /// The command a plain shell wrapper runs: `pwsh -NoProfile -Command 'cargo test'`,
 /// `bash -lc 'cargo test'` or `cmd /c cargo test` give `cargo test`. Only flags that
 /// change nothing about what runs may come before the command; anything else, such
@@ -1320,6 +1364,14 @@ mod tests {
         assert!(output.contains(&visible_cwd), "{output}");
         assert!(external.join("marker.txt").is_file());
         assert!(!root.join("marker.txt").exists());
+    }
+
+    #[test]
+    fn a_cut_off_wrapper_still_displays_its_script_but_is_never_auto_run() {
+        let cut = r#""C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'Get-Location; Get"#;
+        assert_eq!(display_command(cut), "Get-Location; Get");
+        assert_eq!(unwrap_shell(cut), None);
+        assert_eq!(display_command("cargo test"), "cargo test");
     }
 
     #[test]

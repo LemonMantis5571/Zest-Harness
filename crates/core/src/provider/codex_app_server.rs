@@ -1293,7 +1293,9 @@ fn describe_started_item(params: &Value) -> Option<(String, String)> {
         .or_else(|| string_field(params, &["itemId", "id"]))?;
     let kind = string_field(item, &["type", "itemType"]).unwrap_or_default();
     let title = if kind.eq_ignore_ascii_case("commandexecution") || kind == "command_execution" {
-        let cmd = command_line(item);
+        // Unwrapped before the cut: Codex runs everything through
+        // `"...\powershell.exe" -Command '...'`, which filled the whole title.
+        let cmd = crate::tools::bash::display_command(&command_line(item));
         let first = cmd.lines().next().unwrap_or("").trim();
         if first.is_empty() {
             "Running command".to_string()
@@ -1804,6 +1806,21 @@ mod tests {
             err.turn_message(),
             "The 'gpt-6-luna' model is not supported when using Codex with a ChatGPT account."
         );
+    }
+
+    /// Codex runs every command through PowerShell on Windows; the row shows the
+    /// command inside, not 60 characters of interpreter path.
+    #[test]
+    fn a_wrapped_command_titles_its_row_with_the_inner_command() {
+        let started = json!({
+            "item": {
+                "id": "cmd_2",
+                "type": "commandExecution",
+                "command": "\"C:\\\\WINDOWS\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe\" -Command 'cargo test'"
+            }
+        });
+        let (_, title) = describe_started_item(&started).expect("command item");
+        assert_eq!(title, "$ cargo test");
     }
 
     #[test]
