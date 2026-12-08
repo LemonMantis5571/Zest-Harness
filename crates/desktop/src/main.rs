@@ -104,17 +104,21 @@ struct Msg {
     attachments: usize,
     /// Set for reasoning and tool rows; `doc` is then the row's body.
     trace: Option<Trace>,
+    /// Folded away behind a "Worked for ..." row; rendered as nothing until it opens.
+    hidden: bool,
+    /// When a saved step started and finished (ms since the epoch), for its fold's duration.
+    span: Option<(u64, u64)>,
 }
 
 impl Msg {
     fn user(text: &str, attachments: usize) -> Self {
-        Msg { user: true, doc: Rc::new(Doc::plain(text)), attachments, trace: None, artifacts: Vec::new() }
+        Msg { user: true, doc: Rc::new(Doc::plain(text)), attachments, trace: None, artifacts: Vec::new(), hidden: false, span: None }
     }
     fn assistant(doc: Doc) -> Self {
-        Msg { user: false, doc: Rc::new(doc), attachments: 0, trace: None, artifacts: Vec::new() }
+        Msg { user: false, doc: Rc::new(doc), attachments: 0, trace: None, artifacts: Vec::new(), hidden: false, span: None }
     }
     fn trace(trace: Trace, doc: Doc) -> Self {
-        Msg { user: false, doc: Rc::new(doc), attachments: 0, trace: Some(trace), artifacts: Vec::new() }
+        Msg { user: false, doc: Rc::new(doc), attachments: 0, trace: Some(trace), artifacts: Vec::new(), hidden: false, span: None }
     }
 }
 
@@ -194,6 +198,9 @@ struct Root {
     checkout_branch: Option<String>,
     /// The counts the user dismissed the branch strip at; it returns when they change.
     strip_hidden: Option<zest_core::workspace_changes::GitDiffStats>,
+    /// Where the composer's model chip was last painted, so the model picker opens on it
+    /// wherever the window has moved it since.
+    pub model_chip: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     /// Cached project-relative `(path, is_dir)` entries for `@file` / `@folder` autocomplete.
     mention_paths: std::sync::Arc<Vec<(String, bool)>>,
     /// Highlighted index in the active `/slash` or `@mention` popup.
@@ -231,7 +238,7 @@ impl Root {
                         Msg::trace(
                             Trace {
                                 kind: TraceKind::Tool { name: t.name.to_string(), status, secs: t.delay_ms as f32 / 40. },
-                                title: first_line(&t.summary),
+                                title: crate::view::summary_title(&t.summary),
                                 open: false,
                                 user_toggled: false,
                             },
@@ -385,6 +392,7 @@ impl Root {
             git_stats: None,
             checkout_branch: None,
             strip_hidden: None,
+            model_chip: Default::default(),
             mention_paths: std::sync::Arc::new(Vec::new()),
             popup_selected: 0,
             popup_dismissed_text: None,
@@ -537,7 +545,7 @@ impl Root {
                         if let Some(Trace { kind: TraceKind::Tool { status, secs, .. }, title, .. }) = m.trace.as_mut() {
                             *status = if is_error { ToolStatus::Error } else { ToolStatus::Ok };
                             *secs = started.elapsed().as_secs_f32();
-                            *title = first_line(&summary);
+                            *title = crate::view::summary_title(&summary);
                         }
                         self.list.remeasure_items(ix..ix + 1);
                     }
@@ -617,7 +625,16 @@ impl Root {
         if let Some(tr) = self.msgs.get_mut(ix).and_then(|m| m.trace.as_mut()) {
             tr.open = !tr.open;
             tr.user_toggled = true;
-            self.list.remeasure_items(ix..ix + 1);
+            // A fold's steps are the rows right after it: show or hide them with it.
+            let (open, steps) = match tr.kind {
+                TraceKind::Fold { steps, .. } => (tr.open, steps),
+                _ => (tr.open, 0),
+            };
+            let end = (ix + 1 + steps).min(self.msgs.len());
+            for m in &mut self.msgs[ix + 1..end] {
+                m.hidden = !open;
+            }
+            self.list.remeasure_items(ix..end.max(ix + 1));
             cx.notify();
         }
     }
@@ -1045,9 +1062,15 @@ impl Root {
 
     fn render_item(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(m) = self.msgs.get(ix) else { return div().into_any_element() };
+        if m.hidden {
+            return div().into_any_element();
+        }
         let el = if let Some(tr) = &m.trace {
-            let on_toggle = cx.listener(move |this, _: &ClickEvent, _w, cx| this.toggle_trace(ix, cx));
-            render_trace(ix, tr, &m.doc, &self.shared, on_toggle)
+            let root = cx.entity().downgrade();
+            let on_toggle: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_window, cx| {
+                let _ = root.update(cx, |this, cx| this.toggle_trace(ix, cx));
+            });
+            render_trace(ix, tr, &m.doc, &self.shared, self.native.as_ref().map(|c| c.project.path.as_path()), on_toggle)
         } else if m.user {
             render_user(&m.doc, ix, &self.shared, m.attachments)
         } else {

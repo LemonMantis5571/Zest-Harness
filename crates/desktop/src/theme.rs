@@ -517,6 +517,18 @@ pub fn provider_mark_path(
 
 /// Renders the original provider brand icon (or a server icon for generic endpoints)
 /// using the active theme's foreground color.
+/// A provider's mark, chosen by its id or, for an id that names no brand ("work"), its kind.
+pub fn provider_icon_for(id: &str, config: Option<&zest_core::ProviderConfig>, size: f32) -> Svg {
+    let brand = match config {
+        Some(_) if provider_mark_path(id, None).is_some() => id,
+        Some(zest_core::ProviderConfig::Anthropic { .. } | zest_core::ProviderConfig::ClaudeCode { .. }) => "claude",
+        Some(zest_core::ProviderConfig::CodexCli { .. } | zest_core::ProviderConfig::CodexOAuth { .. }) => "codex",
+        Some(zest_core::ProviderConfig::CursorAcp { .. }) => "cursor",
+        _ => id,
+    };
+    provider_icon(brand, None, size)
+}
+
 pub fn provider_icon(
     id: &str,
     choice: Option<zest_core::provider_setup::ProviderChoice>,

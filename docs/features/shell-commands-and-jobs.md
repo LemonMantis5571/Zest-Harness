@@ -15,6 +15,7 @@ verify:
   - cargo test -p zest-core --lib -- tools::bash
   - cargo test -p zest-core --lib -- tools::capture
   - cargo test -p zest-core --lib -- jobs::tests
+  - cargo test -p zest-core --lib -- process_job::
   - cargo test -p zest-core --test tool_path_e2e -- --ignored --nocapture
 ---
 
@@ -100,6 +101,12 @@ run it explicitly with the command above.
 
 ## Pitfalls
 - On Windows, shell commands (and background jobs) run as `cmd /S /C "<command>"` through `raw_arg`. Plain `.arg()` let Rust escape inner quotes as `\"`, which cmd.exe does not understand, so any quoted pattern or path with a space arrived mangled and failed ("cannot find the path specified"). Keep `raw_arg`; `quoted_arguments_reach_cmd_as_typed` covers it.
+- The desktop app has no console, so on Windows every console program it starts
+  without `CREATE_NO_WINDOW` gets a console window of its own (a Windows Terminal
+  window on Windows 11); one Codex turn used to open five. Every spawn in
+  `zest-core` calls `.hide_console_window()` (`process_job::HideConsoleWindow`) or
+  uses `windows_creation_flags`, and `every_spawn_hides_its_console_window` scans
+  the crate's source and fails on a spawn that does neither.
 - The metacharacter check is the whole safety argument for auto-run; any new
   allowlist path must still spawn from argv, never a shell.
 - Dropping the timed-out future does not stop the process; the explicit job /

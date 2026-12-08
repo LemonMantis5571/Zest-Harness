@@ -7,6 +7,7 @@ use super::*;
 use crate::theme::{self, Icon};
 use crate::ui::{self, Variant};
 use zest_core::StoredMessage;
+use zest_core::process_job::HideConsoleWindow;
 
 /// One message in the outline: its id, whether you wrote it, and its first line.
 #[derive(Debug, PartialEq, Eq)]
@@ -82,6 +83,7 @@ pub(super) fn recent_tools(messages: &[StoredMessage], limit: usize) -> Vec<Tool
 /// Runs `git diff --check HEAD` (staged and unstaged changes) in `root`.
 pub(super) fn workspace_check(root: &std::path::Path) -> String {
     let output = std::process::Command::new("git")
+        .hide_console_window()
         .args(["-c", "core.quotepath=off", "diff", "--check", "HEAD"])
         .current_dir(root)
         .output();

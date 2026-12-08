@@ -124,7 +124,7 @@ pub(crate) fn items(query: &str, pages: &[(Panel, &str)], chats: &[(String, Stri
 }
 
 pub(crate) struct Palette {
-    input: Entity<Composer>,
+    pub(super) input: Entity<Composer>,
     selected: usize,
     _subscriptions: [Subscription; 2],
 }
