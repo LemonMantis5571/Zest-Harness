@@ -21,6 +21,7 @@ mod launcher;
 mod background;
 mod advisor;
 mod activity;
+mod review;
 use toasts::ToastKind;
 #[path = "workspace_test.rs"]
 mod workspace_test;
@@ -136,6 +137,9 @@ struct ChangesState {
     commit_input: Entity<Composer>,
     busy_action: Option<&'static str>,
     action_notice: Option<(bool, String)>,
+    review: review::Review,
+    /// Focus for the review, so its single-letter keys only act while it has the focus.
+    review_focus: FocusHandle,
 }
 
 pub struct Workspace {
@@ -334,6 +338,8 @@ impl Workspace {
                 commit_input,
                 busy_action: None,
                 action_notice: None,
+                review: review::Review::default(),
+                review_focus: cx.focus_handle(),
             },
             report: String::new(),
             report_epoch: 0,
@@ -2085,6 +2091,7 @@ impl Workspace {
                             ws.changes.selected_file =
                                 snapshot.changed_files.first().map(|f| f.path.clone());
                         }
+                        ws.changes.review.load(&snapshot);
                         ws.changes.snapshot = Some(snapshot);
                     }
                     Ok(Err(e)) => {
@@ -2416,6 +2423,7 @@ impl Workspace {
             div()
                 .id("changes-all-files")
                 .role(Role::Button)
+                .aria_label(format!("All changed files ({})", snapshot.changed_files.len()))
                 .tab_index(0)
                 .cursor_pointer()
                 .px_2()
@@ -2448,6 +2456,7 @@ impl Workspace {
                 div()
                     .id(SharedString::from(format!("changes-file-{index}")))
                     .role(Role::Button)
+                    .aria_label(file.path.clone())
                     .tab_index(0)
                     .cursor_pointer()
                     .px_2()
@@ -2509,61 +2518,12 @@ impl Workspace {
         }
         page = page.child(file_list);
 
-        // Render colored unified diff for the selected file (or all files).
-        let per_file = zest_core::workspace_changes::split_diff_by_file(&snapshot.diff);
-        let patch_text: String = match &self.changes.selected_file {
-            Some(sel) => per_file
-                .iter()
-                .find(|(p, _)| p == sel)
-                .map(|(_, patch)| patch.clone())
-                .unwrap_or_else(|| "No text diff available for this file.".into()),
-            None => snapshot.diff.clone(),
-        };
-
-        let mut diff_box = div()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(theme::border()))
-            .bg(rgb(theme::input_bg()))
-            .py_2()
-            .font_family(MONO)
-            .text_size(px(12.))
-            .line_height(px(18.))
-            .flex()
-            .flex_col();
-
-        const MAX_DIFF_LINES: usize = 1_500;
-        let all_lines: Vec<&str> = patch_text.lines().collect();
-        for line in all_lines.iter().take(MAX_DIFF_LINES) {
-            let (bg, color) = if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff --git") || line.starts_with("index ") {
-                (None, rgb(theme::muted_foreground()))
-            } else if line.starts_with("@@") {
-                (Some(alpha(theme::link(), 0.12)), rgb(theme::link()))
-            } else if line.starts_with('+') {
-                (Some(alpha(theme::primary(), 0.14)), rgb(theme::primary()))
-            } else if line.starts_with('-') {
-                (Some(alpha(theme::destructive(), 0.14)), rgb(theme::destructive()))
-            } else {
-                (None, rgb(theme::secondary_foreground()))
-            };
-            diff_box = diff_box.child(
-                div()
-                    .px(px(10.))
-                    .when_some(bg, |d, c| d.bg(c))
-                    .text_color(color)
-                    .child(if line.is_empty() { " ".to_string() } else { (*line).to_string() }),
-            );
+        page = page.child(self.review_body(cx));
+        if snapshot.truncated {
+            page = page.child(ui::hint(
+                "The patch was cut off at its size limit. Open a file in the editor to see the rest.",
+            ));
         }
-        if all_lines.len() > MAX_DIFF_LINES || snapshot.truncated {
-            diff_box = diff_box.child(
-                div()
-                    .px(px(10.))
-                    .pt_2()
-                    .text_color(rgb(theme::muted_foreground()))
-                    .child("[Diff truncated for display — open file in editor to inspect full patch]"),
-            );
-        }
-        page = page.child(diff_box);
         page.into_any_element()
     }
 
@@ -4242,6 +4202,7 @@ pub fn launch_if_requested() -> bool {
             }
         });
         composer::bind_keys(cx);
+        review::bind_keys(cx);
         cx.bind_keys([
             KeyBinding::new("ctrl-n", NewChat, Some("Workspace")),
             KeyBinding::new("ctrl-k", FindChat, Some("Workspace")),

@@ -23,6 +23,7 @@ pub mod context_budget;
 pub mod credentials;
 pub mod delegated_worker;
 pub mod delegation;
+pub mod diff_review;
 pub mod error;
 pub mod fsutil;
 pub mod handoff;
