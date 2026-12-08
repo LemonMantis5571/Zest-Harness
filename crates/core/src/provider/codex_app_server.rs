@@ -1059,7 +1059,7 @@ async fn server_request_result(
             });
             let decision = if let Some(host) = interaction {
                 host.decide_command(ProviderCommandRequest {
-                    approval_id,
+                    approval_id: approval_id.clone(),
                     command: command.clone(),
                     cwd,
                     reason: string_field(&params, &["reason"]),
@@ -1068,6 +1068,13 @@ async fn server_request_result(
             } else {
                 ApprovalDecision::Deny
             };
+            settle_card(
+                on_event,
+                COMMAND_TOOL,
+                &approval_id,
+                &command,
+                allowed(decision),
+            );
             remember(
                 &policy,
                 decision,
@@ -1126,7 +1133,7 @@ async fn server_request_result(
             });
             let decision = if let Some(host) = interaction {
                 host.decide_file_change(ProviderFileChangeRequest {
-                    approval_id,
+                    approval_id: approval_id.clone(),
                     path: (!path.is_empty()).then_some(path.clone()),
                     diff: (!diff.is_empty() && risk != ToolRisk::Sensitive).then_some(diff),
                     reason: string_field(&params, &["reason"]),
@@ -1135,6 +1142,13 @@ async fn server_request_result(
             } else {
                 ApprovalDecision::Deny
             };
+            settle_card(
+                on_event,
+                FILE_CHANGE_TOOL,
+                &approval_id,
+                &path,
+                allowed(decision),
+            );
             if risk != ToolRisk::Sensitive {
                 remember(
                     &policy,
@@ -2051,6 +2065,38 @@ mod tests {
             &mut |_| {},
         )
         .await
+    }
+
+    /// The card an approval draws must be closed once the user decides, or the
+    /// row sits at "awaiting approval" for the rest of the chat.
+    #[tokio::test]
+    async fn a_decided_approval_closes_its_card() {
+        for (decision, is_error) in [
+            (ApprovalDecision::AllowOnce, false),
+            (ApprovalDecision::Deny, true),
+        ] {
+            let mut events = Vec::new();
+            server_request_result(
+                "item/commandExecution/requestApproval",
+                Some(&json!({"approvalId": "c", "command": ["cargo test"], "cwd": "/w"})),
+                &mut StreamState::default(),
+                Some(SessionHost::new(decision)),
+                &mut |event| match event {
+                    StreamEvent::ApprovalNeeded { tool_call_id, .. } => {
+                        events.push(format!("card {tool_call_id}"))
+                    }
+                    StreamEvent::ToolCallResult { id, is_error, .. } => {
+                        events.push(format!("closed {id} error={is_error}"))
+                    }
+                    _ => {}
+                },
+            )
+            .await;
+            assert_eq!(
+                events,
+                vec!["card c".to_string(), format!("closed c error={is_error}")]
+            );
+        }
     }
 
     #[tokio::test]
