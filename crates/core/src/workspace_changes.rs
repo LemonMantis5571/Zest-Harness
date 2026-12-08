@@ -836,6 +836,7 @@ async fn run_git_with_input(
     use tokio::io::AsyncWriteExt;
     let run = async {
         let mut child = Command::new("git")
+            .hide_console_window()
             .args(args)
             .current_dir(root)
             .stdin(Stdio::piped())
