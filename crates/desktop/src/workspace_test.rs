@@ -40,6 +40,7 @@ fn offline_workspace_smoke() {
     let project_state = Project::open(project.path().to_owned(), true).unwrap();
     let mut app = gpui::TestAppContext::single();
     app.update(composer::bind_keys);
+    app.update(review::bind_keys);
     let window = app.open_window(size(px(1150.), px(790.)), |w, cx| {
         Workspace::new(project_state, w, cx)
     });
@@ -242,6 +243,51 @@ pub(super) async fn check(handle: WindowHandle<Workspace>, cx: &mut AsyncApp) {
         committed_report.contains("+Approved in GPUI"),
         "{committed_report}"
     );
+    // Rejecting a hunk in Changes and reverting takes exactly that edit back out.
+    let ignore = project_path.join(".gitignore");
+    let baseline = std::fs::read_to_string(&ignore).unwrap();
+    std::fs::write(&ignore, format!("{baseline}review-scratch/\n")).unwrap();
+    assert!(changes(handle, cx).await.contains("+review-scratch/"));
+    let ignore_hunk = handle
+        .update(cx, |ws, w, cx| {
+            // "All changed files": the review, its counts and the revert cover both files.
+            ws.changes.selected_file = None;
+            let review = &mut ws.changes.review;
+            assert_eq!(review.tally(None), (0, 0, 2), "demo.txt and .gitignore");
+            assert_eq!(review.tally(Some(".gitignore")), (0, 0, 1));
+            let ids = review.hunk_ids(".gitignore");
+            review.set(&ids[0], None, None);
+            w.focus(&ws.changes.review_focus, cx);
+            cx.notify();
+            ids[0].clone()
+        })
+        .unwrap();
+    // Draw the review so its key context is on the focus path, then decide by keyboard.
+    settle(cx, 50).await;
+    cx.update_window(handle.into(), |_, w, cx| w.dispatch_keystroke(key("r"), cx))
+        .unwrap();
+    assert_eq!(
+        handle
+            .update(cx, |ws, _, _| ws.changes.review.rejected_by_file(None))
+            .unwrap(),
+        vec![(".gitignore".to_string(), vec![ignore_hunk])]
+    );
+    cx.update_window(handle.into(), |_, w, cx| w.dispatch_keystroke(key("enter"), cx))
+        .unwrap();
+    for _ in 0..150 {
+        let idle = handle
+            .update(cx, |ws, _, _| ws.changes.busy_action.is_none())
+            .unwrap();
+        if idle {
+            break;
+        }
+        settle(cx, 50).await;
+    }
+    assert_eq!(std::fs::read_to_string(&ignore).unwrap(), baseline);
+    assert_eq!(changes(handle, cx).await, committed_report);
+    assert!(handle
+        .update(cx, |ws, _, _| ws.changes.review.rejected_by_file(None).is_empty())
+        .unwrap());
     // A split opened after the commit has its own baseline, independent of the first chat.
     handle
         .update(cx, |ws, w, cx| {
