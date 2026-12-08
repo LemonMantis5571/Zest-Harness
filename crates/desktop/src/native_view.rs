@@ -1752,6 +1752,7 @@ impl Root {
                 div()
                     .id(SharedString::from(format!("welcome-starter-{idx}")))
                     .role(Role::Button)
+                    .aria_label(*label)
                     .tab_index(0)
                     .cursor_pointer()
                     .px_3()
