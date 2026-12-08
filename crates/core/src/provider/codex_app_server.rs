@@ -765,6 +765,8 @@ struct StreamState {
     pending_file_changes: HashMap<String, (String, String)>,
     /// Human-readable titles for active Codex tool items, keyed by item id.
     activity_titles: HashMap<String, String>,
+    /// The agent message the last text delta belonged to.
+    text_item: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -823,8 +825,7 @@ async fn handle_message(
     match method {
         "item/agentMessage/delta" => {
             if let Some(delta) = string_field(&params, &["delta", "text"]) {
-                state.text.push_str(&delta);
-                on_event(StreamEvent::Text(&delta));
+                push_message_delta(state, string_field(&params, &["itemId"]), &delta, on_event);
             }
         }
         "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
@@ -1191,6 +1192,31 @@ async fn server_request_result(
         }
         _ => json!({"decision": "decline"}),
     }
+}
+
+/// Codex sends each agent message of a turn as its own item, with no separator:
+/// "...for the write-up." then "Added ..." read "write-up.Added". A new message
+/// after earlier text starts a new paragraph.
+fn push_message_delta(
+    state: &mut StreamState,
+    item: Option<String>,
+    delta: &str,
+    on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
+) {
+    if item.is_some() && item != state.text_item {
+        if !state.text.is_empty() && !state.text.ends_with("\n\n") {
+            let gap = if state.text.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            state.text.push_str(gap);
+            on_event(StreamEvent::Text(gap));
+        }
+        state.text_item = item;
+    }
+    state.text.push_str(delta);
+    on_event(StreamEvent::Text(delta));
 }
 
 fn add_thread_id(mut params: Value, thread_id: &str, ephemeral: bool) -> Value {
@@ -1806,6 +1832,25 @@ mod tests {
             err.turn_message(),
             "The 'gpt-6-luna' model is not supported when using Codex with a ChatGPT account."
         );
+    }
+
+    #[test]
+    fn separate_agent_messages_become_separate_paragraphs() {
+        let mut state = StreamState::default();
+        let mut streamed = String::new();
+        for (item, delta) in [
+            ("m1", "I'll check it."),
+            ("m1", " Then test."),
+            ("m2", "Added it."),
+        ] {
+            push_message_delta(&mut state, Some(item.into()), delta, &mut |event| {
+                if let StreamEvent::Text(text) = event {
+                    streamed.push_str(text);
+                }
+            });
+        }
+        assert_eq!(streamed, "I'll check it. Then test.\n\nAdded it.");
+        assert_eq!(state.text, streamed);
     }
 
     /// Codex runs every command through PowerShell on Windows; the row shows the
