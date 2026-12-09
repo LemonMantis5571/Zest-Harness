@@ -738,7 +738,8 @@ impl Workspace {
             Some(branch) if !branch.is_empty() => format!("{provider_label} · {branch}"),
             _ => provider_label,
         };
-        let in_workbench = WORKBENCH.iter().any(|(p, _, _)| *p == self.panel);
+        let in_workbench = WORKBENCH.iter().any(|(p, _, _)| *p == self.panel)
+            || (self.panel == Panel::Chat && self.dock.is_some());
         let mut actions = div().flex().items_center().gap(px(2.));
         if self.panel == Panel::Chat && self.layout.is_some() {
             actions = actions
@@ -774,7 +775,7 @@ impl Workspace {
                 Icon::GitPullRequest,
                 "Commit and open pull request",
                 cx.listener(|ws, _, w, cx| {
-                    ws.page(Panel::Changes, w, cx);
+                    ws.open_dock(Panel::Changes, w, cx);
                     ws.draft_ship(cx);
                 }),
             ));
@@ -792,13 +793,7 @@ impl Workspace {
                 "workbench",
                 Icon::PanelRight,
                 "Workbench",
-                cx.listener(|ws, _, w, cx| {
-                    if WORKBENCH.iter().any(|(p, _, _)| *p == ws.panel) {
-                        ws.page(Panel::Chat, w, cx);
-                    } else {
-                        ws.page(Panel::Changes, w, cx);
-                    }
-                }),
+                cx.listener(|ws, _, w, cx| ws.toggle_dock(w, cx)),
             )
             .when(in_workbench, |d| {
                 d.bg(rgb(theme::secondary())).text_color(rgb(theme::foreground()))
@@ -889,6 +884,9 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .when(WORKBENCH.iter().any(|(p, _, _)| *p == self.panel), |d| {
+                        d.child(ui::button("dock-page", ui::Variant::Ghost, Some(Icon::PanelRight), "Show beside chat", cx.listener(|ws, _, w, cx| ws.toggle_dock(w, cx))))
+                    })
                     .child(ui::button("back", ui::Variant::Ghost, Some(Icon::ArrowLeft), "Back to chat", cx.listener(|ws, _, w, cx| ws.page(Panel::Chat, w, cx))))
                     .child(kbd("Esc")),
             );
