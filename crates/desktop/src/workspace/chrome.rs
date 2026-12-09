@@ -767,6 +767,18 @@ impl Workspace {
                 cx.listener(|ws, _, w, cx| ws.page(Panel::Extras, w, cx)),
             ));
         }
+        if !free_chat && !self.project.demo && self.panel == Panel::Chat {
+            // One click from the chat: open Changes and draft the commit and pull request.
+            actions = actions.child(ui::icon_button(
+                "ship",
+                Icon::GitPullRequest,
+                "Commit and open pull request",
+                cx.listener(|ws, _, w, cx| {
+                    ws.page(Panel::Changes, w, cx);
+                    ws.draft_ship(cx);
+                }),
+            ));
+        }
         if !free_chat {
             actions = actions.child(ui::icon_button(
                 "open-folder",

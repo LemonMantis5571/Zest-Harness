@@ -66,7 +66,7 @@ pub async fn lookup_pull_request_cached(root: &Path, branch: Option<&str>) -> Pu
     lookup_pull_request(root).await
 }
 
-async fn lookup_pull_request(root: &Path) -> PullRequestLookup {
+pub async fn lookup_pull_request(root: &Path) -> PullRequestLookup {
     let output = match tokio::time::timeout(
         Duration::from_secs(3),
         Command::new("gh")

@@ -50,7 +50,11 @@ verify:
   per-file list with status badges and per-file Open-in-Editor buttons, and the
   review (single file or All changed files, described below). Outside
   demo mode in a Git repository, it also provides **Stage & Commit**, **Push**,
-  and **Create PR** actions backed by `zest_core::workspace_changes`. A clean
+  and **Create PR** actions backed by `zest_core::workspace_changes`, plus
+  pull request title, description and branch fields with **Draft with AI** and
+  **Commit, push & open PR** ([pull-requests](pull-requests.md)). Stage &
+  Commit leaves likely secret files (`is_sensitive_path`) unstaged and names
+  them. A clean
   tree shows "Working tree clean."; an unavailable snapshot shows "Git changes
   unavailable".
 - A tool row that edited a file shows its diff when expanded in the transcript.

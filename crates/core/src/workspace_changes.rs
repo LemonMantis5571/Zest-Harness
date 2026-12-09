@@ -678,7 +678,7 @@ pub fn split_diff_by_file(unified_diff: &str) -> Vec<(String, String)> {
     files
 }
 
-async fn run_cmd_with_timeout(
+pub(crate) async fn run_cmd_with_timeout(
     program: &str,
     root: &Path,
     args: &[&str],
@@ -698,7 +698,7 @@ async fn run_cmd_with_timeout(
         .map_err(|error| HarnessError::Other(format!("could not run {program}: {error}")))
 }
 
-fn command_error(program: &str, output: &std::process::Output) -> HarnessError {
+pub(crate) fn command_error(program: &str, output: &std::process::Output) -> HarnessError {
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let detail = if !stderr.is_empty() {
@@ -712,8 +712,22 @@ fn command_error(program: &str, output: &std::process::Output) -> HarnessError {
 }
 
 /// Stage all tracked/untracked changes in `root` and create a Git commit with `message`.
+/// Likely secret files (`.env`, keys) are left unstaged and named in the summary.
 pub async fn stage_all_and_commit(root: impl AsRef<Path>, message: &str) -> Result<String> {
-    let root = root.as_ref();
+    let (summary, skipped) = commit_all_but_secrets(root.as_ref(), message).await?;
+    Ok(if skipped.is_empty() {
+        summary
+    } else {
+        format!("{summary} Left out likely secrets: {}.", skipped.join(", "))
+    })
+}
+
+/// Stages everything except likely secret files, which are listed in the result,
+/// and commits. Fails when nothing is left to commit.
+pub(crate) async fn commit_all_but_secrets(
+    root: &Path,
+    message: &str,
+) -> Result<(String, Vec<String>)> {
     let message = message.trim();
     if message.is_empty() {
         return Err(HarnessError::Other("commit message cannot be empty".into()));
@@ -721,6 +735,24 @@ pub async fn stage_all_and_commit(root: impl AsRef<Path>, message: &str) -> Resu
     let add = run_cmd_with_timeout("git", root, &["add", "-A"], GIT_COMMAND_TIMEOUT).await?;
     if !add.status.success() {
         return Err(command_error("git add", &add));
+    }
+    let skipped = unstage_secrets(root).await?;
+    let staged = run_cmd_with_timeout(
+        "git",
+        root,
+        &["diff", "--cached", "--quiet"],
+        GIT_COMMAND_TIMEOUT,
+    )
+    .await?;
+    if staged.status.success() {
+        return Err(HarnessError::Other(if skipped.is_empty() {
+            "nothing to commit".into()
+        } else {
+            format!(
+                "nothing to commit besides likely secrets: {}",
+                skipped.join(", ")
+            )
+        }));
     }
     let commit =
         run_cmd_with_timeout("git", root, &["commit", "-m", message], GIT_COMMAND_TIMEOUT).await?;
@@ -733,7 +765,42 @@ pub async fn stage_all_and_commit(root: impl AsRef<Path>, message: &str) -> Resu
         .map(str::trim)
         .unwrap_or("Committed changes.")
         .to_string();
-    Ok(summary)
+    Ok((summary, skipped))
+}
+
+/// Takes likely secret files back out of the index. A one-click commit must not
+/// publish a `.env` the repository forgot to ignore.
+async fn unstage_secrets(root: &Path) -> Result<Vec<String>> {
+    let names = run_cmd_with_timeout(
+        "git",
+        root,
+        &["diff", "--cached", "--name-only", "-z"],
+        GIT_COMMAND_TIMEOUT,
+    )
+    .await?;
+    if !names.status.success() {
+        return Err(command_error("git diff --cached", &names));
+    }
+    let secrets: Vec<String> = names
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .filter(|name| is_sensitive_path(name))
+        .collect();
+    for path in &secrets {
+        let reset = run_cmd_with_timeout(
+            "git",
+            root,
+            &["reset", "-q", "--", path],
+            GIT_COMMAND_TIMEOUT,
+        )
+        .await?;
+        if !reset.status.success() {
+            return Err(command_error("git reset", &reset));
+        }
+    }
+    Ok(secrets)
 }
 
 /// Push the current checked-out branch in `root`, setting upstream on `origin` if unset.
