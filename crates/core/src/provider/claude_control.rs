@@ -159,6 +159,33 @@ pub(crate) fn preview_permission(
     ApprovalPolicy::new(ApprovalMode::Manual).decide(tool_name, target, risk, auto_eligible)
 }
 
+/// Close the card an approval drew. A bridge that mints its own approval id
+/// (Codex, Cursor, the secret guard) gets no later item under that id, so
+/// without this the card stayed `awaiting_approval` after the user decided.
+pub(crate) fn settle_card(
+    on_event: &mut (dyn for<'a> FnMut(super::StreamEvent<'a>) + Send),
+    tool_name: &str,
+    approval_id: &str,
+    subject: &str,
+    allowed: bool,
+) {
+    let verdict = if allowed { "Allowed" } else { "Denied" };
+    let summary = if subject.is_empty() {
+        verdict.to_string()
+    } else {
+        format!("{verdict}: {subject}")
+    };
+    on_event(super::StreamEvent::ToolCallResult {
+        name: tool_name,
+        id: approval_id,
+        summary: &summary,
+        is_error: !allowed,
+        path: None,
+        diff: None,
+        metadata: None,
+    });
+}
+
 /// "Allow for session" on a command-class tool covers the next string too.
 /// File edits stay per-path: approving `notes.txt` is not approving `.env`.
 pub(crate) fn remember_session_grant(

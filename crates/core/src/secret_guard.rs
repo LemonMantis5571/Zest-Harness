@@ -10,6 +10,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::provider::claude_control::{preview_permission, settle_card};
+use crate::provider::{ProviderFileChangeRequest, ProviderInteractionHost, StreamEvent};
+use crate::thread::new_id;
+use crate::tools::approval::{ApprovalDecision, PolicyOutcome, ToolRisk};
 use crate::tools::sensitive::is_sensitive_path;
 
 /// Folders that hold dependencies or build output, never a project's own secrets.
@@ -122,6 +126,129 @@ impl SecretSnapshot {
     }
 }
 
+/// The key a path is matched on: workspace-relative, forward slashes, and on
+/// Windows lowercase, so `D:\proj\.env`, `.\.env` and `.env` name the same file.
+pub fn workspace_key(root: &Path, path: &str) -> String {
+    let path = Path::new(path);
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    let key = relative.to_string_lossy().replace('\\', "/");
+    let key = key.trim_start_matches("./");
+    if cfg!(windows) {
+        key.to_lowercase()
+    } else {
+        key.to_string()
+    }
+}
+
+/// Snapshots the secret files before a turn whose agent may write them without
+/// asking Zest, off the async runtime.
+pub(crate) async fn snapshot(root: &Path) -> Option<SecretSnapshot> {
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || SecretSnapshot::take(&root))
+        .await
+        .ok()
+}
+
+/// Checks the secret files after such a turn. After a finished turn each change
+/// is put to the user like a file-change approval (a session grant or the mode
+/// may already allow it); a refused, unanswered or interrupted one is undone. A
+/// file the user already allowed on a card this turn (`approved`, matched by
+/// [`workspace_key`]) is kept without asking again. Each outcome shows as an
+/// activity row naming `agent`.
+pub(crate) async fn settle(
+    snapshot: &SecretSnapshot,
+    finished: bool,
+    agent: &str,
+    tool_name: &str,
+    approved: &[String],
+    interaction: Option<std::sync::Arc<dyn ProviderInteractionHost>>,
+    on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
+) {
+    let changes = {
+        let snapshot = snapshot.clone();
+        tokio::task::spawn_blocking(move || snapshot.changes())
+            .await
+            .unwrap_or_default()
+    };
+    let approved: Vec<String> = approved
+        .iter()
+        .map(|path| workspace_key(&snapshot.root, path))
+        .collect();
+    let policy = interaction.as_ref().and_then(|host| host.approval_policy());
+    for (index, change) in changes.iter().enumerate() {
+        let keep = if !finished {
+            false
+        } else if approved.contains(&workspace_key(&snapshot.root, &change.path)) {
+            true
+        } else {
+            match preview_permission(
+                policy.as_ref(),
+                tool_name,
+                &change.path,
+                ToolRisk::Sensitive,
+                false,
+            ) {
+                PolicyOutcome::Allow => true,
+                PolicyOutcome::Block(_) => false,
+                PolicyOutcome::Ask => match interaction.as_ref() {
+                    Some(host) => {
+                        let approval_id = new_id("secret-change");
+                        host.prepare_file_change_approval(&approval_id).await;
+                        let reason = format!(
+                            "{agent} {} without asking. Keep it? Deny puts the file back as it was.",
+                            change.describe()
+                        );
+                        on_event(StreamEvent::ApprovalNeeded {
+                            approval_id: approval_id.clone(),
+                            tool_name: tool_name.into(),
+                            tool_call_id: approval_id.clone(),
+                            risk: ToolRisk::Sensitive,
+                            path: change.path.clone(),
+                            summary: reason.clone(),
+                            diff: String::new(),
+                        });
+                        let decision = host
+                            .decide_file_change(ProviderFileChangeRequest {
+                                approval_id: approval_id.clone(),
+                                path: Some(change.path.clone()),
+                                diff: None,
+                                reason: Some(reason),
+                            })
+                            .await;
+                        let keep = matches!(
+                            decision,
+                            ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession
+                        );
+                        settle_card(on_event, tool_name, &approval_id, &change.path, keep);
+                        keep
+                    }
+                    None => false,
+                },
+            }
+        };
+        let id = format!("secret-guard-{index}");
+        let (title, status) = if keep {
+            (format!("Kept: {agent} {}", change.describe()), "done")
+        } else {
+            match snapshot.undo(change) {
+                Ok(()) => (
+                    format!("Undone: {agent} {} without approval", change.describe()),
+                    "failed",
+                ),
+                Err(error) => (
+                    format!("Could not undo: {agent} {} ({error})", change.describe()),
+                    "failed",
+                ),
+            }
+        };
+        on_event(StreamEvent::ProviderActivity {
+            id: &id,
+            title: &title,
+            status,
+        });
+    }
+}
+
 fn scan(root: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut files = BTreeMap::new();
     // Secret files are usually git-ignored, so the scan must not honour ignore files.
@@ -218,6 +345,59 @@ mod tests {
         );
         assert!(!root.join(".env.local").exists());
         assert!(snapshot.changes().is_empty());
+    }
+
+    /// A secret the user already allowed on a card this turn is kept without a
+    /// second card; any other change with nobody to ask is undone.
+    #[tokio::test]
+    async fn an_approved_file_is_kept_and_an_unasked_one_is_undone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(".env"), "KEY=1").unwrap();
+        let snapshot = SecretSnapshot::take(root);
+        std::fs::write(root.join(".env"), "KEY=approved").unwrap();
+        std::fs::write(root.join(".env.local"), "NEW=1").unwrap();
+
+        let approved = [root.join(".env").to_string_lossy().into_owned()];
+        let mut rows = Vec::new();
+        let mut sink = |event: StreamEvent<'_>| {
+            if let StreamEvent::ProviderActivity { title, .. } = event {
+                rows.push(title.to_string());
+            }
+        };
+        settle(
+            &snapshot,
+            true,
+            "Claude Code",
+            "Write",
+            &approved,
+            None,
+            &mut sink,
+        )
+        .await;
+
+        assert_eq!(
+            std::fs::read_to_string(root.join(".env")).unwrap(),
+            "KEY=approved"
+        );
+        assert!(!root.join(".env.local").exists());
+        assert_eq!(
+            rows,
+            [
+                "Kept: Claude Code changed .env",
+                "Undone: Claude Code created .env.local without approval",
+            ]
+        );
+    }
+
+    #[test]
+    fn workspace_keys_match_absolute_relative_and_dotted_paths() {
+        let root = Path::new(if cfg!(windows) { r"D:\proj" } else { "/proj" });
+        let absolute = root.join("api").join(".env");
+        let key = workspace_key(root, &absolute.to_string_lossy());
+        assert_eq!(key, "api/.env");
+        assert_eq!(workspace_key(root, "./api/.env"), key);
+        assert_eq!(workspace_key(root, "api/.env"), key);
     }
 
     #[test]

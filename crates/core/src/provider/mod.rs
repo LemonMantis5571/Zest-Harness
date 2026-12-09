@@ -571,6 +571,17 @@ pub struct TurnRequest {
     pub cancel: Option<crate::cancel::CancelToken>,
 }
 
+impl TurnRequest {
+    /// The approval mode the chat is in, as the turn's approval host reports it.
+    /// `None` for a hostless turn (delegated workers, maintenance), which keeps a
+    /// provider's own configured mode.
+    pub fn approval_mode(&self) -> Option<crate::tools::approval::ApprovalMode> {
+        let policy = self.interaction.as_ref()?.approval_policy()?;
+        let mode = policy.lock().ok()?.mode();
+        Some(mode)
+    }
+}
+
 /// Non-secret provider session reference persisted with a thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

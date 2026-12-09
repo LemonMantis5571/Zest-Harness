@@ -7,6 +7,7 @@
 //! no isolated worktree or diff is introduced.
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -33,7 +34,7 @@ use crate::config::{
 };
 use crate::error::{HarnessError, Result};
 use crate::thread::new_id;
-use crate::tools::approval::{ApprovalDecision, PolicyOutcome, ToolRisk};
+use crate::tools::approval::{ApprovalDecision, ApprovalMode, PolicyOutcome, ToolRisk};
 use crate::tools::bash::auto_eligible_for_external_provider;
 use crate::tools::external_agent::{
     run_headless_command_streaming, ControlResponder, ExternalAgentEvent,
@@ -252,6 +253,21 @@ impl ClaudeCodeProvider {
         }
     }
 
+    /// The mode a turn runs in: the chat's approval mode when the turn has an
+    /// approval host, so Manual, Plan and Bypass in the composer mean the same
+    /// for Claude Code as for Zest's own tools. A hostless turn keeps the
+    /// configured `permission_mode`.
+    fn permission_mode_for(&self, req: &TurnRequest) -> ClaudeCodePermissionMode {
+        match req.approval_mode() {
+            Some(ApprovalMode::Manual) => ClaudeCodePermissionMode::Manual,
+            Some(ApprovalMode::AcceptEdits) => ClaudeCodePermissionMode::AcceptEdits,
+            Some(ApprovalMode::Plan) => ClaudeCodePermissionMode::Plan,
+            Some(ApprovalMode::Auto) => ClaudeCodePermissionMode::Auto,
+            Some(ApprovalMode::Bypass) => ClaudeCodePermissionMode::BypassPermissions,
+            None => self.effective_permission_mode(),
+        }
+    }
+
     /// The tools Claude Code may reach, plus whatever the user vetoed.
     fn tool_scope(&self) -> ToolScope {
         ToolScope::new(ZEST_TOOL_SCOPE.iter().copied()).with_deny(self.disallowed_tools.clone())
@@ -297,7 +313,7 @@ impl ClaudeCodeProvider {
             "--permission-prompt-tool".into(),
             "stdio".into(),
             "--permission-mode".into(),
-            self.effective_permission_mode().cli_value().into(),
+            self.permission_mode_for(req).cli_value().into(),
             "--model".into(),
             "{model}".into(),
             // The prompt is a stdin JSON user message. `--input-format
@@ -476,11 +492,23 @@ impl Provider for ClaudeCodeProvider {
         // The permission responder needs to render an approval card *and* the
         // stream needs to render text, and both cannot hold `on_event` at once —
         // so neither does. The loop below is the only thing that touches it.
+        // Claude's own classifier approves some writes before Zest is asked, so a
+        // secret file it writes is checked after the turn (any mode but Bypass).
+        let secrets = if req.interaction.is_some()
+            && req.allow_tool_use
+            && req.approval_mode() != Some(ApprovalMode::Bypass)
+        {
+            crate::secret_guard::snapshot(&self.root).await
+        } else {
+            None
+        };
+        let approved = Arc::new(Mutex::new(Vec::new()));
         let (tx, mut rx) = unbounded_channel::<TurnEvent>();
         let mut responder = ClaudePermissions {
             host: req.interaction.clone(),
             root: self.root.clone(),
             cards: tx.clone(),
+            approved: approved.clone(),
         };
         let stream_tx = tx.clone();
         let mut on_external_event = move |event: ExternalAgentEvent| {
@@ -531,6 +559,27 @@ impl Provider for ClaudeCodeProvider {
         // every ending, because a stream that lost a record it needed is a more
         // likely explanation for a failure than for a success.
         report_stream_health(&normalizer, &outcome);
+        if let Some(secrets) = secrets {
+            let finished = outcome.is_ok()
+                && !req
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|cancel| cancel.is_cancelled());
+            let approved = approved
+                .lock()
+                .map(|paths| paths.clone())
+                .unwrap_or_default();
+            crate::secret_guard::settle(
+                &secrets,
+                finished,
+                "Claude Code",
+                "Write",
+                &approved,
+                req.interaction.clone(),
+                on_event,
+            )
+            .await;
+        }
         let run = outcome?;
 
         // What an alias ran as is known from `system:init`, whatever became of
@@ -754,6 +803,9 @@ struct ClaudePermissions {
     host: Option<std::sync::Arc<dyn super::ProviderInteractionHost>>,
     root: PathBuf,
     cards: UnboundedSender<TurnEvent>,
+    /// Files the user allowed on a card this turn, so the secret guard does not
+    /// ask about the same write again when the turn ends.
+    approved: Arc<Mutex<Vec<String>>>,
 }
 
 #[async_trait]
@@ -818,7 +870,7 @@ impl ControlResponder for ClaudePermissions {
             self.host.as_ref(),
             &approval_id,
             surface,
-            path,
+            path.clone(),
             summary.clone(),
             diff,
         )
@@ -834,6 +886,11 @@ impl ControlResponder for ClaudePermissions {
             decision,
             ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession
         );
+        if allowed && matches!(surface, Surface::FileChange) && !path.is_empty() {
+            if let Ok(mut approved) = self.approved.lock() {
+                approved.push(path);
+            }
+        }
         let _ = self.cards.send(TurnEvent::ApprovalSettled {
             approval_id,
             tool_name: request.tool_name.clone(),
@@ -1031,6 +1088,43 @@ mod tests {
                 "{configured:?}: {interactive}"
             );
         }
+    }
+
+    struct ModeHost(Arc<Mutex<crate::tools::approval::ApprovalPolicy>>);
+
+    #[async_trait]
+    impl super::super::ProviderInteractionHost for ModeHost {
+        fn approval_policy(&self) -> Option<Arc<Mutex<crate::tools::approval::ApprovalPolicy>>> {
+            Some(self.0.clone())
+        }
+    }
+
+    /// The chat's approval mode, not the configured one, decides a turn that has
+    /// an approval host. Before, a chat in Manual or Plan still ran Claude Code in
+    /// `auto`, whose classifier approves ordinary edits before Zest is asked.
+    #[test]
+    fn the_chat_mode_decides_the_permission_mode_of_a_hosted_turn() {
+        let auto = provider(ClaudeCodePermissionMode::Auto);
+        for (mode, expected) in [
+            (ApprovalMode::Manual, "manual"),
+            (ApprovalMode::AcceptEdits, "acceptEdits"),
+            (ApprovalMode::Plan, "plan"),
+            (ApprovalMode::Auto, "auto"),
+            (ApprovalMode::Bypass, "bypassPermissions"),
+        ] {
+            let mut req = request("sonnet");
+            req.interaction = Some(Arc::new(ModeHost(Arc::new(Mutex::new(
+                crate::tools::approval::ApprovalPolicy::new(mode),
+            )))));
+            let interactive = args(&auto, &req);
+            assert!(
+                interactive.contains(&format!("--permission-mode {expected}")),
+                "{mode:?}: {interactive}"
+            );
+        }
+        // A hostless turn keeps the configured mode.
+        let plan = provider(ClaudeCodePermissionMode::Plan);
+        assert!(args(&plan, &request("sonnet")).contains("--permission-mode plan"));
     }
 
     /// `default` is not among the CLI's documented choices. It is still taken

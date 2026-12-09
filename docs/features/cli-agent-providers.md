@@ -47,7 +47,13 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
 - Claude Code (`claude_code`): runs `claude --print --output-format stream-json
   --input-format stream-json --permission-prompt-tool stdio`, prompt as a stdin
   JSON message. Tools are narrowed with `--tools` to `ZEST_TOOL_SCOPE` (never
-  `--allowedTools`). Legacy `default` permission mode maps to `auto`. `--effort`
+  `--allowedTools`). `--permission-mode` follows the chat's approval mode
+  (`permission_mode_for`): Manual runs `manual`, Accept edits `acceptEdits`,
+  Plan `plan`, Auto `auto` and Bypass `bypassPermissions`, so a chat in Manual
+  or Plan is not left to the `auto` classifier, which approves ordinary edits
+  before Zest is asked. A turn with no approval host (delegated workers,
+  maintenance) keeps the configured `permission_mode`; there the legacy
+  `default` maps to `auto`. `--effort`
   is sent for explicit Haiku 5.5 as well as the larger models, but not legacy
   Haiku ids or the deployment-dependent `haiku` alias. A stored session is resumed with `--resume` only if
   it was created for the same model; `/btw` side turns use `--fork-session`.
@@ -98,7 +104,8 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   valid fixed file-version record. Custom commands and explicit paths remain
   unknown. Unit fixtures can still `seed` a version to exercise the warning contract.
 - Claude permission requests (`can_use_tool`) become Zest approval cards; every
-  path that cannot reach a human answers deny.
+  path that cannot reach a human answers deny. A file the user allows on a card
+  is remembered for the turn, so the secret guard does not ask about it again.
 - Codex CLI (`codex_app_server`): JSON-RPC over `codex app-server --listen
   stdio://` (`initialize`, `thread/start|resume|fork`, `turn/start`), keeping a
   warm app-server connection across turns and discarding/respawning on cancel or
@@ -131,15 +138,23 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   grants (`AllowSession`) never cover it, and the card omits its diff
   (`risk_for` in `claude_control.rs`, the `item/fileChange` handler in
   `codex_app_server.rs`).
-- Secret guard (`secret_guard.rs`): a writable Codex sandbox writes without
-  asking, `.env` included. Before such a turn (any mode but Bypass) Zest
-  snapshots the project's likely secret files (`is_sensitive_path`, at most
-  6 levels deep, 1 MiB each, build and dependency folders skipped). After the
-  turn each changed, created or deleted secret is put to the session policy:
-  allowed is kept, blocked is undone, and otherwise a card asks "Keep it?" with
-  Deny restoring the file. A cancelled or failed turn undoes every change. Each
-  outcome shows as a `secret-guard-N` activity row ("Kept: ..." or "Undone: ...").
-- Cursor (`cursor_acp`): `cursor-agent acp` over JSON-RPC. Cursor asks permission
+- Secret guard (`secret_guard.rs`): an agent that writes without asking Zest
+  can write `.env`: Codex in its writable sandbox, Claude Code when its own
+  classifier (`auto`, `acceptEdits`) approves the edit, and Cursor, which never
+  asks before an edit. Before such a turn (any mode but Bypass; for Cursor only
+  in `agent`) Zest snapshots the project's likely secret files
+  (`is_sensitive_path`, at most 6 levels deep, 1 MiB each, build and dependency
+  folders skipped). After the turn each changed, created or deleted secret is
+  put to the session policy: allowed on a card during the turn or by the policy
+  is kept, blocked is undone, and otherwise a card asks "Keep it?" with Deny
+  restoring the file. A cancelled or failed turn undoes every change. Each
+  outcome shows as a `secret-guard-N` activity row ("Kept: Claude Code changed
+  .env" or "Undone: ...").
+- Cursor (`cursor_acp`): `cursor-agent acp` over JSON-RPC. A chat in Plan runs
+  Cursor's `plan` (`mode_for`, sent with `session/set_mode` whenever the warm
+  session's mode differs); other chat modes keep the configured mode, because
+  Cursor has no mode that asks before an edit. A decided command card is closed
+  with a `ToolCallResult` (`settle_card`). Cursor asks permission
   only for shell commands; file edits are never gated, so `mode = "plan"` or
   `ask` is the only way to stop edits. Answers are always `allow-once` /
   `reject-once`, never `allow-always`. No host means deny.
