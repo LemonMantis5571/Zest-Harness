@@ -23,6 +23,7 @@ mod background;
 mod advisor;
 mod activity;
 mod review;
+mod dock;
 use toasts::ToastKind;
 #[path = "workspace_test.rs"]
 mod workspace_test;
@@ -36,7 +37,8 @@ actions!(
         ToggleSplit,
         ZoomPane,
         MinimizePane,
-        ClosePanel
+        ClosePanel,
+        ToggleWorkbench
     ]
 );
 
@@ -205,6 +207,11 @@ pub struct Workspace {
     nav: Vec<(Panel, String)>,
     nav_index: usize,
     sidebar_open: bool,
+    /// The Workbench tool shown beside the chat, if any ([`dock`]).
+    dock: Option<Panel>,
+    /// The tool the Workbench button opens next.
+    dock_last: Panel,
+    dock_width: f32,
     profile: profile::ProfileState,
     /// Chats started outside a project, for the sidebar's Recent section.
     free_chats: Vec<ThreadSummary>,
@@ -380,6 +387,9 @@ impl Workspace {
             free_chats: Vec::new(),
             other_projects: Vec::new(),
             tab_focus: (0..12).map(|_| cx.focus_handle()).collect(),
+            dock: None,
+            dock_last: Panel::Changes,
+            dock_width: dock::DEFAULT_DOCK,
             project_open: true,
             branch,
         };
@@ -635,7 +645,7 @@ impl Workspace {
         cx.subscribe_in(&view, window, move |ws, _, _: &native_view::ComposerOpenChanges, w, cx| {
             ws.select_chat(&owner);
             ws.popover = None;
-            ws.page(Panel::Changes, w, cx);
+            ws.open_dock(Panel::Changes, w, cx);
         })
         .detach();
         let owner = id.clone();
@@ -659,7 +669,7 @@ impl Workspace {
             move |ws, _, event: &native_view::OpenLocalFile, _, cx| {
                 ws.select_chat(&owner);
                 ws.popover = None;
-                ws.panel = Panel::Files;
+                ws.reveal_tool(Panel::Files);
                 ws.preview_line = event.line;
                 ws.browse(event.rel_path.clone(), false, cx);
                 cx.notify();
@@ -891,10 +901,24 @@ impl Workspace {
     }
 
     fn page(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+        let from = self.panel;
         self.panel = panel;
         self.report_epoch += 1;
         self.projects.refresh_task = None;
         self.report.clear();
+        self.load_panel(panel, window, cx);
+        // Back from another page: the tool beside the chat may be out of date.
+        if panel == Panel::Chat
+            && from != Panel::Chat
+            && let Some(tool) = self.dock
+        {
+            self.load_panel(tool, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Fetches what `panel` shows, whether it is the page or beside the chat.
+    fn load_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
         match panel {
             Panel::Rename | Panel::Search => {
                 if panel == Panel::Search {
@@ -1003,7 +1027,6 @@ impl Workspace {
             ),
             _ => {}
         }
-        cx.notify();
     }
 
     fn select_model(
@@ -1112,9 +1135,14 @@ impl Workspace {
     }
 
     fn panel_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        self.panel_body_for(self.panel, "page-body", cx)
+    }
+
+    /// `panel`'s content: the page body, or the Workbench panel's beside the chat.
+    fn panel_body_for(&self, panel: Panel, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
         let chat = self.chat(cx);
         let mut body = div()
-            .id("page-body")
+            .id(id)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -1122,7 +1150,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_2();
-        match self.panel {
+        match panel {
             Panel::Profile => body = body.child(self.profile_body(cx)),
             Panel::Appearance => body = body.child(self.appearance_body(cx)),
             Panel::ChatView => body = body.child(self.chat_view_body(cx)),
@@ -2731,7 +2759,7 @@ impl Workspace {
         let thread = self.active.clone();
         let label = format!("{} ({})", action.name, action.command);
         let command = action.command.clone();
-        self.panel = Panel::Jobs;
+        self.reveal_tool(Panel::Jobs);
         cx.notify();
         let task = native::executor().spawn(async move {
             jobs.start_process(&command, &root, "action", label, Some(thread))
@@ -3813,10 +3841,20 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.track_navigation();
         let main = if self.panel == Panel::Chat {
-            chrome::canvas_frame(self.panes(cx)).into_any_element()
+            let chat = chrome::canvas_frame(self.panes(cx));
+            match self.dock {
+                Some(tool) => {
+                    // Keep the panel inside a window that got smaller since it was sized.
+                    let sidebar = if self.sidebar_open { crate::theme::SIDEBAR_WIDTH } else { 44. };
+                    let row = f32::from(window.viewport_size().width) - sidebar;
+                    self.dock_width = dock::clamp_dock(self.dock_width, row);
+                    self.with_dock(chat, tool, cx)
+                }
+                None => chat.into_any_element(),
+            }
         } else {
             self.page_frame(self.panel_body(cx), cx)
         };
@@ -3833,11 +3871,12 @@ impl Render for Workspace {
             .on_action(cx.listener(|ws, _: &ZoomPane, _, cx| ws.zoom_active(cx)))
             .on_action(cx.listener(|ws, _: &MinimizePane, w, cx| ws.minimize_active(w, cx)))
             .on_action(cx.listener(|ws, _: &ToggleSplit, w, cx| ws.split(w, cx)))
+            .on_action(cx.listener(|ws, _: &ToggleWorkbench, w, cx| ws.toggle_dock(w, cx)))
             .on_action(cx.listener(|ws, _: &ClosePanel, w, cx| {
                 if ws.popover.is_some() {
                     ws.popover = None;
                     cx.notify();
-                } else {
+                } else if ws.panel != Panel::Chat {
                     ws.page(Panel::Chat, w, cx);
                 }
             }))
@@ -4128,6 +4167,7 @@ pub fn launch_if_requested() -> bool {
             KeyBinding::new("ctrl-shift-h", MinimizePane, Some("Workspace")),
             KeyBinding::new("ctrl-o", OpenFolder, Some("Workspace")),
             KeyBinding::new("ctrl-\\", ToggleSplit, Some("Workspace")),
+            KeyBinding::new("ctrl-alt-b", ToggleWorkbench, Some("Workspace")),
             KeyBinding::new("escape", ClosePanel, Some("Workspace")),
         ]);
         let root = root.or_else(|| (!demo).then(launcher::auto_resume_project).flatten());
