@@ -50,6 +50,7 @@ pub mod reading_diff;
 pub mod retry;
 pub mod runtime;
 pub mod secret_guard;
+pub mod ship;
 pub mod skills;
 pub mod thread;
 pub mod thread_search;

@@ -136,6 +136,11 @@ struct ChangesState {
     snapshot: Option<zest_core::WorkspaceChangeSet>,
     selected_file: Option<String>,
     commit_input: Entity<Composer>,
+    /// Pull request title, description and the branch to create, filled by
+    /// **Draft with AI** and read by **Commit, push & open PR**.
+    pr_title_input: Entity<Composer>,
+    pr_body_input: Entity<Composer>,
+    branch_input: Entity<Composer>,
     busy_action: Option<&'static str>,
     action_notice: Option<(bool, String)>,
     review: review::Review,
@@ -301,6 +306,15 @@ impl Workspace {
             }
         })
         .detach();
+        let pr_title_input = cx.new(Composer::new);
+        pr_title_input.update(cx, |field, _| field.placeholder = "Pull request title…");
+        let pr_body_input = cx.new(Composer::new);
+        pr_body_input.update(cx, |field, _| {
+            field.placeholder = "Pull request description…";
+            field.multiline_field = true;
+        });
+        let branch_input = cx.new(Composer::new);
+        branch_input.update(cx, |field, _| field.placeholder = "New branch (blank keeps the current one)…");
         let board = board::Board::new(&project, cx);
         let branch = zest_core::worktree_chat::chat_git_baseline(&project.path).and_then(|(_, b)| b);
         let project_actions = zest_core::jobs::discover_project_actions(&project.path);
@@ -340,6 +354,9 @@ impl Workspace {
                 snapshot: None,
                 selected_file: None,
                 commit_input,
+                pr_title_input,
+                pr_body_input,
+                branch_input,
                 busy_action: None,
                 action_notice: None,
                 review: review::Review::default(),
@@ -2246,6 +2263,142 @@ impl Workspace {
         .detach();
     }
 
+    /// Asks the chat's model for a commit message, pull request text and, on
+    /// the default branch, a branch name, and fills the Changes fields with them.
+    /// Nothing runs until **Commit, push & open PR**.
+    pub(crate) fn draft_ship(&mut self, cx: &mut Context<Self>) {
+        if self.changes.busy_action.is_some() || self.project.demo {
+            return;
+        }
+        let chat = self.chat(cx);
+        let root = self.project.path.clone();
+        self.changes.busy_action = Some("Drafting…");
+        self.changes.action_notice = None;
+        cx.notify();
+        let task = native::executor().spawn(async move {
+            // The draft turn needs no transcript events; the agent only lends its provider.
+            let (events, _ignored) = futures::channel::mpsc::unbounded();
+            let (agent, _, _) = chat.agent(&events)?;
+            let request = chat.thread.lock().ok().and_then(|t| t.title.clone()).unwrap_or_default();
+            let context = zest_core::ship::draft_context(&root, &request).await?;
+            zest_core::ship::draft(agent.provider(), &agent.model, &context).await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.changes.busy_action = None;
+                match result {
+                    Ok(Ok(draft)) => {
+                        set_field(&ws.changes.commit_input, &draft.commit_message, cx);
+                        set_field(&ws.changes.pr_title_input, &draft.pr_title, cx);
+                        set_field(&ws.changes.pr_body_input, &draft.pr_body, cx);
+                        set_field(&ws.changes.branch_input, &draft.branch, cx);
+                        ws.changes.action_notice = Some((
+                            false,
+                            "Draft ready. Edit anything, then Commit, push & open PR.".into(),
+                        ));
+                    }
+                    Ok(Err(e)) => ws.ship_failed(format!("Could not draft: {e}"), cx),
+                    Err(e) => ws.ship_failed(format!("Could not draft: {e}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Creates the branch when one is named, commits everything but likely
+    /// secrets, pushes, opens (or finds) the pull request and links it to the chat.
+    fn run_ship(&mut self, cx: &mut Context<Self>) {
+        if self.changes.busy_action.is_some() || self.project.demo {
+            return;
+        }
+        let read = |field: &Entity<Composer>| field.read(cx).text.trim().to_string();
+        let plan = zest_core::ship::ShipPlan {
+            commit_message: read(&self.changes.commit_input),
+            pr_title: read(&self.changes.pr_title_input),
+            pr_body: read(&self.changes.pr_body_input),
+            branch: read(&self.changes.branch_input),
+            open_pr: true,
+        };
+        if plan.commit_message.is_empty() {
+            self.ship_failed("Write a commit message first, or use Draft with AI.".into(), cx);
+            return;
+        }
+        let chat = self.chat(cx);
+        let root = self.project.path.clone();
+        self.changes.busy_action = Some("Shipping…");
+        self.changes.action_notice = None;
+        cx.notify();
+        let task = native::executor().spawn(async move {
+            let outcome = zest_core::ship::ship(&root, &plan).await?;
+            let branch = outcome.branch.clone();
+            let pull_request = outcome.pull_request.clone();
+            // The branch strip and the Pull requests page read these.
+            chat.edit(|t| {
+                let context = t.git_context.get_or_insert_with(Default::default);
+                context.branch = Some(branch);
+                if pull_request.is_some() {
+                    context.pull_request = pull_request;
+                }
+                Ok(())
+            })?;
+            Ok::<_, zest_core::HarnessError>(outcome)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.changes.busy_action = None;
+                match result {
+                    Ok(Ok(outcome)) => {
+                        let mut notice = match &outcome.commit {
+                            Some(_) => format!("Committed and pushed `{}`.", outcome.branch),
+                            None => format!("Pushed `{}`.", outcome.branch),
+                        };
+                        if !outcome.left_out.is_empty() {
+                            notice.push_str(&format!(
+                                " Left out likely secrets: {}.",
+                                outcome.left_out.join(", ")
+                            ));
+                        }
+                        if let Some(url) = &outcome.pr_url {
+                            notice.push_str(&format!(" Pull request: {url}"));
+                        }
+                        for field in [
+                            &ws.changes.commit_input,
+                            &ws.changes.pr_title_input,
+                            &ws.changes.pr_body_input,
+                            &ws.changes.branch_input,
+                        ] {
+                            set_field(field, "", cx);
+                        }
+                        ws.changes.action_notice = Some((false, notice.clone()));
+                        ws.toast(ToastKind::Info, notice, cx);
+                        if let Some(url) = outcome.pr_url.as_deref()
+                            && (url.starts_with("https://") || url.starts_with("http://"))
+                        {
+                            cx.open_url(url);
+                        }
+                        ws.branch = Some(outcome.branch);
+                        ws.load_changes(cx);
+                        if let Some(chat_root) = ws.chats.get(&ws.active).cloned() {
+                            chat_root.update(cx, |r, cx| r.refresh_git_stats(cx));
+                        }
+                    }
+                    Ok(Err(e)) => ws.ship_failed(e.to_string(), cx),
+                    Err(e) => ws.ship_failed(e.to_string(), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn ship_failed(&mut self, message: String, cx: &mut Context<Self>) {
+        self.changes.action_notice = Some((true, message.clone()));
+        self.toast(ToastKind::Error, message, cx);
+    }
+
     fn changes_body(&self, cx: &mut Context<Self>) -> AnyElement {
         use crate::theme::{self, Icon, alpha};
         use crate::ui::{self, Variant};
@@ -2332,16 +2485,41 @@ impl Workspace {
                 .flex_col()
                 .gap_2()
                 .child(self.changes.commit_input.clone())
+                .child(self.changes.pr_title_input.clone())
+                .child(self.changes.pr_body_input.clone())
+                .child(self.changes.branch_input.clone())
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .items_center()
                         .gap_2()
+                        .child(ui::button(
+                            "git-draft-ship",
+                            Variant::Outline,
+                            Some(Icon::Sparkles),
+                            if busy == Some("Drafting…") {
+                                "Drafting…"
+                            } else {
+                                "Draft with AI"
+                            },
+                            cx.listener(|ws, _, _, cx| ws.draft_ship(cx)),
+                        ))
+                        .child(ui::button(
+                            "git-ship",
+                            Variant::Primary,
+                            Some(Icon::GitPullRequest),
+                            if busy == Some("Shipping…") {
+                                "Shipping…"
+                            } else {
+                                "Commit, push & open PR"
+                            },
+                            cx.listener(|ws, _, _, cx| ws.run_ship(cx)),
+                        ))
                         .child(
                             div().when(!can_commit, |d| d.opacity(0.5)).child(ui::button(
                                 "git-commit-all",
-                                Variant::Primary,
+                                Variant::Outline,
                                 Some(Icon::GitCommitHorizontal),
                                 if busy == Some("Committing…") {
                                     "Committing…"
@@ -3967,4 +4145,15 @@ pub fn launch_if_requested() -> bool {
     });
     drop(temp);
     true
+}
+
+/// Replaces a field's text and puts the caret at its end.
+fn set_field(field: &Entity<Composer>, text: &str, cx: &mut App) {
+    field.update(cx, |c, cx| {
+        c.text = text.to_string();
+        c.sel = c.text.len()..c.text.len();
+        c.reversed = false;
+        c.marked = None;
+        cx.notify();
+    });
 }
