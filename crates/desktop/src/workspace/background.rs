@@ -68,7 +68,7 @@ impl Workspace {
                             if let Some((kind, message)) = alert {
                                 ws.toast(kind, message, cx);
                             }
-                            if ws.panel == Panel::Jobs {
+                            if ws.shows(Panel::Jobs) {
                                 cx.notify();
                             }
                         });
@@ -78,7 +78,7 @@ impl Workspace {
                     }
                     Ok(JobEvent::Started(_) | JobEvent::Changed(_) | JobEvent::Output { .. }) => {
                         let res = this.update(cx, |ws, cx| {
-                            if ws.panel == Panel::Jobs {
+                            if ws.shows(Panel::Jobs) {
                                 cx.notify();
                             }
                         });
@@ -88,7 +88,7 @@ impl Workspace {
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         let _ = this.update(cx, |ws, cx| {
-                            if ws.panel == Panel::Jobs {
+                            if ws.shows(Panel::Jobs) {
                                 cx.notify();
                             }
                         });

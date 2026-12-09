@@ -133,7 +133,7 @@ impl Workspace {
                 })
                 .await;
             let _ = this.update(cx, |ws, cx| {
-                if ws.panel == Panel::Worktrees && ws.report_epoch == epoch {
+                if ws.shows(Panel::Worktrees) && ws.report_epoch == epoch {
                     ws.projects.worktrees = rows;
                     ws.report.clear();
                     cx.notify();
@@ -194,7 +194,7 @@ impl Workspace {
                 match result {
                     Ok(record) => {
                         ws.open_worktree(record.path, cx);
-                        if ws.panel == Panel::Worktrees {
+                        if ws.shows(Panel::Worktrees) {
                             ws.load_worktrees(cx);
                         }
                     }

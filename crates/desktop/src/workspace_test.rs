@@ -407,6 +407,24 @@ pub(super) async fn check(handle: WindowHandle<Workspace>, cx: &mut AsyncApp) {
                     .content
                     .contains("Approved in GPUI")
             );
+            // The Workbench beside the chat: a full page moves there with its
+            // tool, the preview survives the move, and the toggle closes it.
+            ws.toggle_dock(w, cx);
+            assert_eq!((ws.panel, ws.dock), (Panel::Chat, Some(Panel::Files)));
+            assert!(ws.preview.is_some(), "moving the page beside the chat keeps its file");
+            assert!(ws.shows(Panel::Files) && !ws.shows(Panel::Jobs));
+            ws.open_dock(Panel::Jobs, w, cx);
+            assert_eq!(ws.dock, Some(Panel::Jobs));
+            let _ = ws.panel_body_for(Panel::Jobs, "dock-body", cx);
+            ws.page(Panel::Settings, w, cx);
+            assert!(!ws.shows(Panel::Jobs), "a page hides the panel");
+            ws.page(Panel::Chat, w, cx);
+            assert_eq!(ws.dock, Some(Panel::Jobs), "and it is back with the chat");
+            ws.toggle_dock(w, cx);
+            assert_eq!(ws.dock, None);
+            ws.toggle_dock(w, cx);
+            assert_eq!(ws.dock, Some(Panel::Jobs), "the toggle reopens the last tool");
+            ws.close_dock(cx);
             ws.page(Panel::Search, w, cx);
             ws.filter.update(cx, |f, cx| {
                 f.replace_text_in_range(None, "Second native turn", w, cx)

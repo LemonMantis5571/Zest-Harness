@@ -113,7 +113,7 @@ impl Board {
                 if this
                     .update(cx, |ws, cx| {
                         ws.check_delegations(cx);
-                        if ws.panel == Panel::Delegation {
+                        if ws.shows(Panel::Delegation) {
                             ws.load_board(false, cx);
                         }
                     })
