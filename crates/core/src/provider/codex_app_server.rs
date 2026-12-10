@@ -12,7 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use super::claude_control::{preview_permission, remember_session_grant, Surface};
+use super::claude_control::{preview_permission, remember_session_grant, settle_card, Surface};
 use super::session::JsonlProcess;
 use super::{
     catalogue, Completion, EffortPolicy, ModelSpec, Provider, ProviderCommandRequest,
@@ -23,7 +23,6 @@ use crate::anthropic::types::Usage;
 use crate::auth::{detect_codex_cli, AuthStatus};
 use crate::config::DEFAULT_CODEX_MODEL;
 use crate::error::{HarnessError, Result, PROVIDER_MESSAGE_PREFIX};
-use crate::secret_guard::SecretSnapshot;
 use crate::thread::new_id;
 use crate::tools::approval::{
     ApprovalDecision, ApprovalMode, ApprovalPolicy, PolicyOutcome, ToolRisk,
@@ -57,33 +56,6 @@ fn allowed(decision: ApprovalDecision) -> bool {
         decision,
         ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession
     )
-}
-
-/// Close the card an approval drew. The card is keyed by the approval id,
-/// which no later Codex item reuses, so without this it stayed
-/// `awaiting_approval` after the user decided.
-fn settle_card(
-    on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
-    tool_name: &str,
-    approval_id: &str,
-    subject: &str,
-    allowed: bool,
-) {
-    let verdict = if allowed { "Allowed" } else { "Denied" };
-    let summary = if subject.is_empty() {
-        verdict.to_string()
-    } else {
-        format!("{verdict}: {subject}")
-    };
-    on_event(StreamEvent::ToolCallResult {
-        name: tool_name,
-        id: approval_id,
-        summary: &summary,
-        is_error: !allowed,
-        path: None,
-        diff: None,
-        metadata: None,
-    });
 }
 
 /// Record "Allow for session" so the next call does not ask again.
@@ -450,11 +422,7 @@ impl CodexAppServerProvider {
             }
         };
 
-        let mode = req
-            .interaction
-            .as_ref()
-            .and_then(|host| host.approval_policy())
-            .and_then(|policy| policy.lock().ok().map(|guard| guard.mode()));
+        let mode = req.approval_mode();
         let policy = launch_policy(req.interaction.is_some(), req.allow_tool_use, mode);
         let thread_params = thread_start_params(
             &self.root,
@@ -584,10 +552,7 @@ impl CodexAppServerProvider {
         }
         let prompt = prompt_for_turn(req, req.provider_session.is_none() || !resumed);
         let secrets = if policy.guards_secrets(mode) {
-            let root = self.root.clone();
-            tokio::task::spawn_blocking(move || SecretSnapshot::take(&root))
-                .await
-                .ok()
+            crate::secret_guard::snapshot(&self.root).await
         } else {
             None
         };
@@ -660,7 +625,16 @@ impl CodexAppServerProvider {
         }
         .await;
         if let Some(secrets) = secrets {
-            settle_secrets(&secrets, outcome.is_ok(), req.interaction.clone(), on_event).await;
+            crate::secret_guard::settle(
+                &secrets,
+                outcome.is_ok(),
+                "Codex",
+                FILE_CHANGE_TOOL,
+                &[],
+                req.interaction.clone(),
+                on_event,
+            )
+            .await;
         }
         outcome?;
 
@@ -927,92 +901,6 @@ async fn handle_message(
         _ => {}
     }
     Ok(false)
-}
-
-/// Checks the secret files after a turn that could write them without asking.
-/// After a finished turn each change is put to the user like a file-change
-/// approval (a session grant or the mode may already allow it); a refused,
-/// unanswered or interrupted one is undone. Each outcome shows as an activity row.
-async fn settle_secrets(
-    snapshot: &SecretSnapshot,
-    finished: bool,
-    interaction: Option<Arc<dyn ProviderInteractionHost>>,
-    on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
-) {
-    let changes = {
-        let snapshot = snapshot.clone();
-        tokio::task::spawn_blocking(move || snapshot.changes())
-            .await
-            .unwrap_or_default()
-    };
-    let policy = interaction.as_ref().and_then(|host| host.approval_policy());
-    for (index, change) in changes.iter().enumerate() {
-        let keep = if !finished {
-            false
-        } else {
-            match preview_permission(
-                policy.as_ref(),
-                FILE_CHANGE_TOOL,
-                &change.path,
-                ToolRisk::Sensitive,
-                false,
-            ) {
-                PolicyOutcome::Allow => true,
-                PolicyOutcome::Block(_) => false,
-                PolicyOutcome::Ask => match interaction.as_ref() {
-                    Some(host) => {
-                        let approval_id = new_id("secret-change");
-                        host.prepare_file_change_approval(&approval_id).await;
-                        let reason = format!(
-                            "Codex {} without asking. Keep it? Deny puts the file back as it was.",
-                            change.describe()
-                        );
-                        on_event(StreamEvent::ApprovalNeeded {
-                            approval_id: approval_id.clone(),
-                            tool_name: FILE_CHANGE_TOOL.into(),
-                            tool_call_id: approval_id.clone(),
-                            risk: ToolRisk::Sensitive,
-                            path: change.path.clone(),
-                            summary: reason.clone(),
-                            diff: String::new(),
-                        });
-                        let keep = allowed(
-                            host.decide_file_change(ProviderFileChangeRequest {
-                                approval_id: approval_id.clone(),
-                                path: Some(change.path.clone()),
-                                diff: None,
-                                reason: Some(reason),
-                            })
-                            .await,
-                        );
-                        settle_card(on_event, FILE_CHANGE_TOOL, &approval_id, &change.path, keep);
-                        keep
-                    }
-                    None => false,
-                },
-            }
-        };
-        let id = format!("secret-guard-{index}");
-        let (title, status) = if keep {
-            (format!("Kept: Codex {}", change.describe()), "done")
-        } else {
-            match snapshot.undo(change) {
-                Ok(()) => (
-                    format!("Undone: Codex {} without approval", change.describe()),
-                    "failed",
-                ),
-                Err(error) => (
-                    format!("Could not undo: Codex {} ({error})", change.describe()),
-                    "failed",
-                ),
-            }
-        };
-        on_event(StreamEvent::ProviderActivity {
-            id: &id,
-            title: &title,
-            status,
-        });
-    }
 }
 
 async fn server_request_result(

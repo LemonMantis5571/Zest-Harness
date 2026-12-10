@@ -264,8 +264,10 @@ mod tests {
         let mut proc = JsonlProcess::spawn_command(command, "stderr-test")
             .await
             .unwrap();
+        // A deadlock never answers, so a long limit still catches it; 10 s was
+        // less than PowerShell's cold start on a busy Windows CI runner.
         let msg = proc
-            .next(Duration::from_secs(10), None)
+            .next(Duration::from_secs(60), None)
             .await
             .unwrap()
             .expect("expected stdout json line");

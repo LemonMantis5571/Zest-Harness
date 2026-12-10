@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use super::claude_control::{preview_permission, remember_session_grant, Surface};
+use super::claude_control::{preview_permission, remember_session_grant, settle_card, Surface};
 use super::cursor_models;
 use super::session::JsonlProcess;
 use super::{
@@ -45,7 +45,7 @@ use crate::auth::{detect_cursor_cli, AuthStatus};
 use crate::config::CursorMode;
 use crate::error::{HarnessError, Result};
 use crate::thread::new_id;
-use crate::tools::approval::{ApprovalDecision, PolicyOutcome, ToolRisk};
+use crate::tools::approval::{ApprovalDecision, ApprovalMode, PolicyOutcome, ToolRisk};
 use crate::tools::bash::auto_eligible_for_external_provider;
 use crate::tools::external_agent::{
     prepare_external_command, resolve_program, scrub_secret_environment,
@@ -147,6 +147,9 @@ struct CursorConnection {
     wire_model: String,
     session_id: String,
     served_model: Option<String>,
+    /// The mode the session was last set to, so a turn only sends
+    /// `session/set_mode` when the chat's mode changed it.
+    mode: CursorMode,
 }
 
 impl CursorAcpProvider {
@@ -185,6 +188,17 @@ impl CursorAcpProvider {
             auth: detect_cursor_cli(),
             connection: tokio::sync::Mutex::new(None),
         })
+    }
+
+    /// The mode a turn runs in. A chat in Plan runs Cursor's `plan`, which
+    /// stops edits; otherwise the configured mode applies. Cursor never asks
+    /// before an edit, so no other chat mode can be passed on: Manual and
+    /// Accept edits can only rely on the secret guard for `.env`.
+    fn mode_for(&self, req: &TurnRequest) -> CursorMode {
+        match req.approval_mode() {
+            Some(ApprovalMode::Plan) if self.mode == CursorMode::Agent => CursorMode::Plan,
+            _ => self.mode,
+        }
     }
 
     fn timeout(&self) -> Duration {
@@ -244,22 +258,24 @@ impl CursorAcpProvider {
             (connection.wire_model == wire_model && connection.process.is_running())
                 .then_some(connection)
         });
-        let (mut process, mut next_id, previous_session, previous_model) = match previous {
-            Some(connection) => {
-                state.mark("process_reused");
-                (
-                    connection.process,
-                    connection.next_id,
-                    Some(connection.session_id),
-                    connection.served_model,
-                )
-            }
-            None => {
-                let process = self.spawn(&req.model, req.effort.as_deref()).await?;
-                state.mark("process_spawned");
-                (process, 1, None, None)
-            }
-        };
+        let (mut process, mut next_id, previous_session, previous_model, previous_mode) =
+            match previous {
+                Some(connection) => {
+                    state.mark("process_reused");
+                    (
+                        connection.process,
+                        connection.next_id,
+                        Some(connection.session_id),
+                        connection.served_model,
+                        connection.mode,
+                    )
+                }
+                None => {
+                    let process = self.spawn(&req.model, req.effort.as_deref()).await?;
+                    state.mark("process_spawned");
+                    (process, 1, None, None, CursorMode::Agent)
+                }
+            };
         let reused_session = match req.provider_session.as_ref() {
             Some(super::ProviderSessionRef::CursorAcp { session_id }) => {
                 previous_session.as_ref() == Some(session_id)
@@ -329,13 +345,20 @@ impl CursorAcpProvider {
         }
 
         // Mode is the only lever that stops edits, so a failure to set it is a
-        // failure of the turn's safety contract, not a cosmetic one.
-        if !reused_session && self.mode != CursorMode::Agent {
+        // failure of the turn's safety contract, not a cosmetic one. A new
+        // session starts in `agent`; a reused one is in whatever the last turn set.
+        let mode = self.mode_for(req);
+        let current_mode = if reused_session {
+            previous_mode
+        } else {
+            CursorMode::Agent
+        };
+        if mode != current_mode {
             rpc_request(
                 &mut process,
                 &mut next_id,
                 "session/set_mode",
-                json!({"sessionId": session_id, "modeId": self.mode.wire_value()}),
+                json!({"sessionId": session_id, "modeId": mode.wire_value()}),
                 self,
                 req,
                 &mut state,
@@ -344,6 +367,17 @@ impl CursorAcpProvider {
             .await?;
         }
 
+        // Cursor never asks before an edit, so a secret file it writes is
+        // checked when the turn ends (any mode but Bypass, and not in Plan or
+        // Ask, where it cannot edit).
+        let secrets = if req.interaction.is_some()
+            && mode == CursorMode::Agent
+            && req.approval_mode() != Some(ApprovalMode::Bypass)
+        {
+            crate::secret_guard::snapshot(&self.root).await
+        } else {
+            None
+        };
         let result = rpc_request(
             &mut process,
             &mut next_id,
@@ -357,7 +391,20 @@ impl CursorAcpProvider {
             &mut state,
             on_event,
         )
-        .await?;
+        .await;
+        if let Some(secrets) = secrets {
+            crate::secret_guard::settle(
+                &secrets,
+                result.is_ok(),
+                "Cursor",
+                CURSOR_FILE_CHANGE_TOOL,
+                &[],
+                req.interaction.clone(),
+                on_event,
+            )
+            .await;
+        }
+        let result = result?;
 
         let stop_reason = result
             .get("stopReason")
@@ -377,6 +424,7 @@ impl CursorAcpProvider {
             wire_model,
             session_id: session_id.clone(),
             served_model: served_model.clone(),
+            mode,
         });
         Ok(Completion {
             content: vec![json!({"type": "text", "text": text})],
@@ -715,7 +763,7 @@ async fn permission_result(
     let decision = match interaction {
         Some(host) => {
             host.decide_command(ProviderCommandRequest {
-                approval_id,
+                approval_id: approval_id.clone(),
                 command: summary.clone(),
                 cwd: None,
                 reason,
@@ -737,6 +785,8 @@ async fn permission_result(
         decision,
         ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession
     );
+    // The card is keyed by the minted id, which no later Cursor update reuses.
+    settle_card(on_event, CURSOR_TOOL, &approval_id, &summary, approved);
 
     // Always `allow-once` on the wire, even for a session grant. `allow-always`
     // is not ours to give: Cursor persists it into the user's own
@@ -803,6 +853,8 @@ async fn question_result(
 /// One name on purpose: a session grant is per tool, so a per-call name would
 /// make "Allow for session" grant nothing it could ever match again.
 const CURSOR_TOOL: &str = "cursor_command";
+/// Names the secret guard's cards and grants for files Cursor wrote.
+const CURSOR_FILE_CHANGE_TOOL: &str = "cursor_file_change";
 
 fn cursor_command_from_title(title: &str) -> &str {
     let trimmed = title.trim();
@@ -1049,6 +1101,7 @@ mod tests {
             wire_model: "composer-2.5".into(),
             session_id: "existing".into(),
             served_model: Some("fixture".into()),
+            mode: CursorMode::Agent,
         });
         let mut req = TurnRequest {
             model: "composer-2.5".into(),
@@ -1095,6 +1148,7 @@ mod tests {
             wire_model: "composer-2.5".into(),
             session_id: "existing".into(),
             served_model: None,
+            mode: CursorMode::Agent,
         });
         req.provider_session = Some(super::super::ProviderSessionRef::CursorAcp {
             session_id: "existing".into(),
@@ -1480,6 +1534,63 @@ mod tests {
         let mut sink = |_: StreamEvent<'_>| {};
         let answer = permission_result(&request("`rm -rf /`"), Some(interaction), &mut sink).await;
         assert_eq!(answer.pointer("/outcome/optionId").unwrap(), "reject-once");
+    }
+
+    /// No later Cursor update carries the minted id, so the card has to be closed
+    /// when the user decides, or it sits at "awaiting approval" for the whole chat.
+    #[tokio::test]
+    async fn a_decided_approval_closes_its_card() {
+        for (decision, allowed) in [
+            (ApprovalDecision::AllowOnce, true),
+            (ApprovalDecision::Deny, false),
+        ] {
+            let host = RecordingHost::new(crate::tools::approval::ApprovalMode::Manual, decision);
+            let interaction: Arc<dyn ProviderInteractionHost> = host.clone();
+            let mut drawn = Vec::new();
+            let mut closed = Vec::new();
+            let mut sink = |event: StreamEvent<'_>| match event {
+                StreamEvent::ApprovalNeeded { approval_id, .. } => drawn.push(approval_id),
+                StreamEvent::ToolCallResult { id, is_error, .. } => {
+                    closed.push((id.to_string(), is_error))
+                }
+                _ => {}
+            };
+            permission_result(&request("`cargo build`"), Some(interaction), &mut sink).await;
+            assert_eq!(drawn.len(), 1);
+            assert_eq!(closed, [(drawn[0].clone(), !allowed)]);
+        }
+    }
+
+    /// Cursor never asks before an edit, so Plan is passed on as Cursor's own
+    /// `plan`; the other chat modes keep the configured mode.
+    #[test]
+    fn a_chat_in_plan_runs_cursor_in_plan_mode() {
+        let provider = provider();
+        let turn = |mode: Option<crate::tools::approval::ApprovalMode>| TurnRequest {
+            model: "composer-2.5".into(),
+            system: None,
+            messages: vec![Message::user_text("hi")],
+            tools: Vec::new(),
+            allow_tool_use: true,
+            max_tokens: 64,
+            effort: None,
+            thinking: false,
+            provider_session: None,
+            interaction: mode.map(|mode| {
+                RecordingHost::new(mode, ApprovalDecision::Deny) as Arc<dyn ProviderInteractionHost>
+            }),
+            cancel: None,
+        };
+        use crate::tools::approval::ApprovalMode::*;
+        assert_eq!(provider.mode_for(&turn(Some(Plan))), CursorMode::Plan);
+        for mode in [Manual, AcceptEdits, Auto, Bypass] {
+            assert_eq!(
+                provider.mode_for(&turn(Some(mode))),
+                CursorMode::Agent,
+                "{mode:?}"
+            );
+        }
+        assert_eq!(provider.mode_for(&turn(None)), CursorMode::Agent);
     }
 
     #[tokio::test]
