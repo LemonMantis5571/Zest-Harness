@@ -284,7 +284,7 @@ pub struct Agent {
     /// also consult it on its own (`docs/plans/advisor.md`, step 2).
     advisor: Option<Arc<ConsultAdvisor>>,
     /// Session checklist shared with the `todo_write` tool, checked before ending
-    /// a turn and preserved across context compaction.
+    /// a turn while a `/goal` is active, and preserved across context compaction.
     todo_store: Option<crate::tools::todo::TodoStore>,
     /// Optional `/goal` acceptance criteria for autonomous multi-round completion.
     goal: Option<String>,
@@ -1426,15 +1426,23 @@ impl Agent {
                             .lock()
                             .map(|guard| guard.mode())
                             .unwrap_or_default();
+                        // Not for models that check their own work: there the
+                        // note only buys an extra round.
                         let needs_verification = unverified_code_writes
                             && !user_denied_exec
                             && mode != ApprovalMode::Plan
-                            && self.tools.risk("bash").is_some();
-                        let pending_todos = self
-                            .todo_store
-                            .as_ref()
-                            .map(crate::tools::todo::unfinished_todo_items)
-                            .unwrap_or_default();
+                            && self.tools.risk("bash").is_some()
+                            && !crate::provider::verifies_unprompted(&self.model);
+                        // The checklist is the model's own; it is held to it
+                        // only while a `/goal` asks for completion.
+                        let pending_todos = if self.goal.is_some() {
+                            self.todo_store
+                                .as_ref()
+                                .map(crate::tools::todo::unfinished_todo_items)
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
                         if let Some(note) =
                             pre_finish_harness_note(needs_verification, &pending_todos)
                         {
@@ -1476,7 +1484,8 @@ impl Agent {
                             && goal_continuations < MAX_GOAL_CONTINUATIONS
                         {
                             goal_continuations += 1;
-                            reminded_before_finish = false;
+                            // The harness check stays once per turn: a goal
+                            // round does not re-arm it.
                             staged.push(Message::user_text(goal_continuation_note(&criteria)));
                             publish_side_context(self, staged, turn_sensitive, on_side_context);
                             continue;
@@ -5036,6 +5045,70 @@ mod tests {
             let reqs = chat.requests();
             assert_eq!(reqs.len(), 4);
             assert!(last_text(&reqs[1]).contains("Unfinished items remain in `todo_write`"));
+            assert!(last_text(&reqs[3]).contains("[Zest goal check:"));
+        }
+
+        fn code_agent(chat: Arc<Replay>, approver: Arc<dyn Approver>, mode: ApprovalMode) -> Agent {
+            let mut tools = ToolRegistry::new();
+            tools.register(Arc::new(CodeWriter("src/lib.rs")));
+            tools.register(Arc::new(FakeBash));
+            Agent::new(chat, tools)
+                .with_approver(approver)
+                .with_policy(Arc::new(Mutex::new(ApprovalPolicy::new(mode))))
+        }
+
+        /// The Opus 5 line checks its own work; a reminder only buys a round.
+        #[tokio::test]
+        async fn opus_5_line_gets_no_verification_nudge() {
+            let chat = Replay::new(
+                "chat",
+                vec![calls(&["write_code"]), text("Edited src/lib.rs.")],
+            );
+            let mut agent = code_agent(chat.clone(), Arc::new(AllowApprover), ApprovalMode::Auto);
+            agent.model = "claude-opus-5-5".into();
+            agent.send("Fix bug", &mut |_| {}).await.unwrap();
+            assert_eq!(chat.requests().len(), 2);
+        }
+
+        /// Without a `/goal`, the checklist is the model's own business.
+        #[tokio::test]
+        async fn unfinished_todos_without_a_goal_do_not_hold_the_turn() {
+            let todo_store: crate::tools::todo::TodoStore = Arc::default();
+            todo_store
+                .lock()
+                .unwrap()
+                .push(crate::tools::todo::TodoItem {
+                    id: "1".into(),
+                    content: "Pass unit tests".into(),
+                    status: crate::tools::todo::TodoStatus::InProgress,
+                });
+            let chat = Replay::new("chat", vec![text("Step 1 done.")]);
+            let mut tools = ToolRegistry::new();
+            crate::tools::register_todo_tool(&mut tools, todo_store.clone());
+            let mut agent = Agent::new(chat.clone(), tools).with_todo_store(todo_store);
+            agent.send("Finish task", &mut |_| {}).await.unwrap();
+            assert_eq!(chat.requests().len(), 1);
+        }
+
+        /// One harness check per turn: a `/goal` round does not re-arm it.
+        #[tokio::test]
+        async fn goal_round_does_not_rearm_the_harness_check() {
+            let chat = Replay::new(
+                "chat",
+                vec![
+                    calls(&["write_code"]),
+                    text("Edited."),
+                    text("Still editing."),
+                    text("Done. [GOAL_MET]"),
+                ],
+            );
+            let mut agent = code_agent(chat.clone(), Arc::new(AllowApprover), ApprovalMode::Auto)
+                .with_goal(Some("The bug is fixed".into()));
+            agent.send("Fix bug", &mut |_| {}).await.unwrap();
+            assert!(agent.goal_satisfied());
+            let reqs = chat.requests();
+            assert_eq!(reqs.len(), 4);
+            assert!(last_text(&reqs[2]).contains("[Zest harness check:"));
             assert!(last_text(&reqs[3]).contains("[Zest goal check:"));
         }
     }
