@@ -251,6 +251,13 @@ pub trait Approver: Send + Sync {
     async fn prepare(&self, _approval_id: &str) {}
 
     async fn decide(&self, request: &ApprovalRequest) -> ApprovalDecision;
+
+    /// Whether a person answers [`Self::decide`]. `false` for an approver that
+    /// refuses on nobody's behalf, so a refusal is not reported to the model as
+    /// a user's choice.
+    fn attended(&self) -> bool {
+        true
+    }
 }
 
 /// Safe default when no front-end is wired — deny every gated call.
@@ -260,6 +267,10 @@ pub struct DenyApprover;
 impl Approver for DenyApprover {
     async fn decide(&self, _request: &ApprovalRequest) -> ApprovalDecision {
         ApprovalDecision::Deny
+    }
+
+    fn attended(&self) -> bool {
+        false
     }
 }
 

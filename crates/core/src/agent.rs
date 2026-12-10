@@ -1621,7 +1621,7 @@ impl Agent {
                             }
                         }
                         if matches!(call.name.as_str(), "bash" | "html_preview") {
-                            if outcome.is_error && outcome.body.contains("user denied permission") {
+                            if outcome.denied {
                                 user_denied_exec = true;
                             } else if !outcome.is_error {
                                 unverified_code_writes = false;
@@ -1967,6 +1967,7 @@ impl Agent {
                                 images: outcome.images,
                                 summary: outcome.summary,
                                 failed: outcome.failed,
+                                denied: false,
                             },
                             Err(message) => {
                                 let mut failed = ToolCallOutcome::failed(message, risk);
@@ -2148,6 +2149,7 @@ impl Agent {
                 images: Vec::new(),
                 summary: None,
                 failed: false,
+                denied: false,
             },
             Ok(_) => ToolCallOutcome::failed("the user submitted an empty answer", ToolRisk::Read),
             Err(message) => ToolCallOutcome::failed(message, ToolRisk::Read),
@@ -2236,11 +2238,8 @@ impl Agent {
                     if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
                         return ToolCallOutcome::failed("turn cancelled during approval", risk);
                     }
-                    return ToolCallOutcome::failed(
-                        format!(
-                            "user denied permission to run `{}` ({summary_for_deny})",
-                            call.name
-                        ),
+                    return ToolCallOutcome::denied(
+                        denial_message(&call.name, &summary_for_deny, self.approver.attended()),
                         risk,
                     );
                 }
@@ -2282,6 +2281,7 @@ impl Agent {
                 images: outcome.images,
                 summary: outcome.summary,
                 failed: outcome.failed,
+                denied: false,
             },
             Err(message) => {
                 let mut failed = ToolCallOutcome::failed(message, risk);
@@ -2307,6 +2307,9 @@ struct ToolCallOutcome {
     summary: Option<String>,
     /// The tool ran, but what it ran failed (a non-zero exit).
     failed: bool,
+    /// The approver refused the call: a user said no, or nobody was there to
+    /// ask.
+    denied: bool,
 }
 
 fn should_reprepare(prepared: &PreparedToolCall, dirty_paths: &HashSet<String>) -> bool {
@@ -2328,7 +2331,30 @@ impl ToolCallOutcome {
             images: Vec::new(),
             summary: None,
             failed: false,
+            denied: false,
         }
+    }
+
+    fn denied(body: impl Into<String>, risk: ToolRisk) -> Self {
+        Self {
+            denied: true,
+            ..Self::failed(body, risk)
+        }
+    }
+}
+
+/// What the model is told when the approver refused `tool`. An unattended run
+/// has nobody to ask, so it must not read as a person's decision the model
+/// could wait out or ask about again.
+fn denial_message(tool: &str, summary: &str, attended: bool) -> String {
+    if attended {
+        format!("user denied permission to run `{tool}` ({summary})")
+    } else {
+        format!(
+            "`{tool}` was not run ({summary}): this run is unattended, so nothing that needs \
+             approval can run. Only allowlisted inspection and check commands run here. Carry \
+             on without it, and say in your report what you could not do."
+        )
     }
 }
 
@@ -5110,6 +5136,48 @@ mod tests {
             assert_eq!(reqs.len(), 4);
             assert!(last_text(&reqs[2]).contains("[Zest harness check:"));
             assert!(last_text(&reqs[3]).contains("[Zest goal check:"));
+        }
+
+        /// Allows writes and refuses everything else, with nobody to ask.
+        struct UnattendedWritesOnly;
+
+        #[async_trait]
+        impl Approver for UnattendedWritesOnly {
+            async fn decide(&self, request: &ApprovalRequest) -> ApprovalDecision {
+                if request.risk == ToolRisk::Write {
+                    ApprovalDecision::AllowOnce
+                } else {
+                    ApprovalDecision::Deny
+                }
+            }
+            fn attended(&self) -> bool {
+                false
+            }
+        }
+
+        /// A refusal in an unattended run says so instead of blaming a user,
+        /// and still counts as a denied check, so no reminder follows it.
+        #[tokio::test]
+        async fn unattended_denial_names_the_run_and_suppresses_the_check_nudge() {
+            let chat = Replay::new(
+                "chat",
+                vec![
+                    calls(&["write_code"]),
+                    calls(&["bash"]),
+                    text("Could not run the checks."),
+                ],
+            );
+            let mut agent = code_agent(
+                chat.clone(),
+                Arc::new(UnattendedWritesOnly),
+                ApprovalMode::Manual,
+            );
+            agent.send("Fix bug", &mut |_| {}).await.unwrap();
+            let reqs = chat.requests();
+            assert_eq!(reqs.len(), 3);
+            let wire = serde_json::to_string(&reqs[2].messages).unwrap();
+            assert!(wire.contains("this run is unattended"), "{wire}");
+            assert!(!wire.contains("user denied permission"), "{wire}");
         }
     }
 }

@@ -223,8 +223,8 @@ impl Tool for WriteFile {
         "Create a new UTF-8 text file in the project, or fully replace one. \
          Paths are relative to the project root. To change part of a file that \
          already exists, use `edit_file` instead — it is far cheaper and cannot \
-         clobber the parts you did not intend to touch. Requires user approval \
-         before the write runs."
+         clobber the parts you did not intend to touch. Depending on the \
+         permission mode, the write may ask the user first."
     }
 
     fn risk(&self) -> ToolRisk {

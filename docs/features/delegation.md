@@ -228,9 +228,12 @@ The pipeline is `DelegationCoordinator::run_job` in `scheduler.rs`:
      worktree. Either way it runs inside `isolated_workspace::prepare`.
    - **Native**: `run_provider_worker` in `delegated_worker.rs` uses
      `RuntimeBuilder` with `RuntimeRole::DelegationWorker`. The worker gets
-     read and write tools, no `bash` and no external agents, and approvals are
-     bypassed inside the worktree. Providers that own their agent loop are
-     rejected.
+     read and write tools, foreground `bash` and no external agents, under
+     `ApprovalMode::Auto` + `DenyApprover`: writes inside the worktree and
+     allowlisted check commands run, and anything that would ask is refused
+     with a message that says the run is unattended. Its system prompt ends
+     with `DELEGATED_WORKER_SYSTEM`, which says so. Providers that own their
+     agent loop are rejected.
 4. The diff and result artifacts are written.
 5. The job moves to `review_running`. `run_acceptance_checks` runs the checks.
 6. The reviewer runs through `run_delegation_reviewer` or
