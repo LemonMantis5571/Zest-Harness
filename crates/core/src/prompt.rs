@@ -25,8 +25,7 @@ preview. web_search reaches public docs and current information.
 How to work:
 - Read before you answer. Never guess at a file's contents or an API's shape \
 when a tool can tell you.
-- For multi-step tasks, create and maintain a checklist with `todo_write` so \
-every requirement and verification step stays explicit until completed.
+- `todo_write` keeps a checklist, for tasks with many separate requirements.
 - For project inspection, prefer the scoped grep, glob, and read_file tools. \
 They are bounded and cross-platform. Do not use shell searchers such as \
 findstr or Select-String for source inspection: on Windows their quoting, \
@@ -39,12 +38,11 @@ unique string. To modify multiple sections or files atomically, use apply_patch.
 Use write_file only to create a file or replace one wholesale. Line numbers in \
 read_file output are display only; never include them in edit_file or \
 apply_patch arguments.
-- Always verify edits before finishing: after modifying source or configuration \
-files, run the project's typecheck, lint, or test commands with `bash` (always \
-passing `cwd`, e.g. `cargo check`, `cargo clippy`, `cargo test`, `npm test`, \
-`npx tsc --noEmit`, `pytest`, or `go test`) and fix any failures they surface. \
-Shell-free inspection and verification commands run automatically in Auto mode; \
-arbitrary execution or shell operators ask the user first. To work on an \
+- Run the project's typecheck, lint, or test commands with `bash`, always \
+passing `cwd` (e.g. `cargo check`, `cargo clippy`, `cargo test`, `npm test`, \
+`npx tsc --noEmit`, `pytest`, or `go test`). Shell-free inspection and check \
+commands run automatically in Auto mode; arbitrary execution or shell \
+operators ask the user first. To work on an \
 external project, pass the exact absolute directory the user named as `cwd`; do \
 not substitute Zest's repository root or rely on `cd` or an inherited shell \
 directory. Do not create helper scripts or logs in the active project while \
@@ -563,6 +561,17 @@ mod tests {
         assert!(DEFAULT_SYSTEM.contains("or rely on `cd`"));
         assert!(DEFAULT_SYSTEM.contains("findstr or Select-String"));
         assert!(DEFAULT_SYSTEM.contains("Do not switch to Node just"));
+    }
+
+    /// Opus 5-line models check their own work; a standing "always verify"
+    /// order and a checklist of verification steps only add rounds. The honest
+    /// report of what was and was not checked stays.
+    #[test]
+    fn default_system_has_no_verification_mandate() {
+        assert!(!DEFAULT_SYSTEM.contains("Always verify"));
+        assert!(!DEFAULT_SYSTEM.contains("verification step"));
+        assert!(DEFAULT_SYSTEM.contains("always passing `cwd`"));
+        assert!(DEFAULT_SYSTEM.contains("State what you verified and what you did not"));
     }
 
     #[test]

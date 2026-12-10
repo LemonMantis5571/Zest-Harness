@@ -117,9 +117,9 @@ fn pre_finish_harness_note(
 
 fn goal_continuation_note(criteria: &str) -> String {
     format!(
-        "[Zest goal check: Active goal is not yet marked complete (\"{criteria}\"). \
-         Continue working and verifying with tools. Include `{}` only when every requirement \
-         is demonstrably met, or `{}` if you are blocked on user input.]",
+        "[Zest goal check: The active goal is not marked complete yet (\"{criteria}\"). \
+         Continue. Include `{}` when every requirement is met, or `{}` if you are blocked \
+         on user input.]",
         crate::commands::GOAL_MET_MARKER,
         crate::commands::GOAL_BLOCKED_MARKER
     )

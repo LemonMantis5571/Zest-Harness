@@ -157,9 +157,8 @@ impl Tool for TodoWrite {
     }
 
     fn description(&self) -> &str {
-        "Create or update the active task checklist for multi-step work. Pass the complete \
-         current list of items (`pending`, `in_progress`, or `completed`) so progress and \
-         remaining verification steps stay explicit."
+        "Create or update the active task checklist. Pass the complete current list of \
+         items (`pending`, `in_progress`, or `completed`)."
     }
 
     fn input_schema(&self) -> Value {
