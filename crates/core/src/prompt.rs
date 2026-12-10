@@ -122,6 +122,37 @@ the user should pick from a finite set; omit them for a free-form answer. Do \
 not use it for status updates or questions you can answer by inspecting the \
 project. The turn pauses until the user answers, then continue from that answer.";
 
+/// The turn's real step limit, stated up front so the model can pace a long
+/// task instead of learning about the limit only when it is hit. Fixed for a
+/// session, so it sits in the cached part of the prompt.
+pub fn step_limit_system(max_steps: u32) -> String {
+    format!(
+        "A turn can take up to {max_steps} model rounds; one round may call several \
+tools. At the limit, tools are switched off and you get one more round to say \
+what is done, what is left, and how to continue."
+    )
+}
+
+/// Added for a native delegated worker. The base prompt is written for a chat
+/// with a user; a worker has nobody to ask.
+pub const DELEGATED_WORKER_SYSTEM: &str = "\
+# Unattended worker
+
+This is an unattended delegated run in an isolated worktree. No user is \
+present: anything that would ask for approval is refused, and where `bash` is \
+available only allowlisted inspection and check commands run in it. After you \
+finish, Zest runs the card's acceptance checks itself and an independent \
+reviewer reads your diff.";
+
+/// Added for a native delegated reviewer. The base prompt describes tools a
+/// reviewer does not have.
+pub const DELEGATED_REVIEWER_SYSTEM: &str = "\
+# Read-only reviewer
+
+This is an unattended, read-only review. You have the read tools only: no \
+write tools, no `bash`, and no `todo_write`. Zest already ran the acceptance \
+checks; their results are in the request.";
+
 /// Root-level docs pulled into the prompt when present, in priority order.
 pub const PROJECT_DOC_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md", "PROJECT_CONTEXT.md"];
 

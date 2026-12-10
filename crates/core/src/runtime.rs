@@ -470,6 +470,21 @@ impl RuntimeBuilder {
         } else {
             self.system.unwrap_or_else(|| DEFAULT_SYSTEM.to_string())
         };
+        if !provider_owns_agent_loop {
+            if config.tools.max_steps > 0 {
+                base_system.push_str("\n\n");
+                base_system.push_str(&crate::prompt::step_limit_system(config.tools.max_steps));
+            }
+            let role_note = match self.role {
+                RuntimeRole::Parent => None,
+                RuntimeRole::DelegationWorker => Some(crate::prompt::DELEGATED_WORKER_SYSTEM),
+                RuntimeRole::DelegationReviewer => Some(crate::prompt::DELEGATED_REVIEWER_SYSTEM),
+            };
+            if let Some(note) = role_note {
+                base_system.push_str("\n\n");
+                base_system.push_str(note);
+            }
+        }
         if external_delegate_enabled {
             base_system.push_str("\n\n");
             base_system.push_str(crate::prompt::EXTERNAL_DELEGATION_SYSTEM);
@@ -918,7 +933,14 @@ mod tests {
         ];
         assert_eq!(first.agent.tool_names(), expected_tool_order);
         assert_eq!(first.agent.tool_names(), second.agent.tool_names());
-        assert_eq!(first.base_system, DEFAULT_SYSTEM);
+        assert!(first.base_system.starts_with(DEFAULT_SYSTEM));
+        // The real step limit is stated up front, in the cached part.
+        assert!(first
+            .base_system
+            .contains(&crate::prompt::step_limit_system(
+                crate::agent::DEFAULT_MAX_STEPS
+            )));
+        assert!(!first.base_system.contains("# Unattended worker"));
         assert_eq!(first.base_system, second.base_system);
         assert_eq!(
             serde_json::to_value(first.agent.tools_for_model()).unwrap(),
@@ -1608,6 +1630,10 @@ provider = "main"
         assert!(!names.contains(&"job_list"));
         assert!(!names.contains(&"delegate_external"));
         assert!(!names.contains(&"ask_user"));
+        // Nobody is there to approve, and the prompt says so.
+        let system = session.agent.system_text();
+        assert!(system.contains("# Unattended worker"), "{system}");
+        assert!(!system.contains("# Read-only reviewer"));
 
         let policy = session.policy.lock().unwrap();
         assert_eq!(policy.mode(), ApprovalMode::Auto);
@@ -1666,6 +1692,10 @@ provider = "main"
         assert!(!names.contains(&"write_file"));
         assert!(!names.contains(&"bash"));
         assert!(!names.contains(&"delegate_external"));
+        // The base prompt lists tools a reviewer lacks; the role note corrects it.
+        let system = session.agent.system_text();
+        assert!(system.contains("# Read-only reviewer"), "{system}");
+        assert!(!system.contains("# Unattended worker"));
     }
 
     #[test]
