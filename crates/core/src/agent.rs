@@ -559,8 +559,10 @@ impl Agent {
     ///
     /// The summarization request receives the persistence-safe history, so a
     /// sensitive tool result cannot be copied into the durable checkpoint. It
-    /// calls no tools and asks for no thinking: compaction is maintenance, not
-    /// a second agent turn, and it must remain cheap across providers. The tool
+    /// calls no tools and omits the thinking and effort fields: compaction is
+    /// maintenance, not a second agent turn, and it must remain cheap across
+    /// providers. A model whose thinking is always on (Opus 5.5) still thinks,
+    /// at the API's default effort. The tool
     /// list is still declared where that keeps the cached prefix intact — see
     /// `allow_tool_use`, which is what actually forbids the call.
     pub async fn compact_context(&mut self) -> Result<CompactionOutcome> {
@@ -664,7 +666,9 @@ impl Agent {
     /// result cannot be copied into the durable checkpoint, and is fitted to
     /// the context window first: when even the history being summarized is too
     /// long, long tool results are shortened and then the oldest exchanges left
-    /// out. It calls no tools and asks for no thinking, and `cancel` stops it.
+    /// out. It calls no tools and omits the thinking and effort fields (a model
+    /// whose thinking is always on still thinks, at the API's default effort),
+    /// and `cancel` stops it.
     async fn write_checkpoint(
         &mut self,
         history: Vec<Message>,
