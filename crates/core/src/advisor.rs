@@ -40,8 +40,8 @@ Be specific: name files, functions, and commands. Do not restate the transcript.
 pub const ADVISOR_PARENT_SYSTEM: &str =
     "You can consult a stronger advisor model with `consult_advisor`. \
 It sees this whole conversation, so ask a short, specific question instead of repeating context. \
-Consult it before committing to an approach on a non-trivial task, when the same error keeps \
-coming back, and before declaring a multi-step task done. Weigh its advice against what you have \
+Consult it before committing to an approach on a non-trivial task, or when the same error keeps \
+coming back. Weigh its advice against what you have \
 verified: if a step it suggests fails or the files contradict it, say so rather than following it.";
 
 /// Starts every message Zest itself adds to the conversation, so it is never

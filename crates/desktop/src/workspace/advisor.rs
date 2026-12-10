@@ -19,7 +19,7 @@ pub(super) struct AdvisorDraft {
 
 impl Default for AdvisorDraft {
     fn default() -> Self {
-        Self { provider: None, model: None, max_uses: 3, auto_review: true }
+        Self { provider: None, model: None, max_uses: 3, auto_review: false }
     }
 }
 
