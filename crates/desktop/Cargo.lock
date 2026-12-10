@@ -9701,7 +9701,7 @@ dependencies = [
 
 [[package]]
 name = "zest-coordinator"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "libc",
@@ -9714,7 +9714,7 @@ dependencies = [
 
 [[package]]
 name = "zest-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -9778,7 +9778,7 @@ dependencies = [
 
 [[package]]
 name = "zest-plugin-api"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
 ]

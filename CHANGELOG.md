@@ -5,8 +5,39 @@ a replacement for the commit history.
 
 ## Unreleased
 
+## 0.4.0 stable - 2026-12-09
+
+### Added
+
+- The Workbench opens beside the chat. Review the Changes diff one hunk at a
+  time, then commit, push and open a pull request with text the chat's model
+  drafts. Activity, Outline, Checkpoints and Jobs live there too.
+- Project actions: Cargo, npm, pytest and Go checks are detected, more can be
+  declared in `.zest/actions.toml`, and each runs as a job with a live log and
+  Stop.
+- Persistent worktree chats, rewinding a chat to a checkpoint in place,
+  editing sent messages, deleting chats and marking them unread.
+- Steering a running turn with Ctrl+Enter, `@file` autocomplete, file paste,
+  prompt history and a command palette on Ctrl+K.
+- Markdown images, Mermaid diagrams and math in the transcript.
+- Provider setup, per-chat provider switching, a searchable model picker, MCP
+  server management and the advisor choice in the desktop app.
+- Toasts for finished jobs and for delegations that need you.
+- `apply_patch` for atomic multi-file edits, `todo_write` checklists, and
+  `/goal`, which keeps a turn working toward acceptance criteria, in the
+  desktop and the CLI.
+- Delegated native workers can run allowlisted verification commands.
+
 ### Changed
 
+- Desktop project chats start in Auto: writes and allowlisted inspection and
+  verification commands run without asking, other commands and secret files
+  still ask. The mode is chosen under Customize > Models and saved per
+  project.
+- Claude Code and Cursor follow the chat's approval mode and secret guard, as
+  Codex does. Codex in Auto uses its own workspace-write sandbox and no longer
+  opens a console window per command on Windows.
+- Provider model lists are updated and the Codex catalog is discovered.
 - A turn survives provider hiccups instead of ending and losing its history.
   A request or stream that fails before any text reached you is retried with
   backoff (2 s doubling to 30 s, up to 10 tries, 15 when the provider is
