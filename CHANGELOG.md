@@ -5,6 +5,30 @@ a replacement for the commit history.
 
 ## Unreleased
 
+### Changed
+
+- Fewer extra rounds per turn. The system prompt no longer orders the model to
+  verify every edit, and on the Claude Opus 5 line Zest no longer sends its
+  "run a check" reminder before a turn ends; other models still get it, once
+  per turn, and a `/goal` round no longer re-arms it. Unfinished `todo_write`
+  items hold a turn open only while a `/goal` is active.
+- The advisor's "Consult on its own" (`[advisor] auto_review`) is now off unless
+  you turn it on. The model is no longer told to consult before declaring a
+  task done.
+- The model is told its real limits: the step limit in the system prompt, and
+  a delegated worker's or reviewer's time limits in its prompt.
+- Delegated reviewers are told the acceptance checks already ran, and an
+  unattended worker whose command was refused is told the run is unattended,
+  not that a user said no.
+
+### Added
+
+- Requests for the Claude Opus 5 line opt in to Anthropic's server-side
+  refusal fallback (`fallbacks: "default"`): a request the safety classifiers
+  decline is re-run on Anthropic's recommended fallback model.
+- Task traces record why each agent-loop round ran (`trigger`) and how it
+  ended (`stopReason`).
+
 ## 0.4.0 stable - 2026-12-09
 
 ### Added
