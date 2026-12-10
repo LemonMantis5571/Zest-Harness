@@ -1168,6 +1168,9 @@ impl Agent {
         // Rounds in a row that ended part-way and were asked to continue.
         let mut continuations = 0u32;
         let mut steps = 0u32;
+        // Why the next request is made, for the usage trace; see
+        // `TaskRequestUsage::trigger`.
+        let mut trigger: &'static str = "step";
         // Set once the step limit is reached: the next round may not call tools.
         let mut wrapping_up = false;
         let mut repeats = RepeatTracker::default();
@@ -1241,6 +1244,7 @@ impl Agent {
             steps += 1;
             if self.max_steps > 0 && steps > self.max_steps && !wrapping_up {
                 wrapping_up = true;
+                trigger = "step_limit";
                 staged.push(Message::user_text(step_limit_note(self.max_steps)));
                 publish_side_context(self, staged, turn_sensitive, on_side_context);
             }
@@ -1273,8 +1277,7 @@ impl Agent {
                         if let Ok(mut ledger) = ledger.lock() {
                             ledger.record_task_request(
                                 task_id,
-                                task_request_usage(
-                                    "agent",
+                                loop_request_usage(
                                     self.provider.id(),
                                     &request,
                                     request_started
@@ -1283,6 +1286,7 @@ impl Agent {
                                         .min(u128::from(u64::MAX))
                                         as u64,
                                     None,
+                                    trigger,
                                 ),
                             );
                         }
@@ -1340,8 +1344,7 @@ impl Agent {
                     if let Some(task_id) = self.active_usage_task_id.as_deref() {
                         ledger.record_task_request(
                             task_id,
-                            task_request_usage(
-                                "agent",
+                            loop_request_usage(
                                 self.provider.id(),
                                 &request,
                                 request_started
@@ -1350,6 +1353,7 @@ impl Agent {
                                     .min(u128::from(u64::MAX))
                                     as u64,
                                 Some(&completion),
+                                trigger,
                             ),
                         );
                     }
@@ -1364,6 +1368,9 @@ impl Agent {
                 .get_or_insert_with(TurnUsageSummary::default)
                 .record(&completion.usage, completion.usage_available);
             *last_usage = Some(completion.usage.clone());
+            // Whatever asked for this round has been answered; the next one is
+            // an ordinary step unless a harness note below says otherwise.
+            trigger = "step";
 
             // Arguments a model got almost right are repaired here; the rest
             // are answered with an error result below instead of running.
@@ -1398,6 +1405,7 @@ impl Agent {
                         "provider returned an empty assistant response".into(),
                     ));
                 }
+                trigger = "continuation";
                 staged.push(Message::user_text(continuation_note(None)));
                 publish_side_context(self, staged, turn_sensitive, on_side_context);
                 continue;
@@ -1447,6 +1455,7 @@ impl Agent {
                             pre_finish_harness_note(needs_verification, &pending_todos)
                         {
                             reminded_before_finish = true;
+                            trigger = "harness_check";
                             staged.push(Message::user_text(note));
                             publish_side_context(self, staged, turn_sensitive, on_side_context);
                             continue;
@@ -1469,6 +1478,7 @@ impl Agent {
                         {
                             // One more round to act on it; the review does not
                             // run again this turn.
+                            trigger = "finish_review";
                             staged.push(Message::user_text(crate::advisor::finish_review_note(
                                 &advice,
                             )));
@@ -1486,6 +1496,7 @@ impl Agent {
                             goal_continuations += 1;
                             // The harness check stays once per turn: a goal
                             // round does not re-arm it.
+                            trigger = "goal_round";
                             staged.push(Message::user_text(goal_continuation_note(&criteria)));
                             publish_side_context(self, staged, turn_sensitive, on_side_context);
                             continue;
@@ -1496,7 +1507,10 @@ impl Agent {
 
                 // A server-side tool hit its iteration cap. Resend as-is; the
                 // server picks up where it left off.
-                Some("pause_turn") => continue,
+                Some("pause_turn") => {
+                    trigger = "pause_turn";
+                    continue;
+                }
 
                 Some("refusal") => {
                     return Err(HarnessError::StoppedEarly(
@@ -1715,6 +1729,7 @@ impl Agent {
                         }
                     }
                     if reason != "tool_use" {
+                        trigger = "continuation";
                         staged.push(Message::user_text(continuation_note(Some(reason))));
                     }
                     publish_side_context(self, staged, turn_sensitive, on_side_context);
@@ -1728,6 +1743,7 @@ impl Agent {
                     if continuations > MAX_CONTINUATIONS {
                         return Err(stopped_after_continuations(reason));
                     }
+                    trigger = "continuation";
                     staged.push(Message::user_text(continuation_note(Some(reason))));
                     publish_side_context(self, staged, turn_sensitive, on_side_context);
                 }
@@ -2566,6 +2582,23 @@ pub(crate) fn task_request_usage(
             0
         },
         source_estimates: request_source_estimates(request),
+        trigger: None,
+        stop_reason: completion.and_then(|completion| completion.stop_reason.clone()),
+    }
+}
+
+/// [`task_request_usage`] for a round of the agent loop, labelled with why
+/// the loop made it.
+fn loop_request_usage(
+    provider_id: &str,
+    request: &TurnRequest,
+    elapsed_ms: u64,
+    completion: Option<&Completion>,
+    trigger: &str,
+) -> TaskRequestUsage {
+    TaskRequestUsage {
+        trigger: Some(trigger.to_string()),
+        ..task_request_usage("agent", provider_id, request, elapsed_ms, completion)
     }
 }
 
@@ -5081,6 +5114,53 @@ mod tests {
             Agent::new(chat, tools)
                 .with_approver(approver)
                 .with_policy(Arc::new(Mutex::new(ApprovalPolicy::new(mode))))
+        }
+
+        /// Each round in the usage trace says why it was made and how it ended,
+        /// so the cost of a harness note can be read from the trace.
+        #[tokio::test]
+        async fn usage_trace_labels_harness_rounds_and_records_stop_reasons() {
+            let chat = Replay::new(
+                "chat",
+                vec![
+                    calls(&["write_code"]),
+                    text("Edited src/lib.rs."),
+                    calls(&["bash"]),
+                    text("Checked."),
+                ],
+            );
+            let ledger = Arc::new(Mutex::new(Ledger::default()));
+            let mut agent = code_agent(chat.clone(), Arc::new(AllowApprover), ApprovalMode::Auto)
+                .with_ledger(ledger.clone());
+            agent.send("Fix bug", &mut |_| {}).await.unwrap();
+            let ledger = ledger.lock().unwrap();
+            let requests = &ledger.tasks()[0].requests;
+            let triggers: Vec<_> = requests
+                .iter()
+                .map(|request| request.trigger.as_deref())
+                .collect();
+            assert_eq!(
+                triggers,
+                [
+                    Some("step"),
+                    Some("step"),
+                    Some("harness_check"),
+                    Some("step")
+                ]
+            );
+            let stops: Vec<_> = requests
+                .iter()
+                .map(|request| request.stop_reason.as_deref())
+                .collect();
+            assert_eq!(
+                stops,
+                [
+                    Some("tool_use"),
+                    Some("end_turn"),
+                    Some("tool_use"),
+                    Some("end_turn")
+                ]
+            );
         }
 
         /// The Opus 5 line checks its own work; a reminder only buys a round.

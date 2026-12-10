@@ -46,6 +46,11 @@ Provider-facing rules and sources are documented in [QUOTA.md](../QUOTA.md).
   paths. Kept 30 days and capped (2,000 records, 256 rounds and 1,024 tool
   records per task, oldest dropped first). `zest usage --tasks` prints them. A
   malformed trace is dropped on read instead of breaking the spend history.
+- Each round of the agent loop also records `trigger`, why the loop made it
+  (`step`, or the harness note that asked for it: `harness_check`,
+  `finish_review`, `goal_round`, `continuation`, `pause_turn`, `step_limit`),
+  and every round records the provider's `stopReason`. Together they show what
+  each kind of extra round costs. Older traces have neither field.
 - New traces include `runId`: the desktop turn ID (`Agent::set_next_run_id`
   in `native.rs`), the headless CLI's emitted run ID, or a fresh task ID for
   callers without a lifecycle record. Side conversations inherit it. Workers

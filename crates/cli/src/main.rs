@@ -1477,6 +1477,8 @@ mod tests {
                     history_tokens: 4,
                     tool_output_tokens: 1,
                 },
+                trigger: None,
+                stop_reason: None,
             },
         );
         ledger.record_task_tool("task-view", "read_file", 512, false, None);
@@ -1586,6 +1588,8 @@ mod tests {
                     user_tokens: 7,
                     ..RequestSourceEstimates::default()
                 },
+                trigger: None,
+                stop_reason: None,
             },
         );
         ledger.finish_task("unknown-usage", "failed");
