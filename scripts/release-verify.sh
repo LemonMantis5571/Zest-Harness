@@ -38,9 +38,10 @@ check_toolchain() {
 }
 
 
-# Audits the root lockfile and the desktop app's own lockfile. CI sets ZEST_RUSTSEC=skip on a
-# pull request that changes neither, so an advisory published upstream does not fail unrelated
-# PRs; the daily rustsec.yml run reports it instead.
+# Audits the root lockfile and the desktop app's own lockfile. CI sets ZEST_RUSTSEC=skip in its
+# Windows jobs, because the Linux job audits the same lockfiles, and on a pull request that
+# changes neither, so an advisory published upstream does not fail unrelated PRs; the daily
+# rustsec.yml run reports it instead.
 check_audit() {
   if [ "${ZEST_RUSTSEC:-}" = "skip" ]; then
     echo "Skipped: this pull request changes no Cargo.lock (see .github/workflows/rustsec.yml)."

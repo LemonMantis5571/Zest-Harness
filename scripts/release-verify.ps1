@@ -70,12 +70,13 @@ Step "cargo test" {
   cargo test --workspace --all-targets
 }
 
-# Audits the root lockfile and the desktop app's own lockfile. CI sets ZEST_RUSTSEC=skip on a
-# pull request that changes neither, so an advisory published upstream does not fail unrelated
-# PRs; the daily rustsec.yml run reports it instead.
+# Audits the root lockfile and the desktop app's own lockfile. CI sets ZEST_RUSTSEC=skip in its
+# Windows jobs, because the Linux job audits the same lockfiles, and on a pull request that
+# changes neither, so an advisory published upstream does not fail unrelated PRs; the daily
+# rustsec.yml run reports it instead.
 Step "RustSec (cargo audit)" {
   if ($env:ZEST_RUSTSEC -eq "skip") {
-    Write-Host "Skipped: this pull request changes no Cargo.lock (see .github/workflows/rustsec.yml)."
+    Write-Host "Skipped (ZEST_RUSTSEC=skip): in CI the Linux job audits both lockfiles, on pull requests only when one changes."
   } elseif (Get-Command cargo-audit -ErrorAction SilentlyContinue) {
     cargo audit
     if ($LASTEXITCODE -eq 0) { cargo audit --file crates/desktop/Cargo.lock }
