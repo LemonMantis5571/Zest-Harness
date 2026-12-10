@@ -52,10 +52,13 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      # The same checksum-verified prebuilt binary the verify workflows use. The Rust
-      # cache can restore one into ~/.cargo/bin that `cargo install` did not record,
-      # and `cargo install` then refuses to overwrite it.
+      # RustSec runs in the Linux leg only, as in the verify workflows: cargo audit checks
+      # every package in both lockfiles whatever the host, and on Windows the action needs
+      # unzip, which the windows-2025-vs2026 image dropped in 20261207. The prebuilt binary
+      # also avoids `cargo install`, which refuses to overwrite the one the shared
+      # v0-rust-verify cache restores.
       - name: Install cargo-audit
+        if: matrix.platform == 'Linux'
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
@@ -67,6 +70,7 @@ jobs:
         shell: pwsh
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          ZEST_RUSTSEC: ${{ matrix.platform == 'Windows' && 'skip' || '' }}
         run: ./scripts/release-verify.ps1
 
   package-windows:
