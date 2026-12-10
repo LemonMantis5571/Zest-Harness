@@ -234,7 +234,10 @@ The pipeline is `DelegationCoordinator::run_job` in `scheduler.rs`:
 4. The diff and result artifacts are written.
 5. The job moves to `review_running`. `run_acceptance_checks` runs the checks.
 6. The reviewer runs through `run_delegation_reviewer` or
-   `run_provider_reviewer`. The reviewer role has no write tools.
+   `run_provider_reviewer`. The reviewer role has no write tools, and a native
+   reviewer's system prompt ends with `DELEGATED_REVIEWER_SYSTEM` (read tools
+   only). The review prompt gives the check results and tells the reviewer not
+   to run the checks itself.
 7. `ReviewReport::parse_verdict` reads the verdict and attaches the recorded
    check results, then `validate_review_paths` runs. `can_accept` chooses
    `ready_to_apply` or `changes_requested`; an accepted verdict over a failed
