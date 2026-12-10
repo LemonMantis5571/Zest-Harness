@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::accumulate::TurnAccumulator;
 use super::sse::SseParser;
-use super::types::{Request, API_BASE, API_VERSION, THINKING_BINDING_BETA};
+use super::types::{Request, API_BASE, API_VERSION};
 use crate::cancel::{wait_cancel, CancelToken};
 use crate::error::{HarnessError, Result};
 use crate::provider::{Completion, RateLimitSnapshot, StreamEvent};
@@ -175,7 +175,7 @@ impl AnthropicClient {
                 // harmless — the real API ignores it.
                 .header("authorization", format!("Bearer {}", self.api_key))
                 .header("anthropic-version", API_VERSION)
-                .header("anthropic-beta", THINKING_BINDING_BETA)
+                .header("anthropic-beta", req.beta_header())
                 .header("content-type", "application/json")
                 .json(req)
                 .send() => match resp {
@@ -468,6 +468,7 @@ mod tests {
             tool_choice: None,
             thinking: None,
             output_config: None,
+            fallbacks: None,
         }
     }
 
@@ -561,8 +562,11 @@ mod tests {
 
         let (head, body) = captured.join().unwrap();
         assert!(
-            head.iter()
-                .any(|line| line == &format!("anthropic-beta: {THINKING_BINDING_BETA}")),
+            head.iter().any(|line| line
+                == &format!(
+                    "anthropic-beta: {}",
+                    super::super::types::THINKING_BINDING_BETA
+                )),
             "{head:?}"
         );
         let body: Value = serde_json::from_str(&body).unwrap();

@@ -16,6 +16,9 @@ pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 /// Lets a request set `thinking.block_binding`. Sent on every request, because
 /// the field is rejected without it and every model accepts the header.
 pub const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+/// Lets a request set `fallbacks`. Sent only with that field; the `"default"`
+/// form needs this version of the header.
+pub const SERVER_FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
@@ -167,6 +170,64 @@ pub struct Request {
     pub thinking: Option<Thinking>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_config: Option<OutputConfig>,
+    /// `"default"` lets the API re-run a request its safety classifiers
+    /// declined on Anthropic's recommended fallback model, instead of
+    /// returning the refusal. Needs [`SERVER_FALLBACK_BETA`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallbacks: Option<Value>,
+}
+
+impl Request {
+    /// The `anthropic-beta` header value this request needs.
+    pub fn beta_header(&self) -> String {
+        if self.fallbacks.is_some() {
+            format!("{THINKING_BINDING_BETA},{SERVER_FALLBACK_BETA}")
+        } else {
+            THINKING_BINDING_BETA.to_string()
+        }
+    }
+}
+
+/// Drop what a declined attempt left before the last `fallback` block.
+///
+/// When the model that was asked declines part-way and a fallback model takes
+/// over, the response keeps the partial output and marks the switch with a
+/// `fallback` block. Only the partial's text was given to the fallback model,
+/// so its thinking and tool calls are not part of the answer: they must not
+/// run, and echoing them back next to the fallback model's own thinking gets
+/// the request rejected. Text, the `fallback` block itself, and server-tool
+/// calls with their results are kept where they are.
+pub fn drop_declined_partial(content: &mut Vec<Value>) {
+    let kind = |block: &Value| {
+        block
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let Some(boundary) = content.iter().rposition(|block| kind(block) == "fallback") else {
+        return;
+    };
+    let result_ids: Vec<String> = content[..boundary]
+        .iter()
+        .filter(|block| kind(block).ends_with("_tool_result"))
+        .filter_map(|block| block.get("tool_use_id").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect();
+    let mut index = 0;
+    content.retain(|block| {
+        let keep = index >= boundary
+            || match kind(block).as_str() {
+                "text" | "fallback" => true,
+                "server_tool_use" => block
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| result_ids.iter().any(|seen| seen == id)),
+                other => other.ends_with("_tool_result"),
+            };
+        index += 1;
+        keep
+    });
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

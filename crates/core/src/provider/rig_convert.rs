@@ -157,6 +157,9 @@ fn assistant_content(blocks: &[Value]) -> Result<Vec<AssistantContent>, ConvertE
                 }));
             }
             "tool_use" => out.push(AssistantContent::ToolCall(tool_call(block)?)),
+            // Anthropic's marker for where a refusal fallback took over. It
+            // carries no content, so a chat moved to another provider drops it.
+            "fallback" => {}
             other => {
                 return Err(ConvertError::new(
                     other,
@@ -497,6 +500,21 @@ mod tests {
 
     fn assistant(blocks: Vec<Value>) -> Message {
         Message::assistant(blocks)
+    }
+
+    /// A chat moved here after Anthropic's refusal fallback served a turn
+    /// still converts: the marker block carries nothing and is dropped.
+    #[test]
+    fn a_fallback_marker_is_dropped_not_rejected() {
+        let messages = vec![
+            user(vec![json!({"type":"text","text":"hola"})]),
+            assistant(vec![
+                json!({"type":"fallback","from":{"model":"claude-opus-5-5"},"to":{"model":"claude-opus-4-8"}}),
+                json!({"type":"text","text":"qué tal"}),
+            ]),
+        ];
+        let (_, history) = to_rig_history(None, &messages).unwrap();
+        assert_eq!(history.len(), 2);
     }
 
     #[test]
