@@ -52,8 +52,13 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
+      # The same checksum-verified prebuilt binary the verify workflows use. The Rust
+      # cache can restore one into ~/.cargo/bin that `cargo install` did not record,
+      # and `cargo install` then refuses to overwrite it.
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
 
       - name: Check release version
         run: node scripts/check-release-version.mjs "${{ github.ref_name }}"
