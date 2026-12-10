@@ -746,8 +746,10 @@ pub struct AdvisorConfig {
     pub timeout_secs: u64,
     /// Let Zest consult on its own: before a turn that changed files finishes,
     /// and after two failed tool calls in a row. Only when that needs no new
-    /// approval; it counts against `max_uses`.
-    #[serde(default = "default_true")]
+    /// approval; it counts against `max_uses`. Off unless set: it was built for
+    /// models that never ask on their own (`docs/plans/advisor.md`), and each
+    /// consultation sends the whole conversation again.
+    #[serde(default)]
     pub auto_review: bool,
 }
 
@@ -1534,6 +1536,9 @@ model = "claude-opus-5-5"
             (advisor.max_uses, advisor.max_tokens, advisor.timeout_secs),
             (3, 4_096, 120)
         );
+        // Zest's own consultations are opt-in: they were built for models
+        // that never ask, and re-send the whole conversation each time.
+        assert!(!advisor.auto_review);
         assert!(config.lint().is_empty(), "{:?}", config.lint());
         assert!(Config::default().advisor.is_none());
     }

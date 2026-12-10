@@ -23,6 +23,7 @@ use crate::orchestration::{
     WorktreeLineage,
 };
 use crate::tools::sensitive::is_sensitive_path;
+use crate::worker_activity::WorkerLimits;
 
 pub const DELEGATION_FORMAT_VERSION: u32 = 3;
 pub const LEGACY_DELEGATION_FORMAT_VERSION: u32 = 1;
@@ -473,11 +474,13 @@ impl FeatureCard {
         root: &Path,
         snapshot: &WorkspaceSnapshot,
         dependency_summary: &str,
+        limits: &WorkerLimits,
     ) -> String {
         let context = bounded_context(root, &self.context);
         let card = serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".into());
+        let limits = limits.prompt_note();
         format!(
-            "You are a fresh Zest implementation worker. Work only on this feature card. Do not create delegation jobs, do not address the end user, and do not use unrelated conversation history. Your edits stay in this isolated workspace and will be returned as a diff.\n\n# Feature card\n{card}\n\n# Project instructions and selected context\n{context}\n\n# Dependency summaries\n{dependency_summary}\n\n# Workspace snapshot\nhead={:?}\nfingerprint={}\n\nImplement the objective within the declared scope. Run the listed acceptance checks when practical. Return concise JSON with exactly these fields: summary (string), changedFiles (array of relative paths), checksAttempted (array of strings), blockers (array of strings).",
+            "You are a fresh Zest implementation worker. Work only on this feature card. Do not create delegation jobs, do not address the end user, and do not use unrelated conversation history. Your edits stay in this isolated workspace and will be returned as a diff.\n\n# Feature card\n{card}\n\n# Project instructions and selected context\n{context}\n\n# Dependency summaries\n{dependency_summary}\n\n# Workspace snapshot\nhead={:?}\nfingerprint={}\n\n{limits}\n\nImplement the objective within the declared scope. Run the listed acceptance checks when practical. Return concise JSON with exactly these fields: summary (string), changedFiles (array of relative paths), checksAttempted (array of strings), blockers (array of strings).",
             snapshot.head, snapshot.fingerprint
         )
     }
@@ -488,7 +491,9 @@ impl FeatureCard {
         snapshot: &WorkspaceSnapshot,
         worker_result: &WorkerResult,
         checks: &[AcceptanceCheckResult],
+        limits: &WorkerLimits,
     ) -> String {
+        let limits = limits.prompt_note();
         let context = bounded_context(root, &self.context);
         let card = serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".into());
         let worker = serde_json::to_string_pretty(worker_result).unwrap_or_else(|_| "{}".into());
@@ -501,7 +506,7 @@ impl FeatureCard {
             )
         };
         format!(
-            "You are a fresh, independent Zest reviewer. Inspect the current isolated workspace and the applied worker diff. You may read files and run checks, but you must not edit files and you must not create delegation jobs. Any reviewer-side edits are discarded. Do not address the end user.\n\n# Feature card\n{card}\n\n# Selected context\n{context}\n\n# Worker result\n{worker}\n\n# Acceptance-check results\n{checks}\n\n# Workspace snapshot\nhead={:?}\nfingerprint={}\n\nReply with one JSON object and nothing else. Do not wrap it in markdown or prose. Shape: {{\"decision\":\"accepted\" or \"changes_requested\",\"summary\":\"…\",\"findings\":[{{\"severity\":\"blocking\" or \"advisory\",\"path\":\"relative/path\",\"message\":\"…\"}}]}}. Judge the diff against the objective, the scope and the acceptance-check results.",
+            "You are a fresh, independent Zest reviewer. Inspect the current isolated workspace and the applied worker diff. You may read files, but you must not edit files and you must not create delegation jobs. Any reviewer-side edits are discarded. Zest runs the card's acceptance checks itself and their results are below, so do not run them yourself. Do not address the end user.\n\n# Feature card\n{card}\n\n# Selected context\n{context}\n\n# Worker result\n{worker}\n\n# Acceptance-check results\n{checks}\n\n# Workspace snapshot\nhead={:?}\nfingerprint={}\n\n{limits}\n\nReply with one JSON object and nothing else. Do not wrap it in markdown or prose. Shape: {{\"decision\":\"accepted\" or \"changes_requested\",\"summary\":\"…\",\"findings\":[{{\"severity\":\"blocking\" or \"advisory\",\"path\":\"relative/path\",\"message\":\"…\"}}]}}. Judge the diff against the objective, the scope and the acceptance-check results.",
             snapshot.head, snapshot.fingerprint
         )
     }
@@ -2696,8 +2701,42 @@ mod tests {
                 captured_at: 0,
             },
             "",
+            &WorkerLimits::default(),
         );
         assert!(!prompt.contains("do-not-share"));
+    }
+
+    /// The worker and reviewer are told their real time limits, and the
+    /// reviewer is not asked to run checks Zest has already run.
+    #[test]
+    fn card_prompts_state_limits_and_who_runs_the_checks() {
+        let root = scratch("prompt-limits");
+        let value = card(&root);
+        let snapshot = WorkspaceSnapshot {
+            head: None,
+            fingerprint: "test".into(),
+            captured_at: 0,
+        };
+        let limits = WorkerLimits::default();
+        let worker = value.prompt(&root, &snapshot, "", &limits);
+        assert!(worker.contains(&limits.prompt_note()));
+        let review = value.review_prompt(
+            &root,
+            &snapshot,
+            &WorkerResult {
+                summary: "done".into(),
+                changed_files: Vec::new(),
+                checks_attempted: Vec::new(),
+                blockers: Vec::new(),
+            },
+            &[],
+            &limits,
+        );
+        assert!(review.contains(&limits.prompt_note()));
+        assert!(review.contains("so do not run them yourself"));
+        assert!(!review.contains("run checks"));
+        // The reply contract stays the last thing the reviewer reads.
+        assert!(review.trim_end().ends_with("the acceptance-check results."));
     }
 
     #[test]

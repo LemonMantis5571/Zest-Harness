@@ -183,6 +183,21 @@ const COMPOSER_WINDOW: u64 = 200_000;
 const GROK_WINDOW: u64 = 256_000;
 const OPEN_WEIGHT_LONG_WINDOW: u64 = 1_000_000;
 
+/// Models that check their own work without a reminder, so Zest sends them no
+/// pre-finish "run a check" note. Anthropic's migration guidance for the Opus 5
+/// line reports that added verification steps raise cost with no accuracy
+/// gain. Every other model keeps the note until it is measured.
+pub fn verifies_unprompted(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("claude-opus-5")
+}
+
+/// Models that take Anthropic's server-side refusal fallback,
+/// `fallbacks: "default"`. Anthropic recommends it for every caller of the
+/// Opus 5 line; other models are left as they were.
+pub fn takes_server_fallback(model: &str) -> bool {
+    model.to_ascii_lowercase().starts_with("claude-opus-5")
+}
+
 /// Conservative built-in capacities for the models Zest knows without model
 /// discovery. Explicit provider catalogues remain authoritative for model ids;
 /// these values only keep the UI honest when no capacity was configured.
@@ -1042,6 +1057,23 @@ pub trait Provider: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_opus_5_line_skips_the_verification_reminder_and_takes_fallbacks() {
+        for model in ["claude-opus-5-5", "claude-opus-5", "CLAUDE-OPUS-5-5"] {
+            assert!(verifies_unprompted(model), "{model}");
+            assert!(takes_server_fallback(model), "{model}");
+        }
+        for model in [
+            "claude-sonnet-5-5",
+            "claude-opus-4-8",
+            "gpt-5.6-sol",
+            "chat",
+        ] {
+            assert!(!verifies_unprompted(model), "{model}");
+            assert!(!takes_server_fallback(model), "{model}");
+        }
+    }
 
     #[test]
     fn empty_models_list_accepts_only_default() {

@@ -660,9 +660,8 @@ impl Tool for Bash {
 
     fn description(&self) -> &str {
         "Run a command in a working directory and return its combined output. \
-         Use this to verify your work — build, lint, run tests, inspect git \
-         state — rather than assuming a change compiles. Shell-free inspection \
-         and verification commands (`cargo check`, `cargo clippy`, `cargo test`, \
+         Use it to build, lint, run tests, and inspect git state. Shell-free \
+         inspection and check commands (`cargo check`, `cargo clippy`, `cargo test`, \
          `cargo fmt --check`, `npm test`, `npm run lint|test|check|typecheck`, \
          `npx tsc --noEmit`, `pytest`, `go test|vet`, `git status|diff|log`, \
          toolchain version checks, and fixed-host browse-x GET requests) run \

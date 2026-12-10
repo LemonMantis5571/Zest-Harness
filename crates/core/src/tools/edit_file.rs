@@ -178,8 +178,8 @@ impl Tool for EditFile {
          first: quote `old_string` exactly as read_file shows it, including \
          indentation, and do NOT include the line-number prefixes read_file \
          adds. Line endings do not matter: the file keeps its own. `old_string` \
-         must appear exactly once unless replace_all is set. Requires user \
-         approval before the write runs."
+         must appear exactly once unless replace_all is set. Depending on the \
+         permission mode, the write may ask the user first."
     }
 
     fn risk(&self) -> ToolRisk {

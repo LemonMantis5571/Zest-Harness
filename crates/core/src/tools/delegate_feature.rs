@@ -157,7 +157,7 @@ impl Tool for FeatureDelegator {
                 "lane": {"type": "string", "description": "Build lane or area."},
                 "scope": {"type": "array", "items": {"type": "string"}, "description": "Relative project paths the worker may change."},
                 "context": {"type": "array", "items": {"type": "string"}, "description": "Relative files to include as focused context."},
-                "acceptance_checks": {"type": "array", "items": {"type": "string"}, "description": "Commands the reviewer must run and evidence."},
+                "acceptance_checks": {"type": "array", "items": {"type": "string"}, "description": "Check commands Zest runs itself in a clean worktree once the worker finishes; the reviewer gets their results. Only commands that auto-run under [tools.bash] run; others are recorded as skipped."},
                 "agent": {"type": "string", "enum": agents, "description": "Configured isolated external worker."},
                 "depends_on": {"type": "array", "items": {"type": "string"}, "description": "Earlier feature-card job ids that must be accepted first."},
                 "review_required": {"type": "boolean", "default": true}

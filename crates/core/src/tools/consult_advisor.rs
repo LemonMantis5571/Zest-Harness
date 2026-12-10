@@ -96,8 +96,8 @@ impl ConsultAdvisor {
         let description = format!(
             "Ask a stronger model ({}) for advice. It sees this whole conversation, so ask a short, \
              specific question instead of repeating context. Use it before committing to an approach \
-             on a non-trivial task, when the same error keeps coming back, and before declaring a \
-             multi-step task done. It cannot run tools or change files. At most {} consultation{} \
+             on a non-trivial task, or when the same error keeps coming back. It cannot run tools \
+             or change files. At most {} consultation{} \
              per user request.",
             advisor.model,
             advisor.max_uses,

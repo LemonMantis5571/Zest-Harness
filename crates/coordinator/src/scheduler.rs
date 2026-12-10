@@ -2151,7 +2151,12 @@ impl DelegationCoordinator {
             .collect::<Vec<_>>()
             .join("\n");
         let dependency_summary = dependency_summary.chars().take(12_000).collect::<String>();
-        let worker_prompt = job.card.prompt(root, &snapshot, &dependency_summary);
+        let worker_prompt = job.card.prompt(
+            root,
+            &snapshot,
+            &dependency_summary,
+            &limits_for(&config, &resolved_targets.worker.target),
+        );
         let worker_prompt = if job.attempt > 1 {
             let previous_diff = store
                 .read_artifact(job_id, "worker.diff")
@@ -2391,9 +2396,13 @@ impl DelegationCoordinator {
         .await
         .map_err(|error| format!("acceptance checks failed: {error}"))?;
         let snapshot = job.base_workspace_snapshot.clone();
-        let review_prompt = job
-            .card
-            .review_prompt(root, &snapshot, worker_result, &checks);
+        let review_prompt = job.card.review_prompt(
+            root,
+            &snapshot,
+            worker_result,
+            &checks,
+            &limits_for(config, &reviewer.target),
+        );
         let reviewer_agent = reviewer.target.identity().to_string();
         for round in 1..=MAX_REVIEWER_ATTEMPTS {
             let last_round = round == MAX_REVIEWER_ATTEMPTS;

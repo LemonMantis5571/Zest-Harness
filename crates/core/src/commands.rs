@@ -120,10 +120,9 @@ pub fn frame_goal_prompt(criteria: &str, prompt: &str) -> String {
     format!(
         "# Active goal\n\n\
          Criteria: {criteria}\n\n\
-         Work methodically and verify with tools until every requirement of this goal is \
-         demonstrably met. End your final response with `{GOAL_MET_MARKER}` only when all \
-         criteria are verified complete, or `{GOAL_BLOCKED_MARKER}` if you are blocked on a \
-         required user decision.\n\n\
+         Work until every requirement of this goal is met. End your final response with \
+         `{GOAL_MET_MARKER}` when all criteria are met, or `{GOAL_BLOCKED_MARKER}` if you are \
+         blocked on a required user decision.\n\n\
          ---\n\n\
          {prompt}"
     )
@@ -757,6 +756,19 @@ mod tests {
         for literal in ["//goal", "/goal/path", "/goals", "run /goal now"] {
             assert_eq!(parse_goal_command(literal), None, "{literal}");
         }
+    }
+
+    /// The goal states the criteria and the markers; it does not order extra
+    /// verification on top of them.
+    #[test]
+    fn goal_framing_states_criteria_and_markers_without_a_verification_order() {
+        let framed = frame_goal_prompt("all unit tests pass", "Fix the parser");
+        assert!(framed.contains("Criteria: all unit tests pass"));
+        assert!(framed.contains(GOAL_MET_MARKER));
+        assert!(framed.contains(GOAL_BLOCKED_MARKER));
+        assert!(framed.ends_with("Fix the parser"));
+        assert!(!framed.contains("verify with tools"));
+        assert!(!framed.contains("demonstrably"));
     }
 
     #[test]

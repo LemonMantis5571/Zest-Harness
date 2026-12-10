@@ -649,6 +649,16 @@ pub struct TaskRequestUsage {
     pub cache_write_tokens: u64,
     pub cache_read_tokens: u64,
     pub source_estimates: RequestSourceEstimates,
+    /// Why the agent loop made this request: `step` for an ordinary round, or
+    /// the harness note that asked for it (`harness_check`, `finish_review`,
+    /// `goal_round`, `continuation`, `pause_turn`, `step_limit`). Lets a trace
+    /// say what each kind of extra round costs. `None` outside the loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+    /// How the response ended, as the provider reported it. `None` when the
+    /// request failed or the provider gave no reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
 }
 
 impl TaskRequestUsage {

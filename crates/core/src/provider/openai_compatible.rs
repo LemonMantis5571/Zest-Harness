@@ -726,7 +726,9 @@ fn convert_messages(system: Option<&str>, messages: &[Message]) -> Result<Vec<Va
                             .push_str(block.get("thinking").and_then(Value::as_str).unwrap_or(""));
                     }
                 }
-                Some("redacted_thinking" | "reasoning_encrypted") => {}
+                // `fallback` marks where Anthropic's refusal fallback took
+                // over; it carries no content another provider could use.
+                Some("redacted_thinking" | "reasoning_encrypted" | "fallback") => {}
                 other => {
                     return Err(HarnessError::Other(format!(
                         "unsupported OpenAI-compatible content block `{}`",
@@ -1038,6 +1040,22 @@ mod tests {
         assert_eq!(converted[1]["tool_calls"].as_array().unwrap().len(), 2);
         assert_eq!(converted[2]["role"], "tool");
         assert_eq!(converted[3]["tool_call_id"], "b");
+    }
+
+    /// A chat moved here after Anthropic's refusal fallback served a turn
+    /// still converts: the marker block carries nothing and is dropped.
+    #[test]
+    fn a_fallback_marker_in_history_is_dropped_not_rejected() {
+        let messages = vec![
+            Message::user_text("hi"),
+            Message::assistant(vec![
+                json!({"type":"fallback","from":{"model":"claude-opus-5-5"},"to":{"model":"claude-opus-4-8"}}),
+                json!({"type":"text","text":"hello"}),
+            ]),
+        ];
+        let converted = convert_messages(None, &messages).unwrap();
+        assert_eq!(converted[1]["role"], "assistant");
+        assert_eq!(converted[1]["content"], "hello");
     }
 
     #[test]
