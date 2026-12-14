@@ -143,6 +143,7 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   (`answer_unattended`). Then it closes stdin and gives the CLI 5 s to exit
   before killing it. A CLI that does not answer the interrupt is killed after
   the 10 s.
+- After a user Stop, the agent keeps the CLI provider's session (`keeps_session_after` in `agent.rs`), and the next turn resumes the same Codex thread, Claude Code session or Cursor session. Any other failure still starts a fresh one.
 - Claude permission requests (`can_use_tool`) become Zest approval cards; every
   path that cannot reach a human answers deny. A file the user allows on a card
   is remembered for the turn, so the secret guard does not ask about it again.
