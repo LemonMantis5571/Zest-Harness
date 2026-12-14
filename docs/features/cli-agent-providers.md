@@ -227,6 +227,9 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
 4. Codex and Cursor spawn through `session::JsonlProcess` (piped stdio, bounded
    stderr, Windows job object, kill on drop) and pump `rpc_request`, answering
    every server-initiated request through `ProviderInteractionHost`.
+   `JsonlProcess::next` skips stdout lines that are not JSON objects (a shim's
+   warning, a blank line). It fails only after 100 such lines in a row
+   (`MAX_STRAY_LINES`), and the error quotes the last one.
 5. Cursor timing: `ZEST_ACP_TIMING_FILE` makes `AcpTiming` append one JSON row
    per turn (no prompts or output); summarize with
    `node scripts/acp-timing-report.mjs <file>`. See

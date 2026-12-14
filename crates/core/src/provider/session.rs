@@ -43,6 +43,10 @@ pub(crate) fn is_process_exit(error: &HarnessError) -> bool {
     )
 }
 
+/// How many lines in a row that are not JSON messages `next` reads past before
+/// it gives up on the stream.
+const MAX_STRAY_LINES: usize = 100;
+
 pub struct JsonlProcess {
     child: Child,
     /// The command as configured, used to name the program in errors.
@@ -164,19 +168,42 @@ impl JsonlProcess {
         self.stdin = None;
     }
 
+    /// The next JSON message on stdout.
+    ///
+    /// A line that is not a JSON object (a banner, a warning a wrapper printed
+    /// on stdout, a blank line) is skipped. One such line used to end the turn.
+    /// A stream of nothing else is still an error, after
+    /// [`MAX_STRAY_LINES`] in a row.
     pub async fn next(
         &mut self,
         timeout_duration: Duration,
         cancel: Option<&CancelToken>,
     ) -> Result<Option<Value>> {
-        let Some(line) = self.next_line(timeout_duration, cancel).await? else {
-            return Ok(None);
-        };
-        let value = serde_json::from_str(line.trim()).map_err(|error| HarnessError::Stream {
-            kind: "invalid_jsonl".into(),
-            message: error.to_string(),
-        })?;
-        Ok(Some(value))
+        let mut stray = 0;
+        loop {
+            let Some(line) = self.next_line(timeout_duration, cancel).await? else {
+                return Ok(None);
+            };
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<Value>(line) {
+                Ok(value) if value.is_object() => return Ok(Some(value)),
+                _ => {
+                    stray += 1;
+                    if stray >= MAX_STRAY_LINES {
+                        return Err(HarnessError::Stream {
+                            kind: "invalid_jsonl".into(),
+                            message: format!(
+                                "{stray} lines in a row were not JSON messages; the last was: {}",
+                                clip(line, 200)
+                            ),
+                        });
+                    }
+                }
+            }
+        }
     }
 
     pub async fn next_line(
@@ -285,6 +312,14 @@ impl JsonlProcess {
             job.terminate();
         }
     }
+}
+
+fn clip(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let clipped: String = text.chars().take(limit.saturating_sub(1)).collect();
+    format!("{clipped}\u{2026}")
 }
 
 impl Drop for JsonlProcess {
@@ -427,6 +462,63 @@ fn clip_chars(text: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A process running `powershell` on Windows and `sh` elsewhere.
+    async fn script(windows: &str, posix: &str, label: &str) -> JsonlProcess {
+        let command = if cfg!(windows) {
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-Command", windows]);
+            cmd
+        } else {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", posix]);
+            cmd
+        };
+        JsonlProcess::spawn_command(command, label).await.unwrap()
+    }
+
+    /// The reported failure: one line that was not JSON (here a shim's
+    /// warning, then a blank line and a bare number) ended the turn.
+    #[tokio::test]
+    async fn lines_that_are_not_json_messages_are_skipped() {
+        let mut proc = script(
+            "[Console]::Out.WriteLine('npm warn config ignoring workspace config'); [Console]::Out.WriteLine(''); [Console]::Out.WriteLine('42'); [Console]::Out.WriteLine('{\"id\":1}')",
+            "printf 'npm warn config ignoring workspace config\\n\\n42\\n{\"id\":1}\\n'",
+            "stray-test",
+        )
+        .await;
+        let message = proc
+            .next(Duration::from_secs(60), None)
+            .await
+            .expect("stray lines are not fatal")
+            .expect("the JSON message after them");
+        assert_eq!(message["id"], 1);
+        assert!(proc
+            .next(Duration::from_secs(60), None)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stream_of_nothing_but_noise_is_still_an_error() {
+        let mut proc = script(
+            "1..150 | ForEach-Object { [Console]::Out.WriteLine(\"noise $_\") }",
+            "i=1; while [ $i -le 150 ]; do echo \"noise $i\"; i=$((i+1)); done",
+            "noise-test",
+        )
+        .await;
+        let error = proc
+            .next(Duration::from_secs(60), None)
+            .await
+            .expect_err("100 stray lines in a row end the stream");
+        assert!(
+            error
+                .to_string()
+                .contains("100 lines in a row were not JSON messages; the last was: noise 100"),
+            "{error}"
+        );
+    }
 
     #[tokio::test]
     async fn stderr_drains_past_capture_limit_without_blocking() {
