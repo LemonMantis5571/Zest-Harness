@@ -321,7 +321,10 @@ impl CursorAcpProvider {
             .await
             .map_err(|error| {
                 if needs_login {
-                    HarnessError::Other("Cursor is not signed in. Run `cursor-agent login`.".into())
+                    super::cli_failure(
+                        "cursor_not_signed_in",
+                        "Cursor is not signed in. Run `cursor-agent login`, then send your message again.",
+                    )
                 } else {
                     error
                 }
@@ -413,8 +416,9 @@ impl CursorAcpProvider {
 
         let text = state.text.trim().to_string();
         if text.is_empty() {
-            return Err(HarnessError::Other(
-                "Cursor ended the turn without an answer".into(),
+            return Err(super::cli_failure(
+                "cursor_empty_answer",
+                "Cursor ended the turn without an answer.",
             ));
         }
         state.mark("completed");
@@ -1060,7 +1064,10 @@ fn protocol_error(method: &str, error: &Value) -> HarnessError {
         .or_else(|| error.get("message"))
         .and_then(Value::as_str)
         .unwrap_or("unknown error");
-    HarnessError::Other(format!("Cursor rejected {method}: {message}"))
+    super::cli_failure(
+        "cursor_rejected",
+        &format!("Cursor rejected `{method}`: {message}"),
+    )
 }
 
 #[cfg(test)]
@@ -1591,6 +1598,24 @@ mod tests {
             );
         }
         assert_eq!(provider.mode_for(&turn(None)), CursorMode::Agent);
+    }
+
+    /// Cursor's rejections used to be internal text, shown as "Try again."
+    #[test]
+    fn a_rejection_reaches_the_chat_in_cursor_s_words() {
+        let error = protocol_error(
+            "session/new",
+            &json!({"code": -32000, "message": "Internal error", "data": {"message": "Authentication required"}}),
+        );
+        assert_eq!(
+            error.turn_message(),
+            "Cursor rejected `session/new`: Authentication required"
+        );
+        let empty = super::super::cli_failure(
+            "cursor_not_signed_in",
+            "Cursor is not signed in. Run `cursor-agent login`, then send your message again.",
+        );
+        assert!(empty.turn_message().contains("cursor-agent login"));
     }
 
     #[tokio::test]

@@ -330,6 +330,29 @@ pub fn thread_provider_handoff(
     }
 }
 
+/// Longest CLI-written reason quoted in a turn error.
+const MAX_CLI_REASON_CHARS: usize = 400;
+
+/// A failure a CLI provider described itself, worded for the chat.
+///
+/// The CLI wrote the reason ("thread not found", "Authentication required", a
+/// model it cannot serve), so it is tagged as provider text rather than
+/// becoming "The provider could not complete the request. Try again." Clipped,
+/// because Codex answers an unknown method by listing every method it knows.
+pub(crate) fn cli_failure(kind: &str, message: &str) -> crate::error::HarnessError {
+    let message = message.trim();
+    let message = if message.chars().count() <= MAX_CLI_REASON_CHARS {
+        message.to_string()
+    } else {
+        let clipped: String = message.chars().take(MAX_CLI_REASON_CHARS - 1).collect();
+        format!("{clipped}…")
+    };
+    crate::error::HarnessError::Stream {
+        kind: format!("{}{kind}", crate::error::PROVIDER_MESSAGE_PREFIX),
+        message,
+    }
+}
+
 /// Normalize UI / env effort aliases to the wire form.
 pub fn normalize_effort(effort: &str) -> String {
     match effort.trim().to_ascii_lowercase().as_str() {

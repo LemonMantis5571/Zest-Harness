@@ -603,7 +603,7 @@ impl CodexAppServerProvider {
                         turn_id = parse_turn_id(value).or(turn_id);
                     }
                     if message.get("error").is_some() {
-                        return Err(protocol_error(&message));
+                        return Err(protocol_error("turn/start", &message));
                     }
                     continue;
                 }
@@ -639,8 +639,9 @@ impl CodexAppServerProvider {
         outcome?;
 
         if state.text.trim().is_empty() {
-            return Err(HarnessError::Other(
-                "Codex app-server returned no assistant answer".into(),
+            return Err(super::cli_failure(
+                "codex_empty_answer",
+                "Codex finished the turn without an answer.",
             ));
         }
         let completion = Completion {
@@ -766,7 +767,7 @@ async fn rpc_request(
         };
         if is_response_for(&message, id) {
             if message.get("error").is_some() {
-                return Err(protocol_error(&message));
+                return Err(protocol_error(method, &message));
             }
             return Ok(message.get("result").cloned().unwrap_or(Value::Null));
         }
@@ -1605,12 +1606,14 @@ fn is_response_for(message: &Value, id: u64) -> bool {
     message.get("id").and_then(Value::as_u64) == Some(id)
 }
 
-fn protocol_error(message: &Value) -> HarnessError {
+/// Codex's JSON-RPC error answer to `method`, in its own words.
+fn protocol_error(method: &str, message: &Value) -> HarnessError {
     let error = message.get("error").cloned().unwrap_or(Value::Null);
-    HarnessError::Stream {
-        kind: "codex_protocol".into(),
-        message: string_field(&error, &["message"]).unwrap_or_else(|| error.to_string()),
-    }
+    let reason = string_field(&error, &["message"]).unwrap_or_else(|| error.to_string());
+    super::cli_failure(
+        "codex_rejected",
+        &format!("Codex rejected `{method}`: {reason}"),
+    )
 }
 
 #[cfg(test)]
@@ -1737,6 +1740,45 @@ mod tests {
                 "You've hit your usage limit."
             )
         ));
+    }
+
+    /// Codex's JSON-RPC errors were shown as "Try again." Its answer to an
+    /// unknown method lists every method it knows, so the reason is clipped.
+    /// Error text from a live `codex app-server` 0.172.
+    #[test]
+    fn a_rejected_request_is_shown_in_codex_s_words_and_clipped() {
+        let known = (0..300)
+            .map(|n| format!("`method/{n}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let message = json!({
+            "id": 3,
+            "error": {
+                "code": -32600,
+                "message": format!("Invalid request: unknown variant `no/such/method`, expected one of {known}")
+            }
+        });
+        let shown = protocol_error("turn/start", &message).turn_message();
+        assert!(
+            shown.starts_with(
+                "Codex rejected `turn/start`: Invalid request: unknown variant `no/such/method`"
+            ),
+            "{shown}"
+        );
+        assert_eq!(shown.chars().count(), 400);
+        assert!(shown.ends_with('…'));
+    }
+
+    #[test]
+    fn an_empty_codex_answer_is_not_a_generic_failure() {
+        let error = super::super::cli_failure(
+            "codex_empty_answer",
+            "Codex finished the turn without an answer.",
+        );
+        assert_eq!(
+            error.turn_message(),
+            "Codex finished the turn without an answer."
+        );
     }
 
     #[test]
