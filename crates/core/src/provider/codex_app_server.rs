@@ -1242,26 +1242,46 @@ async fn server_request_result(
         }
         // These requests require a live UI and are deliberately denied when
         // the provider cannot express them through the shared host.
+        // One request can hold several questions, and Codex reads the answer
+        // to each by its id. They are asked one card at a time; a dismissed
+        // card ends the round, and the questions after it go unanswered. A
+        // question marked secret is never put on a card: the answer would sit
+        // in the chat transcript.
         "item/tool/requestUserInput" => {
-            let question = parse_question_request(&params);
-            let question_id = question.id.clone();
+            let mut answer_map = serde_json::Map::new();
             if let Some(host) = interaction {
-                host.prepare_question(&question_id).await;
-                on_event(StreamEvent::QuestionNeeded {
-                    question_id: question_id.clone(),
-                    tool_call_id: question_id.clone(),
-                    prompt: question.prompt.clone(),
-                    choices: question.choices.clone(),
-                    multiple: question.multiple,
-                    placeholder: None,
-                });
-                if let Some(answers) = host.answer_question(question).await {
-                    let mut answer_map = serde_json::Map::new();
+                for CodexQuestion {
+                    request: question,
+                    secret,
+                } in parse_question_requests(&params)
+                {
+                    if secret {
+                        let row = format!("codex-secret-{}", question.id);
+                        on_event(StreamEvent::ProviderActivity {
+                            id: &row,
+                            title:
+                                "Codex asked for a secret; Zest does not collect secrets in chat",
+                            status: "failed",
+                        });
+                        continue;
+                    }
+                    let question_id = question.id.clone();
+                    host.prepare_question(&question_id).await;
+                    on_event(StreamEvent::QuestionNeeded {
+                        question_id: question_id.clone(),
+                        tool_call_id: question_id.clone(),
+                        prompt: question.prompt.clone(),
+                        choices: question.choices.clone(),
+                        multiple: question.multiple,
+                        placeholder: None,
+                    });
+                    let Some(answers) = host.answer_question(question).await else {
+                        break;
+                    };
                     answer_map.insert(question_id, json!({"answers": answers}));
-                    return json!({"answers": answer_map});
                 }
             }
-            json!({"answers": {}})
+            json!({"answers": answer_map})
         }
         // Not reached: `answer_server_request` routes only the methods above.
         _ => json!({"decision": "decline"}),
@@ -1718,12 +1738,46 @@ fn usage_number(value: &Value, keys: &[&str]) -> Option<u64> {
     find_number(preferred, keys).or_else(|| find_number(value, keys))
 }
 
-fn parse_question_request(params: &Value) -> ProviderQuestionRequest {
-    let question = params
+/// One question from a `requestUserInput`.
+#[derive(Debug)]
+struct CodexQuestion {
+    request: ProviderQuestionRequest,
+    /// `isSecret`: the answer is a credential or similar.
+    secret: bool,
+}
+
+/// Every question in a `requestUserInput`, in order. A request with no
+/// `questions` list is one question.
+fn parse_question_requests(params: &Value) -> Vec<CodexQuestion> {
+    let questions: Vec<&Value> = params
         .get("questions")
         .and_then(Value::as_array)
-        .and_then(|questions| questions.first())
-        .unwrap_or(params);
+        .filter(|questions| !questions.is_empty())
+        .map(|questions| questions.iter().collect())
+        .unwrap_or_else(|| vec![params]);
+    let count = questions.len();
+    questions
+        .into_iter()
+        .enumerate()
+        .map(|(index, question)| {
+            let mut request = parse_question_request(params, question);
+            if count > 1 {
+                request.prompt = format!("({}/{count}) {}", index + 1, request.prompt);
+                // Ids are what Codex matches answers on, so two questions that
+                // share none (or the request's fallback) must not share a card.
+                if question.get("id").and_then(Value::as_str).is_none() {
+                    request.id = format!("{}-{}", request.id, index + 1);
+                }
+            }
+            CodexQuestion {
+                request,
+                secret: question.get("isSecret").and_then(Value::as_bool) == Some(true),
+            }
+        })
+        .collect()
+}
+
+fn parse_question_request(params: &Value, question: &Value) -> ProviderQuestionRequest {
     let id = string_field(question, &["id", "questionId", "itemId"])
         .or_else(|| string_field(params, &["questionId", "itemId"]))
         .unwrap_or_else(|| "codex-question".into());
@@ -2752,7 +2806,7 @@ mod tests {
 
     #[test]
     fn user_input_requests_keep_question_ids_and_choices() {
-        let question = parse_question_request(&json!({
+        let questions = parse_question_requests(&json!({
             "questions": [{
                 "id": "question-1",
                 "question": "Which package manager should I use?",
@@ -2763,11 +2817,163 @@ mod tests {
                 "multiple": true
             }]
         }));
+        let [CodexQuestion {
+            request: question,
+            secret: false,
+        }] = questions.as_slice()
+        else {
+            panic!("one question: {questions:?}");
+        };
 
         assert_eq!(question.id, "question-1");
         assert_eq!(question.prompt, "Which package manager should I use?");
         assert_eq!(question.choices, ["npm", "pnpm"]);
         assert!(question.multiple);
+    }
+
+    /// A host that answers each question with the next scripted answer, and
+    /// dismisses the card once the script runs out.
+    struct ScriptedAnswers {
+        script: std::sync::Mutex<Vec<Vec<String>>>,
+        asked: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl ProviderInteractionHost for ScriptedAnswers {
+        async fn answer_question(&self, request: ProviderQuestionRequest) -> Option<Vec<String>> {
+            self.asked.lock().unwrap().push(request.prompt);
+            let mut script = self.script.lock().unwrap();
+            (!script.is_empty()).then(|| script.remove(0))
+        }
+    }
+
+    fn three_questions() -> Value {
+        json!({
+            "threadId": "t", "turnId": "turn", "itemId": "item-1", "isBlocking": true,
+            "questions": [
+                {"id": "pm", "header": "Tool", "question": "Which package manager?", "isOther": false, "isSecret": false,
+                 "options": [{"label": "npm", "description": ""}, {"label": "pnpm", "description": ""}]},
+                {"id": "node", "header": "Runtime", "question": "Which Node version?", "isOther": true, "isSecret": false, "options": null},
+                {"id": "ci", "header": "CI", "question": "Add CI?", "isOther": false, "isSecret": false,
+                 "options": [{"label": "Yes", "description": ""}, {"label": "No", "description": ""}]}
+            ]
+        })
+    }
+
+    /// The reported failure: only the first question was asked, and Codex got
+    /// no answer for the others.
+    #[tokio::test]
+    async fn every_question_in_a_request_is_asked_and_answered_by_its_id() {
+        let host = Arc::new(ScriptedAnswers {
+            script: std::sync::Mutex::new(vec![
+                vec!["pnpm".into()],
+                vec!["24".into()],
+                vec!["Yes".into()],
+            ]),
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut cards = Vec::new();
+        let answer = server_request_result(
+            "item/tool/requestUserInput",
+            Some(&three_questions()),
+            &mut StreamState::default(),
+            Some(host.clone()),
+            &mut |event| {
+                if let StreamEvent::QuestionNeeded { question_id, .. } = event {
+                    cards.push(question_id);
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(
+            answer,
+            json!({"answers": {
+                "pm": {"answers": ["pnpm"]},
+                "node": {"answers": ["24"]},
+                "ci": {"answers": ["Yes"]}
+            }})
+        );
+        assert_eq!(cards, ["pm", "node", "ci"]);
+        assert_eq!(
+            *host.asked.lock().unwrap(),
+            [
+                "(1/3) Which package manager?",
+                "(2/3) Which Node version?",
+                "(3/3) Add CI?"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dismissed_question_ends_the_round_with_the_answers_so_far() {
+        let host = Arc::new(ScriptedAnswers {
+            script: std::sync::Mutex::new(vec![vec!["npm".into()]]),
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        let answer = server_request_result(
+            "item/tool/requestUserInput",
+            Some(&three_questions()),
+            &mut StreamState::default(),
+            Some(host.clone()),
+            &mut |_| {},
+        )
+        .await;
+
+        assert_eq!(answer, json!({"answers": {"pm": {"answers": ["npm"]}}}));
+        assert_eq!(
+            host.asked.lock().unwrap().len(),
+            2,
+            "the third is not asked"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_secret_question_is_never_put_on_a_card() {
+        let host = Arc::new(ScriptedAnswers {
+            script: std::sync::Mutex::new(vec![vec!["npm".into()], vec!["Yes".into()]]),
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut params = three_questions();
+        params["questions"][1]["isSecret"] = json!(true);
+        let mut rows = Vec::new();
+        let answer = server_request_result(
+            "item/tool/requestUserInput",
+            Some(&params),
+            &mut StreamState::default(),
+            Some(host.clone()),
+            &mut |event| {
+                if let StreamEvent::ProviderActivity { title, .. } = event {
+                    rows.push(title.to_string());
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(
+            answer,
+            json!({"answers": {"pm": {"answers": ["npm"]}, "ci": {"answers": ["Yes"]}}})
+        );
+        assert!(!host
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|q| q.contains("Node")));
+        assert_eq!(
+            rows,
+            ["Codex asked for a secret; Zest does not collect secrets in chat"]
+        );
+    }
+
+    #[test]
+    fn questions_without_ids_still_get_separate_cards() {
+        let questions = parse_question_requests(&json!({
+            "itemId": "item-9",
+            "questions": [{"question": "First?"}, {"question": "Second?"}]
+        }));
+        let ids: Vec<&str> = questions.iter().map(|q| q.request.id.as_str()).collect();
+        assert_eq!(ids, ["item-9-1", "item-9-2"]);
     }
 
     #[test]
