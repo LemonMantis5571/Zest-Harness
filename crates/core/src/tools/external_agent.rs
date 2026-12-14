@@ -25,7 +25,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufRead
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::AbortHandle;
-use tokio::time::{sleep, Instant};
+use tokio::time::sleep;
 
 use super::approval::{ApprovalPreview, ToolRisk};
 use super::outcome::{ToolMetadata, ToolOutcome};
@@ -648,9 +648,9 @@ async fn spawn_headless_with_session(
                 .map_err(|error| error.to_string())?;
         }
     }
-    let timeout = Duration::from_secs(config.timeout_secs.min(MAX_TIMEOUT_SECS));
+    let silence = Duration::from_secs(config.timeout_secs.min(MAX_TIMEOUT_SECS));
     let run_result = tokio::select! {
-        result = read_headless_with_session(&mut process, on_event, control, normalizer, timeout) => result,
+        result = read_headless_with_session(&mut process, on_event, control, normalizer, silence) => result,
         _ = wait_cancel(cancel) => Err(EXTERNAL_RUN_CANCELLED.to_string()),
     };
 
@@ -680,24 +680,24 @@ async fn read_headless_with_session(
     mut on_event: Option<&mut ExternalEventSink<'_>>,
     mut control: Option<&mut dyn ControlResponder>,
     mut normalizer: Option<&mut dyn StreamNormalizer>,
-    timeout: Duration,
+    silence: Duration,
 ) -> Result<ExternalAgentRun, String> {
-    let started = Instant::now();
     let mut run = ExternalAgentRun::default();
-    // Time spent waiting on a human approval is not CLI work. Counting it
-    // against the turn budget made the card appear and then die: the outer
-    // deadline fired, the waiter was dropped, and Allow came back as
-    // "approval expired".
-    let mut human_wait = Duration::ZERO;
+    // `silence` bounds the wait for each line, not the turn. A whole-turn
+    // clock stopped Claude Code fifteen minutes into work it was still
+    // reporting, which Codex and Cursor, timed on silence, never did. Time
+    // spent waiting on a human approval is between reads, so it never counts.
     loop {
-        let remaining = timeout.saturating_sub(started.elapsed().saturating_sub(human_wait));
-        if remaining.is_zero() {
-            return Err(format!("timed out after {} seconds", timeout.as_secs()));
-        }
         let line = process
-            .next_line(remaining, None)
+            .next_line(silence, None)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| match error {
+                crate::error::HarnessError::StreamIdleTimeout => format!(
+                    "The CLI printed nothing for {} seconds, so Zest stopped the turn.",
+                    silence.as_secs()
+                ),
+                other => other.to_string(),
+            })?;
         let Some(line) = line else {
             break;
         };
@@ -711,16 +711,13 @@ async fn read_headless_with_session(
                 // the responder answers it on stdin and the line never
                 // reaches the accumulator.
                 if let Some(responder) = control.as_deref_mut() {
-                    let paused = Instant::now();
                     if let Some(reply) = responder.respond(&value).await {
-                        human_wait += paused.elapsed();
                         process
                             .send(&reply)
                             .await
                             .map_err(|error| error.to_string())?;
                         continue;
                     }
-                    human_wait += paused.elapsed();
                 }
                 let event_start = run.events.len();
                 match normalizer.as_deref_mut() {
@@ -3830,6 +3827,56 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// The reported failure: a Claude Code turn still working at fifteen
+    /// minutes was stopped, because `timeout_secs` was a clock on the whole
+    /// turn. It is a limit on silence now, like Codex's and Cursor's.
+    #[tokio::test]
+    async fn a_turn_that_keeps_talking_outlives_the_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = fixture_config("slow_stream", false);
+        config.timeout_secs = 1;
+        let mut sink = |_event| {};
+        let run = run_headless_command_streaming(
+            temp.path(),
+            &config,
+            "long task",
+            None,
+            &mut sink,
+            None,
+            None,
+        )
+        .await
+        .expect("two seconds of steady output is not a stalled CLI");
+        assert_eq!(run.text(), ".....");
+    }
+
+    #[tokio::test]
+    async fn a_silent_cli_is_stopped_with_a_reason() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = fixture_config("silent", false);
+        config.timeout_secs = 1;
+        let mut sink = |_event| {};
+        let error = tokio::time::timeout(
+            Duration::from_secs(20),
+            run_headless_command_streaming(
+                temp.path(),
+                &config,
+                "task",
+                None,
+                &mut sink,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("a silent CLI must be stopped, not waited on")
+        .expect_err("a silent CLI fails the turn");
+        assert_eq!(
+            error.turn_message(),
+            "The CLI printed nothing for 1 seconds, so Zest stopped the turn."
+        );
     }
 
     #[tokio::test]

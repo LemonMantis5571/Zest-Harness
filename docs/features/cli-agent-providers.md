@@ -110,6 +110,13 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   (`error_result_reason` in `claude_stream.rs`). A `--resume` of a session the
   CLI no longer has arrives this way, as "No conversation found with session
   ID: …".
+- `timeout_secs` (default 900) is a limit on silence for all three CLIs: the
+  turn is stopped when the CLI prints nothing for that long, and a turn that
+  keeps reporting has no overall limit. For Claude Code it used to be a clock
+  on the whole turn, which stopped long turns still at work; the reader
+  (`read_headless_with_session`) now waits up to `timeout_secs` for each line
+  and says "The CLI printed nothing for N seconds, so Zest stopped the turn."
+  Time spent waiting on an approval card is between reads and never counts.
 - Claude permission requests (`can_use_tool`) become Zest approval cards; every
   path that cannot reach a human answers deny. A file the user allows on a card
   is remembered for the turn, so the secret guard does not ask about it again.

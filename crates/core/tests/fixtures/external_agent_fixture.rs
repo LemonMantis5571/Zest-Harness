@@ -127,6 +127,21 @@ fn stream() {
     send(r#"{"type":"result","response":"hello"}"#);
 }
 
+/// A long turn that keeps talking: five deltas 400 ms apart, then the
+/// result. Longer than a one-second limit in total, never silent for one.
+fn slow_stream() {
+    for _ in 0..5 {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        send(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"."}}}"#);
+    }
+    send(r#"{"type":"result","response":"....."}"#);
+}
+
+/// A CLI that starts and then never prints anything.
+fn silent() {
+    std::thread::sleep(std::time::Duration::from_secs(300));
+}
+
 fn fail_stdout() {
     send(r#"{"type":"result","is_error":true,"result":"You've hit your usage limit. Try again later."}"#);
     std::process::exit(1);
@@ -216,6 +231,8 @@ fn main() {
     match args.nth(1).as_deref() {
         Some("headless") => headless(),
         Some("stream") => stream(),
+        Some("slow_stream") => slow_stream(),
+        Some("silent") => silent(),
         Some("fail_stdout") => fail_stdout(),
         Some("wait_for_eof") => wait_for_eof(),
         Some("stream_json_input") => stream_json_input(),
