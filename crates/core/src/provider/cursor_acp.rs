@@ -397,6 +397,7 @@ impl CursorAcpProvider {
         } else {
             None
         };
+        let prompt_id = next_id;
         let result = rpc_request(
             &mut process,
             &mut next_id,
@@ -423,7 +424,24 @@ impl CursorAcpProvider {
             )
             .await;
         }
-        let result = result?;
+        let result = match result {
+            Err(HarnessError::Cancelled) => {
+                if cancel_prompt(&mut process, prompt_id, &session_id, req, CANCEL_GRACE).await {
+                    // The prompt ended the way ACP defines, so the process and
+                    // its session are still good for the next turn.
+                    *cached = Some(CursorConnection {
+                        process,
+                        next_id,
+                        wire_model,
+                        session_id,
+                        served_model,
+                        mode,
+                    });
+                }
+                return Err(HarnessError::Cancelled);
+            }
+            other => other?,
+        };
 
         let stop_reason = result
             .get("stopReason")
@@ -580,6 +598,65 @@ impl Drop for AcpTiming {
             let _ = writeln!(file, "{row}");
         }
     }
+}
+
+/// How long a stopped prompt gets to end after `session/cancel` before its
+/// process is dropped.
+const CANCEL_GRACE: Duration = Duration::from_secs(10);
+
+/// ACP's Stop: send `session/cancel` and wait up to `grace` for the prompt's
+/// own response.
+///
+/// A Stop used to drop the process, and with it the warm session. `true`
+/// when the prompt answered in time, so both can be kept. A permission request
+/// that arrives meanwhile is answered `cancelled`, as the protocol asks; any
+/// other request is answered as if nobody is there.
+async fn cancel_prompt(
+    process: &mut JsonlProcess,
+    prompt_id: u64,
+    session_id: &str,
+    req: &TurnRequest,
+    grace: Duration,
+) -> bool {
+    let cancel =
+        json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}});
+    if process.send(&cancel).await.is_err() {
+        return false;
+    }
+    let unattended = TurnRequest {
+        interaction: None,
+        cancel: None,
+        ..req.clone()
+    };
+    let wind_down = async {
+        loop {
+            let Ok(Some(message)) = process.next(grace, None).await else {
+                return false;
+            };
+            let method = message.get("method").and_then(Value::as_str);
+            if method.is_none() && message.get("id").and_then(Value::as_u64) == Some(prompt_id) {
+                return true;
+            }
+            let (Some(method), Some(request)) = (method, message.get("id")) else {
+                continue;
+            };
+            let answer = if method == "session/request_permission" {
+                Ok(json!({"outcome": {"outcome": "cancelled"}}))
+            } else {
+                server_request_result(method, message.get("params"), &unattended, &mut |_| {}).await
+            };
+            let reply = match answer {
+                Ok(result) => json!({"jsonrpc": "2.0", "id": request, "result": result}),
+                Err(error) => json!({"jsonrpc": "2.0", "id": request, "error": error}),
+            };
+            if process.send(&reply).await.is_err() {
+                return false;
+            }
+        }
+    };
+    tokio::time::timeout(grace, wind_down)
+        .await
+        .unwrap_or(false)
 }
 
 /// Send one request and pump everything that arrives until its response does.
@@ -1930,5 +2007,57 @@ mod tests {
             events,
             vec!["think:hmm", "text:hello", "activity:`ls`:pending"]
         );
+    }
+
+    /// The reported failure: Stop dropped the Cursor process, and the warm
+    /// session went with it.
+    #[tokio::test]
+    async fn a_stopped_prompt_is_cancelled_and_the_session_is_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let provider = CursorAcpProvider::new(
+            "cursor",
+            temp.path(),
+            crate::tools::external_agent::fixture_binary().to_string_lossy(),
+            None,
+            vec!["cursor-stop".into()],
+            false,
+            CursorMode::Agent,
+            60,
+        )
+        .unwrap();
+        let cancel = crate::cancel::CancelToken::new();
+        let req = TurnRequest {
+            model: "cursor-stop".into(),
+            system: None,
+            messages: vec![Message::user_text("long task")],
+            tools: Vec::new(),
+            allow_tool_use: true,
+            max_tokens: 64,
+            effort: None,
+            thinking: false,
+            provider_session: None,
+            interaction: None,
+            cancel: Some(cancel.clone()),
+        };
+        let mut text = String::new();
+        let error = tokio::time::timeout(
+            Duration::from_secs(60),
+            provider.run_turn(&req, &mut |event| {
+                if let StreamEvent::Text(delta) = event {
+                    text.push_str(delta);
+                    cancel.cancel();
+                }
+            }),
+        )
+        .await
+        .expect("a stop does not hang")
+        .expect_err("a stopped prompt is not a completed one");
+
+        assert!(matches!(error, HarnessError::Cancelled), "{error:?}");
+        assert_eq!(text, "working");
+        let mut slot = provider.connection.lock().await;
+        let kept = slot.as_mut().expect("the process and session are kept");
+        assert!(kept.process.is_running());
+        assert_eq!(kept.session_id, "s-1");
     }
 }

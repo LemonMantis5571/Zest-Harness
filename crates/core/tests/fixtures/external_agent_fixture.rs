@@ -326,6 +326,72 @@ fn codex_ignores_interrupt() {
     std::thread::sleep(std::time::Duration::from_secs(300));
 }
 
+/// The number after `"id":` in a JSON-RPC line.
+fn json_rpc_id(line: &str) -> u64 {
+    let start = line.find("\"id\":").expect("message has an id") + 5;
+    line[start..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .expect("numeric id")
+}
+
+/// `cursor-agent --model <scenario> acp`: the scenario rides in the model.
+fn cursor_by_model(model: &str) {
+    match model {
+        "cursor-stop" => cursor_stop(),
+        other => panic!("unknown cursor fixture scenario: {other}"),
+    }
+}
+
+/// Cursor through one prompt that the user stops: it waits for
+/// `session/cancel`, asks one permission (which must come back `cancelled`),
+/// ends the prompt with `stopReason: cancelled`, and stays up.
+fn cursor_stop() {
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let mut prompt_id = None;
+    loop {
+        let line = receive(&mut reader);
+        if line.contains("\"initialize\"") {
+            send(&format!(
+                r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":1}}}}"#,
+                json_rpc_id(&line)
+            ));
+        } else if line.contains("\"session/new\"") {
+            send(&format!(
+                r#"{{"jsonrpc":"2.0","id":{},"result":{{"sessionId":"s-1","models":{{"currentModelId":"cursor-stop"}}}}}}"#,
+                json_rpc_id(&line)
+            ));
+        } else if line.contains("\"session/set_mode\"") {
+            send(&format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{}}}}"#, json_rpc_id(&line)));
+        } else if line.contains("\"session/prompt\"") {
+            prompt_id = Some(json_rpc_id(&line));
+            send(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}}}"#);
+        } else if line.contains("\"session/cancel\"") {
+            assert!(line.contains("\"sessionId\":\"s-1\""), "{line}");
+            let prompt_id = prompt_id.expect("cancel comes after the prompt");
+            send(r#"{"jsonrpc":"2.0","id":50,"method":"session/request_permission","params":{"sessionId":"s-1","options":[{"optionId":"allow-once","kind":"allow_once"},{"optionId":"reject-once","kind":"reject_once"}]}}"#);
+            let reply = receive(&mut reader);
+            assert!(
+                reply.contains("\"id\":50") && reply.contains("\"cancelled\""),
+                "{reply}"
+            );
+            send(&format!(
+                r#"{{"jsonrpc":"2.0","id":{prompt_id},"result":{{"stopReason":"cancelled"}}}}"#
+            ));
+            break;
+        } else {
+            panic!("unexpected message: {line}");
+        }
+    }
+    let mut rest = String::new();
+    while reader.read_line(&mut rest).unwrap_or(0) > 0 {
+        rest.clear();
+    }
+}
+
 fn main() {
     let mut args = env::args();
     match args.nth(1).as_deref() {
@@ -338,6 +404,7 @@ fn main() {
         Some("stream_json_input") => stream_json_input(),
         Some("ask_then_result") => ask_then_result(),
         Some("acp") => acp(),
+        Some("--model") => cursor_by_model(&args.next().unwrap_or_default()),
         Some("app-server") => codex_app_server(),
         Some("codex_ignores_interrupt") => codex_ignores_interrupt(),
         Some("claude_interrupt") => claude_interrupt(&args.next().expect("marker file")),
