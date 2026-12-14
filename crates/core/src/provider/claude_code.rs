@@ -451,6 +451,32 @@ impl Provider for ClaudeCodeProvider {
         }
 
         let resume = self.resumable_session(req);
+        match self.run_turn(req, resume, on_event).await {
+            // The CLI no longer has the session Zest saved (deleted, expired,
+            // or made on another machine). It answers `--resume` with an error
+            // before the model runs, so start a fresh session with the
+            // transcript instead of failing every later turn the same way.
+            Err(error) if resume.is_some() && is_missing_session(&error) => {
+                on_event(StreamEvent::ProviderActivity {
+                    id: "claude-session",
+                    title: "Started a new Claude Code session: the saved one was not found",
+                    status: "restarted",
+                });
+                self.run_turn(req, None, on_event).await
+            }
+            other => other,
+        }
+    }
+}
+
+impl ClaudeCodeProvider {
+    /// One CLI run, resuming `resume` when it is set.
+    async fn run_turn(
+        &self,
+        req: &TurnRequest,
+        resume: Option<&str>,
+        on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
+    ) -> Result<Completion> {
         let profile = AgentProfile::parent(self.tool_scope());
         let scope = &profile.tools;
         let system = req.system.as_ref().map(SystemPrompt::text);
@@ -665,6 +691,15 @@ impl Provider for ClaudeCodeProvider {
             provider_session: session,
         })
     }
+}
+
+/// Whether the CLI refused `--resume` because it has no such session.
+/// Claude Code 2.1.302 says "No conversation found with session ID: <id>" in
+/// the error `result` and on stderr, and exits 1.
+fn is_missing_session(error: &HarnessError) -> bool {
+    error
+        .to_string()
+        .contains("No conversation found with session ID")
 }
 
 fn ensure_finished_stream(normalizer: &ClaudeNormalizer) -> Result<()> {
@@ -1687,5 +1722,74 @@ mod tests {
             }
             session = next;
         }
+    }
+
+    /// The reported failure: once the CLI lost the saved session (deleted,
+    /// expired, another machine), every turn failed on `--resume` with
+    /// "No conversation found with session ID" until the user started a
+    /// new chat.
+    #[tokio::test]
+    async fn a_missing_session_starts_a_fresh_one_with_the_transcript() {
+        let temp = tempfile::tempdir().unwrap();
+        let provider = ClaudeCodeProvider::new(
+            "claude",
+            temp.path(),
+            crate::tools::external_agent::fixture_binary().to_string_lossy(),
+            None,
+            Vec::new(),
+            false,
+            ClaudeCodePermissionMode::Auto,
+            Vec::new(),
+            60,
+        )
+        .unwrap();
+        let req = TurnRequest {
+            model: "claude-fixture".into(),
+            system: None,
+            messages: vec![
+                Message::user_text("earlier question"),
+                Message::assistant(vec![json!({"type": "text", "text": "earlier answer"})]),
+                Message::user_text("new question"),
+            ],
+            tools: Vec::new(),
+            allow_tool_use: false,
+            max_tokens: 64,
+            effort: None,
+            thinking: false,
+            provider_session: Some(ProviderSessionRef::ClaudeCode {
+                session_id: "gone-1".into(),
+                model: "claude-fixture".into(),
+            }),
+            interaction: None,
+            cancel: None,
+        };
+        let mut rows = Vec::new();
+        let completion = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            provider.stream_turn(&req, &mut |event| {
+                if let StreamEvent::ProviderActivity { title, status, .. } = event {
+                    rows.push(format!("{status}: {title}"));
+                }
+            }),
+        )
+        .await
+        .expect("the fallback does not hang")
+        .expect("a missing session is not a failed turn");
+
+        assert_eq!(completion.content[0]["text"], "fresh answer");
+        assert_eq!(
+            completion.provider_session,
+            Some(ProviderSessionRef::ClaudeCode {
+                session_id: "fresh-1".into(),
+                model: "claude-fixture".into(),
+            })
+        );
+        assert!(
+            rows.contains(
+                &"restarted: Started a new Claude Code session: the saved one was not found"
+                    .to_string()
+            ),
+            "{rows:?}"
+        );
     }
 }
