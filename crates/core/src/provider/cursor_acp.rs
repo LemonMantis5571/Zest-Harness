@@ -766,8 +766,8 @@ async fn permission_result(
     let auto_eligible = risk == ToolRisk::Exec
         && auto_eligible_for_external_provider(cursor_command_from_title(&summary));
     match preview_permission(policy.as_ref(), CURSOR_TOOL, &summary, risk, auto_eligible) {
-        PolicyOutcome::Allow => return selected(params, "allow-once"),
-        PolicyOutcome::Block(_) => return selected(params, "reject-once"),
+        PolicyOutcome::Allow => return selected(params, true),
+        PolicyOutcome::Block(_) => return selected(params, false),
         PolicyOutcome::Ask => {}
     }
 
@@ -820,14 +820,7 @@ async fn permission_result(
     // `~/.cursor/cli-config.json` allowlist, where it outlives this turn, this
     // chat, and Zest. A session grant is remembered on Zest's side instead,
     // which is the scope the button actually promises.
-    selected(
-        params,
-        if approved {
-            "allow-once"
-        } else {
-            "reject-once"
-        },
-    )
+    selected(params, approved)
 }
 
 async fn question_result(
@@ -903,27 +896,46 @@ fn risk_for_kind(kind: Option<&str>) -> ToolRisk {
     }
 }
 
-/// The ACP answer envelope, with the option id checked against what was offered.
-fn selected(params: &Value, wanted: &str) -> Value {
-    json!({"outcome": {"outcome": "selected", "optionId": pick_option(params, wanted)}})
+/// The ACP answer to a permission request: the offered option that allows or
+/// rejects this one call, or `cancelled` when no such option was offered.
+fn selected(params: &Value, allow: bool) -> Value {
+    match pick_option(params, allow) {
+        Some(option_id) => {
+            json!({"outcome": {"outcome": "selected", "optionId": option_id}})
+        }
+        None => json!({"outcome": {"outcome": "cancelled"}}),
+    }
 }
 
-/// Choose an offered option by id, falling back to the id we wanted.
+/// The offered option that allows (or rejects) this call once.
 ///
-/// Reading the list rather than assuming it is what keeps a future Cursor
-/// release from silently turning a rejection into whatever sits first.
-fn pick_option(params: &Value, wanted: &str) -> String {
-    params
-        .get("options")
-        .and_then(Value::as_array)
-        .and_then(|options| {
+/// ACP names what an option does in its `kind`; the id is the agent's own
+/// label. Cursor's ids happen to be `allow-once` and `reject-once`, which are
+/// matched only when an option carries no `kind`. An `*_always` option is never
+/// picked, because Cursor writes it into the user's own allowlist, and an id
+/// that was not offered is never sent: with no match the request is cancelled,
+/// which runs nothing.
+fn pick_option(params: &Value, allow: bool) -> Option<String> {
+    let (kind, legacy_id) = if allow {
+        ("allow_once", "allow-once")
+    } else {
+        ("reject_once", "reject-once")
+    };
+    let options = params.get("options").and_then(Value::as_array)?;
+    options
+        .iter()
+        .find(|option| option.get("kind").and_then(Value::as_str) == Some(kind))
+        .or_else(|| {
             options
                 .iter()
-                .filter_map(|option| option.get("optionId").and_then(Value::as_str))
-                .find(|id| *id == wanted)
+                .find(|option| option.get("kind").is_none() && option_id(option) == Some(legacy_id))
         })
-        .unwrap_or(wanted)
-        .to_string()
+        .and_then(option_id)
+        .map(str::to_string)
+}
+
+fn option_id(option: &Value) -> Option<&str> {
+    option.get("optionId").and_then(Value::as_str)
 }
 
 /// ACP content blocks are `{type:"text",text}`, sometimes nested one deep.
@@ -1830,17 +1842,43 @@ mod tests {
             {"optionId": "allow-always"},
             {"optionId": "reject-once"}
         ]});
-        assert_eq!(pick_option(&params, "allow-once"), "allow-once");
-        assert_eq!(pick_option(&params, "reject-once"), "reject-once");
-        // An option list that no longer offers what we want still yields our
-        // intent rather than whatever happens to be first.
+        assert_eq!(pick_option(&params, true).as_deref(), Some("allow-once"));
+        assert_eq!(pick_option(&params, false).as_deref(), Some("reject-once"));
+        // A list that offers only `always` options is cancelled, not upgraded,
+        // and no id that was not offered is sent.
+        let only_always = json!({"options": [
+            {"optionId": "proceed_always", "kind": "allow_always"},
+            {"optionId": "never", "kind": "reject_always"}
+        ]});
+        assert_eq!(pick_option(&only_always, true), None);
         assert_eq!(
-            pick_option(
-                &json!({"options": [{"optionId": "allow-always"}]}),
-                "reject-once"
-            ),
-            "reject-once"
+            selected(&only_always, false),
+            json!({"outcome": {"outcome": "cancelled"}})
         );
+    }
+
+    /// The reported failure: options were matched by their id string, so an
+    /// agent that labels them differently got an id it never offered.
+    #[test]
+    fn options_are_chosen_by_kind_whatever_their_ids() {
+        let params = json!({"options": [
+            {"optionId": "proceed_always", "name": "Always", "kind": "allow_always"},
+            {"optionId": "proceed_once", "name": "Allow", "kind": "allow_once"},
+            {"optionId": "cancel", "name": "Reject", "kind": "reject_once"}
+        ]});
+        assert_eq!(
+            selected(&params, true),
+            json!({"outcome": {"outcome": "selected", "optionId": "proceed_once"}})
+        );
+        assert_eq!(
+            selected(&params, false),
+            json!({"outcome": {"outcome": "selected", "optionId": "cancel"}})
+        );
+        // A kind that says `always` wins over an id that says `once`.
+        let mislabelled = json!({"options": [
+            {"optionId": "allow-once", "kind": "allow_always"}
+        ]});
+        assert_eq!(pick_option(&mislabelled, true), None);
     }
 
     #[test]
