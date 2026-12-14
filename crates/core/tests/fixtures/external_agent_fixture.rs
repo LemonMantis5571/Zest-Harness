@@ -347,6 +347,8 @@ fn json_rpc_id(line: &str) -> u64 {
 fn cursor_by_model(model: &str) {
     match model {
         "cursor-stop" => cursor_stop(),
+        "cursor-load" => cursor_load(true),
+        "cursor-load-fails" => cursor_load(false),
         other => panic!("unknown cursor fixture scenario: {other}"),
     }
 }
@@ -420,6 +422,71 @@ fn claude_cli(args: &[String]) {
     send(r#"{"type":"system","subtype":"init","session_id":"fresh-1","model":"claude-fixture"}"#);
     send(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"fresh answer"}}}"#);
     send(r#"{"type":"result","subtype":"success","is_error":false,"result":"fresh answer","session_id":"fresh-1"}"#);
+    let mut rest = String::new();
+    while reader.read_line(&mut rest).unwrap_or(0) > 0 {
+        rest.clear();
+    }
+}
+
+/// A fresh `cursor-agent` asked to continue session `stored-1`. It advertises
+/// `loadSession`, and either loads it (replaying the old answer first, as ACP
+/// agents do) or no longer has it.
+fn cursor_load(has_session: bool) {
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    loop {
+        let line = receive(&mut reader);
+        let id = json_rpc_id(&line);
+        if line.contains("\"initialize\"") {
+            send(&format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}"#
+            ));
+        } else if line.contains("\"session/load\"") {
+            assert!(line.contains("\"sessionId\":\"stored-1\""), "{line}");
+            if has_session {
+                send(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"stored-1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"earlier question"}}}}"#);
+                send(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"stored-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"replayed old answer"}}}}"#);
+                send(&format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"models":{{"currentModelId":"cursor-load"}}}}}}"#
+                ));
+            } else {
+                send(&format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32603,"message":"Session not found"}}}}"#
+                ));
+            }
+        } else if line.contains("\"session/new\"") {
+            assert!(!has_session, "a stored session is loaded, not replaced");
+            send(&format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"result":{{"sessionId":"s-new","models":{{"currentModelId":"cursor-load-fails"}}}}}}"#
+            ));
+        } else if line.contains("\"session/set_mode\"") {
+            send(&format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#));
+        } else if line.contains("\"session/prompt\"") {
+            let answer = if has_session {
+                assert!(
+                    line.contains("new question") && !line.contains("earlier question"),
+                    "a loaded session gets only the new message: {line}"
+                );
+                "loaded answer"
+            } else {
+                assert!(
+                    line.contains("earlier question"),
+                    "a fresh session gets the transcript: {line}"
+                );
+                "fresh answer"
+            };
+            let session = if has_session { "stored-1" } else { "s-new" };
+            send(&format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{session}","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{answer}"}}}}}}}}"#
+            ));
+            send(&format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"end_turn"}}}}"#
+            ));
+            break;
+        } else {
+            panic!("unexpected message: {line}");
+        }
+    }
     let mut rest = String::new();
     while reader.read_line(&mut rest).unwrap_or(0) > 0 {
         rest.clear();
