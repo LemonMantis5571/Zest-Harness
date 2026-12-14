@@ -157,6 +157,9 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   answered whatever thread sends them.
 - Codex CLI (`codex_app_server`): JSON-RPC over `codex app-server --listen
   stdio://` (`initialize`, `thread/start|resume|fork`, `turn/start`), keeping a
+- Codex CLI (`codex_app_server`): JSON-RPC over `codex app-server` on stdio,
+  the default transport, started the same way for turns and model discovery
+  (`APP_SERVER_ARGS`, no `--listen`) (`initialize`, `thread/start|resume|fork`, `turn/start`), keeping a
   warm app-server connection across turns and discarding/respawning on cancel or
   transport EOF. Zest supplies project guidance via `developerInstructions`
   (using `PROVIDER_OWNED_PARENT_SYSTEM`, never Claude Code wording) instead of

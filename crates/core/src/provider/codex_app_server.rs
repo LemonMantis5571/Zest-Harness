@@ -34,7 +34,12 @@ use crate::tools::external_agent::{
 };
 use crate::tools::sensitive::write_risk;
 
-const APP_SERVER_ARGS: &[&str] = &["app-server", "--listen", "stdio://"];
+/// How every Codex app-server is started, for turns and model discovery alike.
+///
+/// stdio is the default transport, so no `--listen` flag: one that a build
+/// did not know would stop every turn while model discovery, started without
+/// it, still worked.
+pub(super) const APP_SERVER_ARGS: &[&str] = &["app-server"];
 /// `thread/start.sandbox` is the CLI kebab-case enum.
 const THREAD_SANDBOX_WRITE: &str = "workspace-write";
 const THREAD_SANDBOX_READ_ONLY: &str = "read-only";
@@ -1860,6 +1865,14 @@ mod tests {
     use super::*;
     use crate::anthropic::types::Message;
     use async_trait::async_trait;
+
+    /// Turns used `app-server --listen stdio://` while model discovery used a
+    /// bare `app-server`, so a Codex without `--listen` listed its models and
+    /// then failed every turn. stdio is the default in every version.
+    #[test]
+    fn codex_is_started_with_no_transport_flag() {
+        assert_eq!(APP_SERVER_ARGS, ["app-server"]);
+    }
 
     #[test]
     fn model_list_keeps_configured_default_when_server_omits_it() {
