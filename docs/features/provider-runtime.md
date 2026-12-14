@@ -45,6 +45,9 @@ storage are in [providers-and-sign-in](providers-and-sign-in.md).
   match, `driver::driver_for`, builds both the picker catalogue
   (`descriptor_from_config`) and the live provider, so the picker cannot offer a
   model the provider rejects.
+- `cli_failure` (`provider/mod.rs`) wraps a failure a CLI provider described
+  itself as provider-tagged text, clipped to 400 characters, so
+  `turn_message` shows it instead of a generic sentence.
 - A provider that cannot be built is skipped with a user-facing reason
   (`registry::Skipped`); one missing key never stops the others loading.
 - Credentials: the OS credential manager account is checked first, then the

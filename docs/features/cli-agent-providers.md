@@ -182,6 +182,12 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   and Codex still treats it as a dead warm connection and respawns. A program
   that cannot be started at all (any of the three CLIs) says it is not
   installed or not on PATH and how to fix that.
+- A request Codex or Cursor rejects is reported in the CLI's own words,
+  tagged as provider text (`cli_failure` in `provider/mod.rs`): "Codex
+  rejected `turn/start`: ..." or "Cursor rejected `session/new`: ...",
+  clipped to 400 characters because Codex answers an unknown method with its
+  whole method list. Cursor's sign-in hint and an empty Codex or Cursor answer
+  are tagged the same way, so none of them turns into "Try again."
 - Claude Code and Codex report token usage into `Completion.usage`; Cursor ACP
   carries none (`usage_available: false`). Claude Code rate-limit events become
   `Completion.limits`.
