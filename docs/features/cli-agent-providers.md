@@ -144,6 +144,7 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   before killing it. A CLI that does not answer the interrupt is killed after
   the 10 s.
 - After a user Stop, the agent keeps the CLI provider's session (`keeps_session_after` in `agent.rs`), and the next turn resumes the same Codex thread, Claude Code session or Cursor session. Any other failure still starts a fresh one.
+- When Claude Code no longer has the saved session, `--resume` fails with "No conversation found with session ID: …" before the model runs (2.1.302 exits 1). `stream_turn` then runs once more without `--resume`, with the transcript in the prompt (`is_missing_session`), and shows a "restarted" row: "Started a new Claude Code session: the saved one was not found". The new session id is carried forward.
 - Claude permission requests (`can_use_tool`) become Zest approval cards; every
   path that cannot reach a human answers deny. A file the user allows on a card
   is remembered for the turn, so the secret guard does not ask about it again.

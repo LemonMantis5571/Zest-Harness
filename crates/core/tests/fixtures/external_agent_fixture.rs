@@ -392,6 +392,34 @@ fn cursor_stop() {
     }
 }
 
+/// Claude Code (`--print … --input-format stream-json`) on a machine that no
+/// longer has the session Zest saved. `--resume <id>` fails the way Claude
+/// Code 2.1.302 does; a fresh run must carry the transcript and succeeds.
+fn claude_cli(args: &[String]) {
+    if let Some(at) = args.iter().position(|arg| arg == "--resume") {
+        let id = &args[at + 1];
+        send(&format!(
+            r#"{{"type":"result","subtype":"error_during_execution","duration_ms":0,"is_error":true,"num_turns":0,"session_id":"{id}","total_cost_usd":0,"errors":["No conversation found with session ID: {id}"]}}"#
+        ));
+        eprintln!("No conversation found with session ID: {id}");
+        std::process::exit(1);
+    }
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let prompt = receive(&mut reader);
+    assert!(
+        prompt.contains("earlier question") && prompt.contains("new question"),
+        "a fresh session carries the transcript: {prompt}"
+    );
+    send(r#"{"type":"system","subtype":"init","session_id":"fresh-1","model":"claude-fixture"}"#);
+    send(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"fresh answer"}}}"#);
+    send(r#"{"type":"result","subtype":"success","is_error":false,"result":"fresh answer","session_id":"fresh-1"}"#);
+    let mut rest = String::new();
+    while reader.read_line(&mut rest).unwrap_or(0) > 0 {
+        rest.clear();
+    }
+}
+
 fn main() {
     let mut args = env::args();
     match args.nth(1).as_deref() {
@@ -404,6 +432,7 @@ fn main() {
         Some("stream_json_input") => stream_json_input(),
         Some("ask_then_result") => ask_then_result(),
         Some("acp") => acp(),
+        Some("--print") => claude_cli(&args.collect::<Vec<_>>()),
         Some("--model") => cursor_by_model(&args.next().unwrap_or_default()),
         Some("app-server") => codex_app_server(),
         Some("codex_ignores_interrupt") => codex_ignores_interrupt(),
