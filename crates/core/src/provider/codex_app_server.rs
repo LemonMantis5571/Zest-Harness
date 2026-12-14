@@ -165,6 +165,8 @@ fn is_dead_connection_error(err: &HarnessError) -> bool {
 struct CodexConnection {
     process: JsonlProcess,
     request_id: u64,
+    /// The version `initialize` reported, for the turns that reuse it.
+    cli_version: Option<String>,
 }
 
 /// Shared catalogue builder for both [`super::driver`] and [`CodexAppServerProvider`],
@@ -365,7 +367,7 @@ impl CodexAppServerProvider {
         state: &mut StreamState,
         on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
     ) -> Result<()> {
-        rpc_request(
+        let initialized = rpc_request(
             process,
             request_id,
             "initialize",
@@ -381,6 +383,7 @@ impl CodexAppServerProvider {
         )
         .await
         .map_err(|error| super::cli_startup_error("Codex", self.startup_timeout(), error))?;
+        state.cli_version = cli_version(&initialized);
         process.send(&json!({"method":"initialized"})).await
     }
 
@@ -446,7 +449,10 @@ impl CodexAppServerProvider {
                 .and_then(|mut conn| conn.process.is_running().then_some(conn))
         };
         let (mut process, mut request_id, mut reused_process) = match warm {
-            Some(conn) => (conn.process, conn.request_id, true),
+            Some(conn) => {
+                state.cli_version = conn.cli_version;
+                (conn.process, conn.request_id, true)
+            }
             None => {
                 let (process, request_id) =
                     self.spawn_initialized(req, &mut state, on_event).await?;
@@ -641,7 +647,11 @@ impl CodexAppServerProvider {
                         state.scope.turn_id = turn_id.clone();
                     }
                     if message.get("error").is_some() {
-                        return Err(protocol_error("turn/start", &message));
+                        return Err(protocol_error(
+                            "turn/start",
+                            &message,
+                            state.cli_version.as_deref(),
+                        ));
                     }
                     continue;
                 }
@@ -676,7 +686,8 @@ impl CodexAppServerProvider {
         }
         if let Err(error) = outcome {
             if stopped_cleanly {
-                self.keep_warm(process, request_id).await;
+                self.keep_warm(process, request_id, state.cli_version.clone())
+                    .await;
             }
             return Err(error);
         }
@@ -697,19 +708,26 @@ impl CodexAppServerProvider {
             provider_session: Some(ProviderSessionRef::CodexAppServer { thread_id }),
         };
         let _ = turn_id;
-        self.keep_warm(process, request_id).await;
+        self.keep_warm(process, request_id, state.cli_version.clone())
+            .await;
         Ok(completion)
     }
 
     /// Keep a live process for the next turn, unless another turn already
     /// left one.
-    async fn keep_warm(&self, mut process: JsonlProcess, request_id: u64) {
+    async fn keep_warm(
+        &self,
+        mut process: JsonlProcess,
+        request_id: u64,
+        cli_version: Option<String>,
+    ) {
         if process.is_running() {
             let mut slot = self.connection.lock().await;
             if slot.is_none() {
                 *slot = Some(CodexConnection {
                     process,
                     request_id,
+                    cli_version,
                 });
                 return;
             }
@@ -790,6 +808,8 @@ struct StreamState {
     text_item: Option<String>,
     /// Which thread and turn this stream answers.
     scope: TurnScope,
+    /// The Codex version this process reported, to name in a rejection.
+    cli_version: Option<String>,
 }
 
 /// The thread and turn a Codex stream answers, and the subagent threads Codex
@@ -974,7 +994,11 @@ async fn rpc_request(
         };
         if is_response_for(&message, id) {
             if message.get("error").is_some() {
-                return Err(protocol_error(method, &message));
+                return Err(protocol_error(
+                    method,
+                    &message,
+                    state.cli_version.as_deref(),
+                ));
             }
             return Ok(message.get("result").cloned().unwrap_or(Value::Null));
         }
@@ -1935,13 +1959,45 @@ fn is_response_for(message: &Value, id: u64) -> bool {
 }
 
 /// Codex's JSON-RPC error answer to `method`, in its own words.
-fn protocol_error(method: &str, message: &Value) -> HarnessError {
+///
+/// Codex answers a method, field or value it does not know with -32600
+/// "Invalid request: unknown variant …" or "missing field …" (0.172). Between
+/// matching versions that does not happen, so the answer names the version
+/// and says what fixes it, ahead of Codex's words, which can be long.
+fn protocol_error(method: &str, message: &Value, cli_version: Option<&str>) -> HarnessError {
     let error = message.get("error").cloned().unwrap_or(Value::Null);
     let reason = string_field(&error, &["message"]).unwrap_or_else(|| error.to_string());
+    let out_of_step = error.get("code").and_then(Value::as_i64) == Some(-32600)
+        && ["unknown variant", "unknown field", "missing field"]
+            .iter()
+            .any(|shape| reason.contains(shape));
+    if !out_of_step {
+        return super::cli_failure(
+            "codex_rejected",
+            &format!("Codex rejected `{method}`: {reason}"),
+        );
+    }
+    let codex = match cli_version {
+        Some(version) => format!("Codex {version}"),
+        None => "This Codex".to_string(),
+    };
     super::cli_failure(
-        "codex_rejected",
-        &format!("Codex rejected `{method}`: {reason}"),
+        "codex_out_of_step",
+        &format!(
+            "{codex} did not understand `{method}` as Zest sent it, so the two are out of step. \
+             Updating the Codex CLI (or Zest) usually fixes this. Codex said: {reason}"
+        ),
     )
+}
+
+/// The Codex version in `initialize`'s `userAgent`, which 0.172 sends as
+/// `<client name>/0.172.0 (Windows 10.0.26300; x86_64) …`.
+fn cli_version(initialize: &Value) -> Option<String> {
+    let user_agent = initialize.get("userAgent")?.as_str()?;
+    let version = user_agent.split_whitespace().next()?.split_once('/')?.1;
+    version
+        .starts_with(|c: char| c.is_ascii_digit())
+        .then(|| version.to_string())
 }
 
 #[cfg(test)]
@@ -2094,15 +2150,61 @@ mod tests {
                 "message": format!("Invalid request: unknown variant `no/such/method`, expected one of {known}")
             }
         });
-        let shown = protocol_error("turn/start", &message).turn_message();
+        let shown = protocol_error("turn/start", &message, Some("0.140.0")).turn_message();
         assert!(
             shown.starts_with(
-                "Codex rejected `turn/start`: Invalid request: unknown variant `no/such/method`"
+                "Codex 0.140.0 did not understand `turn/start` as Zest sent it, so the two are out of step. \
+                 Updating the Codex CLI (or Zest) usually fixes this. \
+                 Codex said: Invalid request: unknown variant `no/such/method`"
             ),
             "{shown}"
         );
         assert_eq!(shown.chars().count(), 400);
         assert!(shown.ends_with('…'));
+    }
+
+    /// A rejection that is about the request's content, not its shape, says
+    /// nothing about versions.
+    #[test]
+    fn only_a_shape_rejection_points_at_the_versions() {
+        let missing_field = json!({"id": 4, "error": {
+            "code": -32600,
+            "message": "Invalid request: missing field `input`"
+        }});
+        assert_eq!(
+            protocol_error("turn/start", &missing_field, None).turn_message(),
+            "This Codex did not understand `turn/start` as Zest sent it, so the two are out of step. \
+             Updating the Codex CLI (or Zest) usually fixes this. \
+             Codex said: Invalid request: missing field `input`"
+        );
+
+        let not_found = json!({"id": 5, "error": {
+            "code": -32600,
+            "message": "thread not found: thr_9"
+        }});
+        assert_eq!(
+            protocol_error("thread/resume", &not_found, Some("0.172.0")).turn_message(),
+            "Codex rejected `thread/resume`: thread not found: thr_9"
+        );
+    }
+
+    #[test]
+    fn the_version_is_read_from_the_initialize_user_agent() {
+        // A live `codex app-server` 0.172 answer.
+        let live = json!({
+            "userAgent": "zest/0.172.0 (Windows 10.0.26300; x86_64) xterm-256color (zest; 0.1.0)",
+            "codexHome": "C:\\Users\\u\\.codex",
+            "platformFamily": "windows",
+            "platformOs": "windows"
+        });
+        assert_eq!(cli_version(&live).as_deref(), Some("0.172.0"));
+        assert_eq!(
+            cli_version(&json!({"userAgent": "codex_cli_rs/0.149.0-alpha.2 (Mac OS 15.1)"}))
+                .as_deref(),
+            Some("0.149.0-alpha.2")
+        );
+        assert_eq!(cli_version(&json!({"userAgent": "zest"})), None);
+        assert_eq!(cli_version(&json!({})), None);
     }
 
     #[test]
