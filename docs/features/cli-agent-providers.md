@@ -180,7 +180,10 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   approval id. Accessible Codex models are discovered via `model/list`
   (`codex_models`), cached 24 h in `<data dir>/zest/codex-models.json` and
   invalidated whenever the CLI binary changes on disk, falling back to
-  `CODEX_KNOWN_MODELS`; upstream JSON error envelopes inside `error.message` are
+  `CODEX_KNOWN_MODELS`. The discovery app-server starts in a job (Windows) or
+  its own process group (Unix), and `run_discovery` stops that whole tree when
+  it answers or after 4 s, so the real `codex.exe` behind an npm shim does not
+  outlive a timeout; upstream JSON error envelopes inside `error.message` are
   unwrapped to their human-readable `error.message`. Live tool items
   (`commandExecution`, `fileChange`, `mcpToolCall`, `webSearch`) open a
   human-readable `ProviderActivity` row on `item/started` and settle to `done` /
