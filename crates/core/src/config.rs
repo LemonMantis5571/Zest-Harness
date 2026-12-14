@@ -253,7 +253,9 @@ pub enum ProviderConfig {
         /// project that wants one more thing off, such as `Bash`.
         #[serde(default)]
         disallowed_tools: Vec<String>,
-        /// Parent process limit, capped at the same bound as delegated workers.
+        /// How long Claude Code may print nothing before the turn is stopped,
+        /// capped at the same bound as delegated workers. A turn that keeps
+        /// reporting progress has no overall limit, as with Codex and Cursor.
         #[serde(default = "default_external_timeout_secs")]
         timeout_secs: u64,
     },
