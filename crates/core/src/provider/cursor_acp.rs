@@ -137,6 +137,8 @@ pub struct CursorAcpProvider {
     allow_mcp: bool,
     mode: CursorMode,
     timeout_secs: u64,
+    /// [`super::CLI_STARTUP_LIMIT`], shortened only by tests.
+    startup_limit: Duration,
     auth: AuthStatus,
     connection: tokio::sync::Mutex<Option<CursorConnection>>,
 }
@@ -185,6 +187,7 @@ impl CursorAcpProvider {
             allow_mcp,
             mode,
             timeout_secs,
+            startup_limit: super::CLI_STARTUP_LIMIT,
             auth: detect_cursor_cli(),
             connection: tokio::sync::Mutex::new(None),
         })
@@ -203,6 +206,16 @@ impl CursorAcpProvider {
 
     fn timeout(&self) -> Duration {
         Duration::from_secs(self.timeout_secs.max(1))
+    }
+
+    /// The wait for each message while `method` is outstanding. The
+    /// `initialize` handshake gets the short start-up limit.
+    fn timeout_for(&self, method: &str) -> Duration {
+        if method == "initialize" {
+            self.timeout().min(self.startup_limit)
+        } else {
+            self.timeout()
+        }
     }
 
     async fn spawn(&self, model: &str, effort: Option<&str>) -> Result<JsonlProcess> {
@@ -293,7 +306,10 @@ impl CursorAcpProvider {
                 &mut state,
                 on_event,
             )
-            .await?
+            .await
+            .map_err(|error| {
+                super::cli_startup_error("Cursor", self.timeout_for("initialize"), error)
+            })?
         } else {
             Value::Null
         };
@@ -457,6 +473,7 @@ impl Provider for CursorAcpProvider {
             allow_mcp: false,
             mode: CursorMode::Ask,
             timeout_secs: self.timeout_secs,
+            startup_limit: self.startup_limit,
             auth: self.auth.clone(),
             connection: tokio::sync::Mutex::new(None),
         }))
@@ -590,7 +607,7 @@ async fn rpc_request(
 
     loop {
         let Some(message) = process
-            .next(provider.timeout(), req.cancel.as_ref())
+            .next(provider.timeout_for(method), req.cancel.as_ref())
             .await?
         else {
             return Err(process.exited_error().await);
@@ -1397,6 +1414,66 @@ mod tests {
             0
         )
         .is_err());
+    }
+
+    /// A `cursor-agent` that hung while starting held the chat for the whole
+    /// `timeout_secs`, 900 s by default, before anything said so.
+    #[tokio::test]
+    async fn a_cli_that_never_finishes_starting_fails_on_the_start_up_limit() {
+        let mut silent = if cfg!(windows) {
+            let mut cmd = tokio::process::Command::new("powershell");
+            cmd.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 60"]);
+            cmd
+        } else {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.args(["-c", "sleep 60"]);
+            cmd
+        };
+        silent.kill_on_drop(true);
+        let mut process = JsonlProcess::spawn_command(silent, "silent fixture")
+            .await
+            .unwrap();
+        let mut provider = provider();
+        provider.startup_limit = Duration::from_secs(1);
+        let req = TurnRequest {
+            model: "composer-2.5".into(),
+            system: None,
+            messages: vec![Message::user_text("hi")],
+            tools: Vec::new(),
+            allow_tool_use: false,
+            max_tokens: 64,
+            effort: None,
+            thinking: false,
+            provider_session: None,
+            interaction: None,
+            cancel: None,
+        };
+        let started = Instant::now();
+        let error = rpc_request(
+            &mut process,
+            &mut 1,
+            "initialize",
+            initialize_params(),
+            &provider,
+            &req,
+            &mut TurnState::default(),
+            &mut |_| {},
+        )
+        .await
+        .map_err(|error| {
+            super::super::cli_startup_error("Cursor", provider.timeout_for("initialize"), error)
+        })
+        .expect_err("a silent CLI never answers initialize");
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert_eq!(
+            error.turn_message(),
+            "Cursor did not finish starting within 1 seconds."
+        );
+        // Everything after the handshake keeps the configured limit.
+        assert_eq!(
+            provider.timeout_for("session/prompt"),
+            Duration::from_secs(900)
+        );
     }
 
     #[test]

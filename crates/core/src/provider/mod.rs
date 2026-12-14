@@ -198,6 +198,32 @@ pub fn takes_server_fallback(model: &str) -> bool {
     model.to_ascii_lowercase().starts_with("claude-opus-5")
 }
 
+/// How long a CLI provider gets to answer its `initialize` handshake.
+///
+/// `timeout_secs` is a limit on silence during a turn, 900 s by default, and
+/// it also covered start-up: a CLI that hung while starting held the chat for
+/// fifteen minutes before anything said so. Starting takes seconds; a minute
+/// leaves room for a cold start through an npm shim.
+pub(crate) const CLI_STARTUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A CLI that did not finish its handshake in time, said so in plain words.
+pub(crate) fn cli_startup_error(
+    cli: &str,
+    limit: std::time::Duration,
+    error: crate::error::HarnessError,
+) -> crate::error::HarnessError {
+    match error {
+        crate::error::HarnessError::StreamIdleTimeout => crate::error::HarnessError::Stream {
+            kind: format!("{}startup_timeout", crate::error::PROVIDER_MESSAGE_PREFIX),
+            message: format!(
+                "{cli} did not finish starting within {} seconds.",
+                limit.as_secs()
+            ),
+        },
+        other => other,
+    }
+}
+
 /// Conservative built-in capacities for the models Zest knows without model
 /// discovery. Explicit provider catalogues remain authoritative for model ids;
 /// these values only keep the UI honest when no capacity was configured.
