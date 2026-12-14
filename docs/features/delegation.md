@@ -308,6 +308,12 @@ for a CLI worker's own model; set it in that agent's `[agents.<id>]` entry.
   (`parse_auto_argv`, so quotes group arguments) with the program resolved
   by `resolve_program`, which finds `npm`/`npx`/`pnpm` `.cmd` shims on
   Windows.
+- **Windows PATH for every CLI spawn.** `resolve_program` and
+  `prepare_external_command` add the user's own `Path` from
+  `HKCU\Environment` (`windows_user_path`), so a CLI installed after Zest
+  started is found. The value is read through `RegGetValueW` on every spawn
+  (about 0.3 ms). It used to start `reg.exe` twice per spawn (about 35 ms
+  each), blocking the async thread.
 - **Reviewer target format.** `ReviewerTarget` is stored adjacently tagged,
   `{"kind":"target","target":{..}}`, the same shape as `ReviewerTargetView`.
   It used to nest one `kind`-tagged enum inside another, writing `kind` twice;
