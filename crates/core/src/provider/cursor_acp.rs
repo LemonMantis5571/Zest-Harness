@@ -627,11 +627,14 @@ async fn rpc_request(
         };
         match message.get("id") {
             Some(request_id) => {
-                let result =
-                    server_request_result(incoming, message.get("params"), req, on_event).await;
-                process
-                    .send(&json!({"jsonrpc": "2.0", "id": request_id, "result": result}))
-                    .await?;
+                let reply =
+                    match server_request_result(incoming, message.get("params"), req, on_event)
+                        .await
+                    {
+                        Ok(result) => json!({"jsonrpc": "2.0", "id": request_id, "result": result}),
+                        Err(error) => json!({"jsonrpc": "2.0", "id": request_id, "error": error}),
+                    };
+                process.send(&reply).await?;
             }
             None => absorb_notification(incoming, message.get("params"), state, on_event),
         }
@@ -707,22 +710,25 @@ fn absorb_notification(
     }
 }
 
-/// Answer a request Cursor made of us. Never guess an approval: with no host to
-/// ask, the answer is no.
+/// Answer a request Cursor made of us: `Ok` is the `result`, `Err` the
+/// JSON-RPC `error`. Never guess an approval: with no host to ask, the answer
+/// is no.
 async fn server_request_result(
     method: &str,
     params: Option<&Value>,
     req: &TurnRequest,
     on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
-) -> Value {
+) -> std::result::Result<Value, Value> {
     let params = params.cloned().unwrap_or(Value::Null);
     let interaction = req.interaction.clone();
     match method {
-        "session/request_permission" => permission_result(&params, interaction, on_event).await,
-        "cursor/ask_question" => question_result(&params, interaction).await,
+        "session/request_permission" => Ok(permission_result(&params, interaction, on_event).await),
+        "cursor/ask_question" => Ok(question_result(&params, interaction).await),
         // Blocking, and approving a plan nobody read is not an approval.
-        "cursor/create_plan" => json!({"approved": false}),
-        _ => Value::Null,
+        "cursor/create_plan" => Ok(json!({"approved": false})),
+        // Zest offers no `fs` or `terminal` client capability, so anything
+        // else is a method it never said it had.
+        _ => Err(super::method_not_found(method)),
     }
 }
 
@@ -1473,6 +1479,42 @@ mod tests {
         assert_eq!(
             provider.timeout_for("session/prompt"),
             Duration::from_secs(900)
+        );
+    }
+
+    /// An unknown request got `result: null`, which no ACP method accepts.
+    #[tokio::test]
+    async fn a_request_zest_does_not_handle_gets_method_not_found() {
+        let req = TurnRequest {
+            model: "composer-2.5".into(),
+            system: None,
+            messages: vec![Message::user_text("hi")],
+            tools: Vec::new(),
+            allow_tool_use: true,
+            max_tokens: 64,
+            effort: None,
+            thinking: false,
+            provider_session: None,
+            interaction: None,
+            cancel: None,
+        };
+        for method in [
+            "fs/read_text_file",
+            "terminal/create",
+            "cursor/something_new",
+        ] {
+            let error = server_request_result(method, Some(&json!({})), &req, &mut |_| {})
+                .await
+                .expect_err("an unknown request is an error, not a null result");
+            assert_eq!(error["code"], -32601, "{method}");
+            assert_eq!(
+                error["message"],
+                format!("Zest does not handle `{method}`.")
+            );
+        }
+        assert_eq!(
+            server_request_result("cursor/create_plan", None, &req, &mut |_| {}).await,
+            Ok(json!({"approved": false}))
         );
     }
 

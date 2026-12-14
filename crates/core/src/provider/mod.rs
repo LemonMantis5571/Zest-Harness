@@ -224,6 +224,18 @@ pub(crate) fn cli_startup_error(
     }
 }
 
+/// The JSON-RPC `error` for a request a CLI sent that Zest does not handle.
+///
+/// A wrong-shaped `result` (Codex got `{"decision":"decline"}` for anything
+/// unknown, Cursor got `null`) leaves the CLI to fail on parsing it or to wait.
+/// "Method not found" is the answer both protocols define.
+pub(crate) fn method_not_found(method: &str) -> Value {
+    serde_json::json!({
+        "code": -32601,
+        "message": format!("Zest does not handle `{method}`."),
+    })
+}
+
 /// Conservative built-in capacities for the models Zest knows without model
 /// discovery. Explicit provider catalogues remain authoritative for model ids;
 /// these values only keep the UI honest when no capacity was configured.

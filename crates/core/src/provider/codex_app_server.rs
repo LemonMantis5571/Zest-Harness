@@ -907,10 +907,19 @@ async fn handle_message(
         .and_then(Value::as_str)
         .unwrap_or_default();
     if let Some(id) = message.get("id") {
-        let result =
-            server_request_result(method, message.get("params"), state, interaction, on_event)
-                .await;
-        process.send(&json!({"id":id,"result":result})).await?;
+        let reply = match answer_server_request(
+            method,
+            message.get("params"),
+            state,
+            interaction,
+            on_event,
+        )
+        .await
+        {
+            Ok(result) => json!({"id": id, "result": result}),
+            Err(error) => json!({"id": id, "error": error}),
+        };
+        process.send(&reply).await?;
         return Ok(false);
     }
 
@@ -1030,6 +1039,55 @@ async fn handle_message(
     Ok(false)
 }
 
+/// The answer to a request Codex made of us: `Ok` is the `result`, `Err` the
+/// JSON-RPC `error`. Every request gets one in the shape its method expects; a
+/// request nobody answers holds the turn until the silence limit.
+async fn answer_server_request(
+    method: &str,
+    params: Option<&Value>,
+    state: &mut StreamState,
+    interaction: Option<Arc<dyn ProviderInteractionHost>>,
+    on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
+) -> std::result::Result<Value, Value> {
+    match method {
+        "item/commandExecution/requestApproval"
+        | "item/fileChange/requestApproval"
+        | "item/permissions/requestApproval"
+        | "item/tool/requestUserInput" => {
+            Ok(server_request_result(method, params, state, interaction, on_event).await)
+        }
+        // An MCP server asking the user to fill in a form or open a link. Zest
+        // has no surface for either, so it is cancelled (nobody chose) and the
+        // row says so.
+        "mcpServer/elicitation/request" => {
+            let server = params
+                .and_then(|params| string_field(params, &["serverName"]))
+                .unwrap_or_else(|| "An MCP server".into());
+            let id = new_id("codex-elicitation");
+            on_event(StreamEvent::ProviderActivity {
+                id: &id,
+                title: &format!("{server} asked for input Zest cannot show; cancelled"),
+                status: "failed",
+            });
+            Ok(json!({"action": "cancel", "content": null, "_meta": null}))
+        }
+        // The pre-v2 approval requests. Zest starts v2 threads, which ask with
+        // `item/*/requestApproval`; one of these is declined in its own
+        // `ReviewDecision` shape rather than approved unseen.
+        "execCommandApproval" | "applyPatchApproval" => Ok(json!({
+            "decision": {"denied": {"rejection": "Zest could not show this approval request, so it was declined."}}
+        })),
+        // Zest registers no dynamic tools, so a call to one cannot be served.
+        "item/tool/call" => Ok(json!({
+            "contentItems": [{"type": "inputText", "text": "Zest has no tool by that name."}],
+            "success": false
+        })),
+        _ => Err(super::method_not_found(method)),
+    }
+}
+
+/// Answers the approval and question requests [`answer_server_request`] routes
+/// here.
 async fn server_request_result(
     method: &str,
     params: Option<&Value>,
@@ -1205,6 +1263,7 @@ async fn server_request_result(
             }
             json!({"answers": {}})
         }
+        // Not reached: `answer_server_request` routes only the methods above.
         _ => json!({"decision": "decline"}),
     }
 }
@@ -2051,6 +2110,84 @@ mod tests {
             scope.belongs(&json!({"threadId": "t-x"})),
             Belongs::Elsewhere
         );
+    }
+
+    /// Every request is answered in its method's own shape. Each of these got
+    /// `{"decision":"decline"}`, which none of them accepts.
+    #[tokio::test]
+    async fn every_codex_request_is_answered_in_its_own_shape() {
+        async fn answer(
+            method: &str,
+            params: Value,
+            rows: &mut Vec<String>,
+        ) -> std::result::Result<Value, Value> {
+            answer_server_request(
+                method,
+                Some(&params),
+                &mut StreamState::default(),
+                None,
+                &mut |event| {
+                    if let StreamEvent::ProviderActivity { title, status, .. } = event {
+                        rows.push(format!("{status}: {title}"));
+                    }
+                },
+            )
+            .await
+        }
+        let mut rows = Vec::new();
+
+        assert_eq!(
+            answer(
+                "mcpServer/elicitation/request",
+                json!({"threadId": "t", "turnId": null, "serverName": "github", "mode": "form",
+                    "message": "Pick a repo", "requestedSchema": {}, "_meta": null}),
+                &mut rows,
+            )
+            .await,
+            Ok(json!({"action": "cancel", "content": null, "_meta": null}))
+        );
+        for legacy in ["execCommandApproval", "applyPatchApproval"] {
+            let decision = answer(legacy, json!({}), &mut rows).await.unwrap();
+            assert!(
+                decision["decision"]["denied"]["rejection"].is_string(),
+                "{legacy}: {decision}"
+            );
+        }
+        let call = answer("item/tool/call", json!({"tool": "x"}), &mut rows)
+            .await
+            .unwrap();
+        assert_eq!(call["success"], false);
+        assert_eq!(call["contentItems"][0]["type"], "inputText");
+        for unknown in [
+            "attestation/generate",
+            "account/chatgptAuthTokens/refresh",
+            "made/up",
+        ] {
+            let error = answer(unknown, json!({}), &mut rows).await.unwrap_err();
+            assert_eq!(error["code"], -32601, "{unknown}");
+            assert_eq!(
+                error["message"],
+                format!("Zest does not handle `{unknown}`.")
+            );
+        }
+        assert_eq!(
+            rows,
+            ["failed: github asked for input Zest cannot show; cancelled"]
+        );
+    }
+
+    /// An approval with no host to ask is still declined through the v2 path.
+    #[tokio::test]
+    async fn an_approval_with_nobody_to_ask_is_still_declined() {
+        let decision = answer_server_request(
+            "item/commandExecution/requestApproval",
+            Some(&json!({"command": "rm -rf build", "cwd": "."})),
+            &mut StreamState::default(),
+            None,
+            &mut |_| {},
+        )
+        .await;
+        assert_eq!(decision, Ok(json!({"decision": "decline"})));
     }
 
     #[test]

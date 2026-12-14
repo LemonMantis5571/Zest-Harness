@@ -117,6 +117,19 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   (`read_headless_with_session`) now waits up to `timeout_secs` for each line
   and says "The CLI printed nothing for N seconds, so Zest stopped the turn."
   Time spent waiting on an approval card is between reads and never counts.
+- Every request a CLI sends gets an answer in its method's shape, because the
+  CLI waits for one. Codex (`answer_server_request`):
+  - `mcpServer/elicitation/request` is cancelled (`{"action":"cancel"}`), with
+    a failed row naming the MCP server;
+  - the pre-v2 `execCommandApproval` and `applyPatchApproval` are declined as
+    `{"decision":{"denied":{"rejection":…}}}`;
+  - `item/tool/call` fails with `success: false`;
+  - anything else gets JSON-RPC error -32601 (`method_not_found`).
+
+  Cursor answers -32601 for anything other than `session/request_permission`,
+  `cursor/ask_question` and `cursor/create_plan`. Claude Code answers a
+  `control_request` subtype other than `initialize` and `can_use_tool` with an
+  error `control_response` (`unhandled_request_response`).
 - Claude permission requests (`can_use_tool`) become Zest approval cards; every
   path that cannot reach a human answers deny. A file the user allows on a card
   is remembered for the turn, so the secret guard does not ask about it again.
