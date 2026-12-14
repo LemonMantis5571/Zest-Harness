@@ -202,7 +202,7 @@ fn write_cache(path: &Path, binary_stamp: Option<u64>, discovered: &DiscoveredCo
 fn discover(command: &str) -> Option<DiscoveredCodex> {
     let mut process = Command::new(crate::tools::external_agent::resolve_program(command));
     process
-        .arg("app-server")
+        .args(super::codex_app_server::APP_SERVER_ARGS)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
