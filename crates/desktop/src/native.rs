@@ -696,9 +696,11 @@ impl Chat {
                     t.apply_error(&assistant, &e.to_string());
                     // The agent committed the completed part of the turn, closed with an
                     // interruption note: tools may already have changed files, so the next turn
-                    // must see it. A provider session cannot resume a broken turn, so drop it.
+                    // must see it. The agent decides whether the provider session survives: a
+                    // CLI provider keeps it after a Stop, which it recorded itself; anything
+                    // else starts over.
                     t.set_agent_messages(agent.messages_for_persist());
-                    t.provider_session = None;
+                    t.provider_session = agent.provider_session();
                     if cancel.is_cancelled()
                         && let Some(goal) = t.active_goal.as_mut()
                     {
@@ -1050,7 +1052,7 @@ mod tests {
         let wire = serde_json::to_string(&saved.agent_messages).unwrap();
         assert!(wire.contains("Explain the stop button"), "the user message is kept: {wire}");
         assert!(wire.contains("this turn was interrupted"), "the interruption note is kept: {wire}");
-        assert_eq!(saved.provider_session, None, "a provider session cannot resume a broken turn");
+        assert_eq!(saved.provider_session, None, "an API provider's session does not survive a Stop");
     }
 
     #[test]

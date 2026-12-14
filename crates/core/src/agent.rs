@@ -1142,7 +1142,21 @@ impl Agent {
             self.last_usage = progress.last_usage;
         }
         // A provider-side thread never saw the interruption note.
-        self.provider_session = None;
+        if !self.keeps_session_after(error) {
+            self.provider_session = None;
+        }
+    }
+
+    /// Whether the provider's own session survives this failed turn.
+    ///
+    /// A CLI provider that owns the loop records a user Stop in its own
+    /// session (Codex marks the turn interrupted, Claude Code and Cursor end
+    /// it), and its next prompt carries only the new message. Dropping the
+    /// session there opened a fresh native thread and replayed the whole
+    /// transcript as text. Any other failure, and any API provider, still
+    /// starts over.
+    fn keeps_session_after(&self, error: &HarnessError) -> bool {
+        matches!(error, HarnessError::Cancelled) && self.provider.owns_agent_loop()
     }
 
     async fn run_turn_steps(
@@ -1295,7 +1309,9 @@ impl Agent {
                             );
                         }
                     }
-                    self.provider_session = None;
+                    if !self.keeps_session_after(&e) {
+                        self.provider_session = None;
+                    }
                     // Too long for the model: compact and try the step again,
                     // once.
                     if e.is_context_limit() && !compacted_for_limit && staged.len() >= 4 {
@@ -3176,6 +3192,108 @@ mod tests {
                 provider_session: None,
             })
         }
+    }
+
+    /// A provider that hands back session `thread-1`, fails its second turn
+    /// with `failure`, and records the session each request carried.
+    struct SessionProvider {
+        owns_loop: bool,
+        failure: fn() -> HarnessError,
+        seen: Arc<Mutex<Vec<Option<ProviderSessionRef>>>>,
+    }
+
+    #[async_trait]
+    impl Provider for SessionProvider {
+        fn id(&self) -> &str {
+            "session-test"
+        }
+
+        fn default_model(&self) -> &str {
+            "fake-model"
+        }
+
+        fn auth_status(&self) -> AuthStatus {
+            AuthStatus::Ready { account: None }
+        }
+
+        fn owns_agent_loop(&self) -> bool {
+            self.owns_loop
+        }
+
+        async fn stream_turn(
+            &self,
+            req: &TurnRequest,
+            _on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
+        ) -> Result<Completion> {
+            let turn = {
+                let mut seen = self.seen.lock().unwrap();
+                seen.push(req.provider_session.clone());
+                seen.len()
+            };
+            if turn == 2 {
+                return Err((self.failure)());
+            }
+            Ok(Completion {
+                content: vec![json!({ "type": "text", "text": "done" })],
+                stop_reason: Some("end_turn".into()),
+                usage: Usage::default(),
+                usage_available: false,
+                limits: None,
+                served_model: None,
+                provider_session: Some(ProviderSessionRef::CodexAppServer {
+                    thread_id: "thread-1".into(),
+                }),
+            })
+        }
+    }
+
+    /// Runs three turns with the second one failing, and returns the session
+    /// the third turn was sent with.
+    async fn session_after_a_failed_turn(
+        owns_loop: bool,
+        failure: fn() -> HarnessError,
+    ) -> Option<ProviderSessionRef> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider: Arc<dyn Provider> = Arc::new(SessionProvider {
+            owns_loop,
+            failure,
+            seen: seen.clone(),
+        });
+        let mut agent = Agent::new(provider, ToolRegistry::new());
+        for prompt in ["first", "second", "third"] {
+            let _ = agent
+                .send_user_cancellable(Message::user_text(prompt), &mut |_| {}, None, None, None)
+                .await;
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        seen[2].clone()
+    }
+
+    /// The reported failure: after a Stop, the next Codex, Claude Code or
+    /// Cursor turn opened a fresh native thread and replayed the transcript.
+    #[tokio::test]
+    async fn a_cli_session_survives_a_user_stop() {
+        assert_eq!(
+            session_after_a_failed_turn(true, || HarnessError::Cancelled).await,
+            Some(ProviderSessionRef::CodexAppServer {
+                thread_id: "thread-1".into()
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_or_an_api_provider_still_starts_over() {
+        assert_eq!(
+            session_after_a_failed_turn(true, || HarnessError::Other("boom".into())).await,
+            None,
+            "a failure is not a stop"
+        );
+        assert_eq!(
+            session_after_a_failed_turn(false, || HarnessError::Cancelled).await,
+            None,
+            "an API provider's thread never saw the interruption note"
+        );
     }
 
     type CapabilityObservations = Arc<Mutex<Vec<(Option<String>, usize)>>>;
