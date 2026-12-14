@@ -201,16 +201,52 @@ fn write_cache(path: &Path, binary_stamp: Option<u64>, discovered: &DiscoveredCo
 #[cfg_attr(test, allow(dead_code))]
 fn discover(command: &str) -> Option<DiscoveredCodex> {
     let mut process = Command::new(crate::tools::external_agent::resolve_program(command));
+    process.args(super::codex_app_server::APP_SERVER_ARGS);
+    run_discovery(process, DISCOVER_TIMEOUT)
+}
+
+/// Run discovery against an already-built command, stopping it and every
+/// process it started when it answers or `timeout` passes.
+///
+/// `codex` is usually an npm shim (`codex.cmd` -> node -> `codex.exe` on
+/// Windows), so killing the child alone left the real app-server running
+/// after a timeout. The child starts suspended in a job (Windows) or in its
+/// own process group (Unix), as turns do, and the whole tree is stopped.
+fn run_discovery(mut process: Command, timeout: Duration) -> Option<DiscoveredCodex> {
     process
-        .args(super::codex_app_server::APP_SERVER_ARGS)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     crate::tools::external_agent::prepare_sync_external_command(&mut process);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        process.creation_flags(crate::process_job::windows_creation_flags());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        process.process_group(0);
+    }
 
     let mut child = process.spawn().ok()?;
-    let mut stdin = child.stdin.take()?;
-    let stdout = child.stdout.take()?;
+    let job = crate::process_job::ProcessJob::new();
+    let pid = child.id();
+    let in_job = job.as_ref().is_some_and(|job| job.assign(pid));
+    #[cfg(windows)]
+    crate::process_job::resume_process(pid);
+    let stop_tree = |child: &mut std::process::Child| {
+        match job.as_ref().filter(|_| in_job) {
+            Some(job) => job.terminate(),
+            None => crate::process_job::terminate_process_tree(pid),
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        stop_tree(&mut child);
+        return None;
+    };
 
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -268,9 +304,8 @@ fn discover(command: &str) -> Option<DiscoveredCodex> {
         let _ = tx.send(result);
     });
 
-    let discovered = rx.recv_timeout(DISCOVER_TIMEOUT).ok().flatten();
-    let _ = child.kill();
-    let _ = child.wait();
+    let discovered = rx.recv_timeout(timeout).ok().flatten();
+    stop_tree(&mut child);
     discovered
 }
 
@@ -411,6 +446,40 @@ pub fn parse_model_list(value: &Value) -> DiscoveredCodex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reported failure: on a timeout only the direct child (the npm
+    /// shim) was killed, and the real app-server it had started kept running.
+    #[test]
+    fn a_discovery_that_times_out_stops_every_process_it_started() {
+        let temp = tempfile::tempdir().unwrap();
+        let pidfile = temp.path().join("grandchild.pid");
+        let mut command = Command::new(crate::tools::external_agent::fixture_binary());
+        command.arg("spawn_grandchild").arg(&pidfile);
+
+        assert!(run_discovery(command, Duration::from_secs(2)).is_none());
+
+        let started = std::time::Instant::now();
+        let pid: u32 = loop {
+            if let Some(pid) = std::fs::read_to_string(&pidfile)
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+            {
+                break pid;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the grandchild never started"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        while crate::process_job::process_is_running(pid) {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "discovery's grandchild {pid} outlived the timeout"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 
     #[test]
     fn parses_live_app_server_object_efforts_vision_default_and_upgrades() {
