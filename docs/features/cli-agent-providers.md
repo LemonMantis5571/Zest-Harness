@@ -275,6 +275,9 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   - An answer that is only Cursor's lost-connection lines (`Error: ConnectError: [`, `Error: RetriableError:`, "Something went wrong communicating with the server") fails the turn with that text and is not saved as the reply.
   - `refusal` and `max_tokens` go to the agent loop, with or without text.
   - `max_turn_requests`, `cancelled` and any other stop end the turn with what Cursor wrote and a "stopped" row, instead of the loop asking for more on its own. With no text they fail with the same reason.
+- Sign-in comes from the CLI, not only from Zest's start-up look at its files:
+  - A fresh Codex app-server is asked `account/read` after `initialize`. `account: null` with `requiresOpenaiAuth: true` fails the turn before any thread starts: "Codex is not signed in. Run `codex login`, …" (`is_signed_out`). Only those two fields are read. An older Codex without the method goes on as before.
+  - Any Cursor request answered with ACP's -32000 or "Authentication required" gives "Cursor is not signed in. Run `cursor-agent login`, …", on `session/prompt` and `session/load` too.
 - Claude Code and Codex report token usage into `Completion.usage`; Cursor ACP
   carries none (`usage_available: false`). Claude Code rate-limit events become
   `Completion.limits`.

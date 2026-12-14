@@ -270,7 +270,7 @@ fn request_id(line: &str) -> u64 {
 }
 
 /// A Codex app-server through one turn that the user stops. Started as
-/// `<fixture> app-server --listen stdio://`, like the real CLI.
+/// `<fixture> app-server`, like the real CLI.
 fn codex_app_server() {
     let stdin = io::stdin();
     let mut reader = stdin.lock();
@@ -281,6 +281,12 @@ fn codex_app_server() {
         request_id(&initialize)
     ));
     assert!(receive(&mut reader).contains("\"initialized\""));
+    let account = receive(&mut reader);
+    assert!(account.contains("\"account/read\""), "{account}");
+    send(&format!(
+        r#"{{"id":{},"result":{{"account":{{"type":"apiKey"}},"userId":null,"requiresOpenaiAuth":true}}}}"#,
+        request_id(&account)
+    ));
     let thread = receive(&mut reader);
     assert!(thread.contains("\"thread/start\""), "{thread}");
     send(&format!(
