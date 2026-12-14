@@ -172,6 +172,11 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   only for shell commands; file edits are never gated, so `mode = "plan"` or
   `ask` is the only way to stop edits. Answers are always `allow-once` /
   `reject-once`, never `allow-always`. No host means deny.
+- Codex's and Cursor's `initialize` handshake waits at most
+  `CLI_STARTUP_LIMIT` (60 s, or `timeout_secs` if shorter) instead of the full
+  `timeout_secs`, so a CLI that hangs while starting fails in a minute with
+  "Codex did not finish starting within 60 seconds." (`cli_startup_error`).
+  Everything after the handshake keeps `timeout_secs`.
 - Cursor models are discovered from `cursor-agent models`, cached 24 h in
   `<data dir>/zest/cursor-models.json`, falling back to the cache then
   `BUILTIN_MODELS`. Effort suffixes are split off into Zest's effort axis and

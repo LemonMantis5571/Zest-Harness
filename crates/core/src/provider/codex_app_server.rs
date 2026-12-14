@@ -237,6 +237,8 @@ pub struct CodexAppServerProvider {
     configured_efforts: Vec<String>,
     allow_mcp: bool,
     timeout_secs: u64,
+    /// [`super::CLI_STARTUP_LIMIT`], shortened only by tests.
+    startup_limit: Duration,
     auth: AuthStatus,
     connection: tokio::sync::Mutex<Option<CodexConnection>>,
 }
@@ -279,6 +281,7 @@ impl CodexAppServerProvider {
             configured_efforts: efforts,
             allow_mcp,
             timeout_secs,
+            startup_limit: super::CLI_STARTUP_LIMIT,
             auth: detect_codex_cli(),
             connection: tokio::sync::Mutex::new(None),
         })
@@ -295,22 +298,15 @@ impl CodexAppServerProvider {
         let mut process = self.spawn().await?;
         let mut request_id = 1_u64;
         let mut state = StreamState::default();
-        let _ = rpc_request(
+        self.initialize(
             &mut process,
             &mut request_id,
-            "initialize",
-            json!({
-                "clientInfo": {"name": CLIENT_NAME, "title": CLIENT_TITLE, "version": CLIENT_VERSION},
-                "capabilities": {"experimentalApi": false}
-            }),
-            self.timeout(),
             None,
             None,
             &mut state,
             &mut |_event| {},
         )
         .await?;
-        process.send(&json!({"method":"initialized"})).await?;
         let response = rpc_request(
             &mut process,
             &mut request_id,
@@ -343,6 +339,41 @@ impl CodexAppServerProvider {
 
     fn timeout(&self) -> Duration {
         Duration::from_secs(self.timeout_secs.max(1))
+    }
+
+    /// The limit on the `initialize` handshake: short, unless the configured
+    /// limit is shorter still.
+    fn startup_timeout(&self) -> Duration {
+        self.timeout().min(self.startup_limit)
+    }
+
+    /// The `initialize` / `initialized` handshake, under the start-up limit.
+    async fn initialize(
+        &self,
+        process: &mut JsonlProcess,
+        request_id: &mut u64,
+        cancel: Option<&crate::cancel::CancelToken>,
+        interaction: Option<Arc<dyn ProviderInteractionHost>>,
+        state: &mut StreamState,
+        on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
+    ) -> Result<()> {
+        rpc_request(
+            process,
+            request_id,
+            "initialize",
+            json!({
+                "clientInfo": {"name": CLIENT_NAME, "title": CLIENT_TITLE, "version": CLIENT_VERSION},
+                "capabilities": {"experimentalApi": false}
+            }),
+            self.startup_timeout(),
+            cancel,
+            interaction,
+            state,
+            on_event,
+        )
+        .await
+        .map_err(|error| super::cli_startup_error("Codex", self.startup_timeout(), error))?;
+        process.send(&json!({"method":"initialized"})).await
     }
 
     async fn spawn(&self) -> Result<JsonlProcess> {
@@ -379,22 +410,15 @@ impl CodexAppServerProvider {
     ) -> Result<(JsonlProcess, u64)> {
         let mut process = self.spawn().await?;
         let mut request_id = 1_u64;
-        rpc_request(
+        self.initialize(
             &mut process,
             &mut request_id,
-            "initialize",
-            json!({
-                "clientInfo": {"name": CLIENT_NAME, "title": CLIENT_TITLE, "version": CLIENT_VERSION},
-                "capabilities": {"experimentalApi": false}
-            }),
-            self.timeout(),
             req.cancel.as_ref(),
             req.interaction.clone(),
             state,
             on_event,
         )
         .await?;
-        process.send(&json!({"method":"initialized"})).await?;
         Ok((process, request_id))
     }
 
@@ -1779,6 +1803,57 @@ mod tests {
             error.turn_message(),
             "Codex finished the turn without an answer."
         );
+    }
+
+    /// An app-server that hung while starting held the chat for the whole
+    /// `timeout_secs`, 900 s by default, before anything said so.
+    #[tokio::test]
+    async fn an_app_server_that_never_finishes_starting_fails_on_the_start_up_limit() {
+        let mut silent = if cfg!(windows) {
+            let mut cmd = tokio::process::Command::new("powershell");
+            cmd.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 60"]);
+            cmd
+        } else {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.args(["-c", "sleep 60"]);
+            cmd
+        };
+        silent.kill_on_drop(true);
+        let mut process = JsonlProcess::spawn_command(silent, "silent fixture")
+            .await
+            .unwrap();
+        let mut provider = CodexAppServerProvider::new(
+            "codex",
+            std::env::temp_dir(),
+            "codex",
+            "gpt-5.6-sol",
+            vec!["gpt-5.6-sol".into()],
+            Vec::new(),
+            false,
+            900,
+        )
+        .unwrap();
+        provider.startup_limit = Duration::from_secs(1);
+
+        let started = std::time::Instant::now();
+        let error = provider
+            .initialize(
+                &mut process,
+                &mut 1,
+                None,
+                None,
+                &mut StreamState::default(),
+                &mut |_| {},
+            )
+            .await
+            .expect_err("a silent app-server never answers initialize");
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert_eq!(
+            error.turn_message(),
+            "Codex did not finish starting within 1 seconds."
+        );
+        // A turn keeps the configured limit on silence.
+        assert_eq!(provider.timeout(), Duration::from_secs(900));
     }
 
     #[test]
