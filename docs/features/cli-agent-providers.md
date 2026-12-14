@@ -130,6 +130,12 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   `cursor/ask_question` and `cursor/create_plan`. Claude Code answers a
   `control_request` subtype other than `initialize` and `can_use_tool` with an
   error `control_response` (`unhandled_request_response`).
+- A Codex `item/tool/requestUserInput` can hold several questions. Each one is
+  asked on its own card, titled "(1/3) …" when there is more than one, and
+  answered under its own id (`parse_question_requests`). A dismissed card
+  ends the round, so the questions after it get no answer. A question marked
+  `isSecret` is never put on a card, because the answer would stay in the
+  chat transcript: it gets no answer and a failed row instead.
 - Claude permission requests (`can_use_tool`) become Zest approval cards; every
   path that cannot reach a human answers deny. A file the user allows on a card
   is remembered for the turn, so the secret guard does not ask about it again.
