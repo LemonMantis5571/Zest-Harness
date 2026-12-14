@@ -120,6 +120,14 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
 - Claude permission requests (`can_use_tool`) become Zest approval cards; every
   path that cannot reach a human answers deny. A file the user allows on a card
   is remembered for the turn, so the secret guard does not ask about it again.
+- A Codex turn reads only its own notifications (`TurnScope`). It remembers
+  the `threadId` and the turn id from `turn/start`, and records subagent
+  threads from `thread/started` whose `parentThreadId` (or
+  `source.subAgent.thread_spawn.parent_thread_id`) is this thread or one of
+  its subagents. A subagent's items still show as activity rows, but its text,
+  usage, errors and `turn/completed` are ignored. Anything from another thread
+  or an earlier turn is ignored. Server requests (approvals, questions) are
+  answered whatever thread sends them.
 - Codex CLI (`codex_app_server`): JSON-RPC over `codex app-server --listen
   stdio://` (`initialize`, `thread/start|resume|fork`, `turn/start`), keeping a
   warm app-server connection across turns and discarding/respawning on cancel or

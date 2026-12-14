@@ -4,7 +4,7 @@
 //! workspace, parent instructions, approvals, and a durable thread reference;
 //! it never reads or forwards Codex credentials.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -566,6 +566,7 @@ impl CodexAppServerProvider {
         } else {
             requested_thread
         };
+        state.scope.thread_id = Some(thread_id.clone());
 
         if resume_failed {
             on_event(StreamEvent::ProviderActivity {
@@ -601,6 +602,7 @@ impl CodexAppServerProvider {
         )
         .await?;
         let mut turn_id = parse_turn_id(&turn_response);
+        state.scope.turn_id = turn_id.clone();
 
         let outcome: Result<()> = async {
             loop {
@@ -625,6 +627,7 @@ impl CodexAppServerProvider {
                 if is_response_for(&message, request_id.saturating_sub(1)) {
                     if let Some(value) = message.get("result") {
                         turn_id = parse_turn_id(value).or(turn_id);
+                        state.scope.turn_id = turn_id.clone();
                     }
                     if message.get("error").is_some() {
                         return Err(protocol_error("turn/start", &message));
@@ -766,6 +769,97 @@ struct StreamState {
     activity_titles: HashMap<String, String>,
     /// The agent message the last text delta belonged to.
     text_item: Option<String>,
+    /// Which thread and turn this stream answers.
+    scope: TurnScope,
+}
+
+/// The thread and turn a Codex stream answers, and the subagent threads Codex
+/// started under it.
+///
+/// The app-server is one process for every chat on the provider, and Codex
+/// subagents run as threads on the same connection. Without this, another
+/// thread's `turn/completed` ended the turn early and its text was spliced
+/// into the answer.
+#[derive(Default)]
+struct TurnScope {
+    thread_id: Option<String>,
+    turn_id: Option<String>,
+    child_threads: HashSet<String>,
+}
+
+/// Where a notification belongs relative to the [`TurnScope`].
+#[derive(Debug, PartialEq, Eq)]
+enum Belongs {
+    /// This turn, or a message that names no thread.
+    Turn,
+    /// A subagent thread under this turn's thread: activity only.
+    Subagent,
+    /// Another thread, or an earlier turn on this thread.
+    Elsewhere,
+}
+
+impl TurnScope {
+    fn belongs(&self, params: &Value) -> Belongs {
+        let (Some(active), Some(thread)) = (
+            self.thread_id.as_deref(),
+            params.get("threadId").and_then(Value::as_str),
+        ) else {
+            return Belongs::Turn;
+        };
+        if thread == active {
+            let turn = params
+                .get("turnId")
+                .or_else(|| params.get("turn").and_then(|turn| turn.get("id")))
+                .and_then(Value::as_str);
+            return match (self.turn_id.as_deref(), turn) {
+                (Some(ours), Some(theirs)) if ours != theirs => Belongs::Elsewhere,
+                _ => Belongs::Turn,
+            };
+        }
+        if self.child_threads.contains(thread) {
+            Belongs::Subagent
+        } else {
+            Belongs::Elsewhere
+        }
+    }
+
+    /// Records a subagent thread from `thread/started` when its parent is this
+    /// turn's thread or one of its subagents.
+    fn note_thread_started(&mut self, params: &Value) {
+        let Some(thread) = params.get("thread") else {
+            return;
+        };
+        let Some(id) = thread.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        let parent = thread
+            .get("parentThreadId")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                thread
+                    .pointer("/source/subAgent/thread_spawn/parent_thread_id")
+                    .and_then(Value::as_str)
+            });
+        let Some(parent) = parent else {
+            return;
+        };
+        if self.thread_id.as_deref() == Some(parent) || self.child_threads.contains(parent) {
+            self.child_threads.insert(id.to_string());
+        }
+    }
+}
+
+/// What a subagent thread may show in this turn: its activity rows, never its
+/// words, usage or end.
+fn subagent_may_show(method: &str) -> bool {
+    matches!(
+        method,
+        "item/started"
+            | "item/updated"
+            | "item/completed"
+            | "item/commandExecution/outputDelta"
+            | "item/fileChange/outputDelta"
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -821,6 +915,14 @@ async fn handle_message(
     }
 
     let params = message.get("params").cloned().unwrap_or(Value::Null);
+    if method == "thread/started" {
+        state.scope.note_thread_started(&params);
+    }
+    match state.scope.belongs(&params) {
+        Belongs::Turn => {}
+        Belongs::Subagent if subagent_may_show(method) => {}
+        Belongs::Subagent | Belongs::Elsewhere => return Ok(false),
+    }
     match method {
         "item/agentMessage/delta" => {
             if let Some(delta) = string_field(&params, &["delta", "text"]) {
@@ -1854,6 +1956,101 @@ mod tests {
         );
         // A turn keeps the configured limit on silence.
         assert_eq!(provider.timeout(), Duration::from_secs(900));
+    }
+
+    /// A process `handle_message` can be given; notifications never write to it.
+    async fn idle_process() -> JsonlProcess {
+        let mut idle = if cfg!(windows) {
+            let mut cmd = tokio::process::Command::new("powershell");
+            cmd.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"]);
+            cmd
+        } else {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.args(["-c", "sleep 30"]);
+            cmd
+        };
+        idle.kill_on_drop(true);
+        JsonlProcess::spawn_command(idle, "idle fixture")
+            .await
+            .unwrap()
+    }
+
+    /// The reported failure: a subagent's `turn/completed` ended the parent
+    /// turn, and its words were spliced into the parent's answer.
+    #[tokio::test]
+    async fn only_this_turn_can_write_the_answer_or_end_the_turn() {
+        let mut process = idle_process().await;
+        let mut state = StreamState::default();
+        state.scope.thread_id = Some("t-main".into());
+        state.scope.turn_id = Some("turn-1".into());
+        let messages = [
+            json!({"method": "thread/started", "params": {"thread": {"id": "t-sub", "parentThreadId": "t-main"}}}),
+            json!({"method": "thread/started", "params": {"thread": {"id": "t-sub-sub", "parentThreadId": null,
+                "source": {"subAgent": {"thread_spawn": {"parent_thread_id": "t-sub", "depth": 2}}}}}}),
+            json!({"method": "item/agentMessage/delta", "params": {"threadId": "t-sub", "turnId": "turn-s", "itemId": "s1", "delta": "subagent words"}}),
+            json!({"method": "item/started", "params": {"threadId": "t-sub-sub", "turnId": "turn-ss",
+                "item": {"id": "cmd_s", "type": "commandExecution", "command": "cargo test"}}}),
+            json!({"method": "thread/tokenUsage/updated", "params": {"threadId": "t-sub", "turnId": "turn-s",
+                "tokenUsage": {"last": {"inputTokens": 999, "outputTokens": 999}}}}),
+            json!({"method": "turn/completed", "params": {"threadId": "t-sub", "turn": {"id": "turn-s", "status": "completed"}}}),
+            json!({"method": "error", "params": {"threadId": "t-other", "turnId": "x", "willRetry": false, "error": {"message": "boom"}}}),
+            json!({"method": "turn/completed", "params": {"threadId": "t-other", "turn": {"id": "x", "status": "failed"}}}),
+            json!({"method": "item/agentMessage/delta", "params": {"threadId": "t-main", "turnId": "turn-0", "itemId": "old", "delta": "stale"}}),
+            json!({"method": "turn/completed", "params": {"threadId": "t-main", "turn": {"id": "turn-0", "status": "completed"}}}),
+            json!({"method": "item/agentMessage/delta", "params": {"threadId": "t-main", "turnId": "turn-1", "itemId": "m1", "delta": "our answer"}}),
+        ];
+        let mut rows = Vec::new();
+        for message in &messages {
+            let done = handle_message(&mut process, message, &mut state, None, &mut |event| {
+                if let StreamEvent::ProviderActivity { id, .. } = event {
+                    rows.push(id.to_string());
+                }
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{message} failed the turn: {error}"));
+            assert!(!done, "{message} ended the turn");
+        }
+        let done = handle_message(
+            &mut process,
+            &json!({"method": "turn/completed", "params": {"threadId": "t-main", "turn": {"id": "turn-1", "status": "completed"}}}),
+            &mut state,
+            None,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert!(done, "this turn's own turn/completed ends it");
+        assert_eq!(state.text, "our answer");
+        assert_eq!(rows, ["cmd_s"], "a subagent's work still shows as a row");
+        assert!(
+            !state.usage_available,
+            "a subagent's usage is not this turn's"
+        );
+    }
+
+    #[test]
+    fn a_message_that_names_no_thread_or_comes_before_the_turn_id_belongs_to_the_turn() {
+        let mut scope = TurnScope {
+            thread_id: Some("t-main".into()),
+            ..TurnScope::default()
+        };
+        assert_eq!(scope.belongs(&json!({"delta": "x"})), Belongs::Turn);
+        assert_eq!(
+            scope.belongs(&json!({"threadId": "t-main", "turnId": "turn-1"})),
+            Belongs::Turn
+        );
+        scope.turn_id = Some("turn-1".into());
+        assert_eq!(
+            scope.belongs(&json!({"threadId": "t-main", "turn": {"id": "turn-2"}})),
+            Belongs::Elsewhere
+        );
+        // A thread started under some other thread is not ours.
+        scope.note_thread_started(&json!({"thread": {"id": "t-x", "parentThreadId": "t-other"}}));
+        assert_eq!(
+            scope.belongs(&json!({"threadId": "t-x"})),
+            Belongs::Elsewhere
+        );
     }
 
     #[test]
