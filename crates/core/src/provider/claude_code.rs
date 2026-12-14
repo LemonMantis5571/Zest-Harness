@@ -17,7 +17,8 @@ use super::claude_cli_version::{self, CliVersion};
 use super::claude_control::{
     control_response, decide, grant_target, initialize_request_id, initialize_response,
     prepare_approval, preview_permission, remember_session_grant, render_diff, risk_for,
-    stream_json_user_message, summarize, surface_for, Surface, ToolPermissionRequest,
+    stream_json_user_message, summarize, surface_for, unhandled_request_response, Surface,
+    ToolPermissionRequest,
 };
 use super::claude_stream::ClaudeNormalizer;
 use super::stream_contract::{RunOutcome, StreamNormalizer};
@@ -818,7 +819,9 @@ impl ControlResponder for ClaudePermissions {
         if let Some(request_id) = initialize_request_id(message) {
             return Some(initialize_response(request_id));
         }
-        let request = ToolPermissionRequest::parse(message)?;
+        let Some(request) = ToolPermissionRequest::parse(message) else {
+            return unhandled_request_response(message);
+        };
         let surface = surface_for(&request.tool_name);
         let approval_id = new_id("claude-approval");
         let summary = summarize(&request);
@@ -909,6 +912,43 @@ impl ControlResponder for ClaudePermissions {
 mod tests {
     use super::*;
     use crate::anthropic::types::Message;
+
+    /// The CLI waits for an answer to every control request. A subtype Zest
+    /// does not handle used to get none, and the turn sat until the silence
+    /// limit.
+    #[tokio::test]
+    async fn a_control_request_zest_does_not_handle_gets_an_error_answer() {
+        let (cards, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut responder = ClaudePermissions {
+            host: None,
+            root: PathBuf::from("."),
+            cards,
+            approved: Arc::new(Mutex::new(Vec::new())),
+        };
+        let reply = responder
+            .respond(&json!({
+                "type": "control_request",
+                "request_id": "req-7",
+                "request": {"subtype": "hook_callback", "callback_id": "hook_0", "input": {}},
+            }))
+            .await
+            .expect("every control request is answered");
+        assert_eq!(
+            reply,
+            json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "error",
+                    "request_id": "req-7",
+                    "error": "Zest does not handle the `hook_callback` control request.",
+                },
+            })
+        );
+
+        // Transcript lines are not requests and pass through to the reader.
+        let assistant = json!({"type": "assistant", "message": {"content": []}});
+        assert_eq!(responder.respond(&assistant).await, None);
+    }
 
     fn provider(permission_mode: ClaudeCodePermissionMode) -> ClaudeCodeProvider {
         ClaudeCodeProvider::new(

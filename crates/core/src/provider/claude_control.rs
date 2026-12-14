@@ -241,6 +241,32 @@ pub(crate) fn initialize_response(request_id: &str) -> Value {
     })
 }
 
+/// An error answer to a control request Zest does not handle.
+///
+/// Claude Code waits for an answer to every control request it sends. One
+/// left unanswered (a `hook_callback`, an `mcp_message`, a subtype added in a
+/// later release) held the turn until the silence limit. `None` when the
+/// message is not a control request, or has no id to answer.
+pub(crate) fn unhandled_request_response(message: &Value) -> Option<Value> {
+    if message.get("type").and_then(Value::as_str) != Some("control_request") {
+        return None;
+    }
+    let request_id = message.get("request_id")?.as_str()?;
+    let subtype = message
+        .get("request")
+        .and_then(|request| request.get("subtype"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    Some(json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "error",
+            "request_id": request_id,
+            "error": format!("Zest does not handle the `{subtype}` control request."),
+        },
+    }))
+}
+
 /// The decision, in the shape the CLI's schema accepts.
 ///
 /// `message` is mandatory on a deny — the CLI rejects a `deny` without one — and
