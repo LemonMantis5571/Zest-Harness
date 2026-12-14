@@ -215,6 +215,11 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   `timeout_secs`, so a CLI that hangs while starting fails in a minute with
   "Codex did not finish starting within 60 seconds." (`cli_startup_error`).
   Everything after the handshake keeps `timeout_secs`.
+  `ask` is the only way to stop edits. Answers pick the offered option whose ACP
+  `kind` is `allow_once` / `reject_once` (`pick_option`), or, for an option
+  with no `kind`, the id `allow-once` / `reject-once`. An `*_always` option is
+  never picked, and with no match the request is answered `cancelled`, so no
+  id Cursor did not offer is ever sent. No host means deny.
 - Cursor models are discovered from `cursor-agent models`, cached 24 h in
   `<data dir>/zest/cursor-models.json`, falling back to the cache then
   `BUILTIN_MODELS`. Effort suffixes are split off into Zest's effort axis and
