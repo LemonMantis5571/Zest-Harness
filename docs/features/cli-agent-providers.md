@@ -264,6 +264,13 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   clipped to 400 characters because Codex answers an unknown method with its
   whole method list. Cursor's sign-in hint and an empty Codex or Cursor answer
   are tagged the same way, so none of them turns into "Try again."
+- Codex answers a method, field or value it does not know with -32600
+  "Invalid request: unknown variant …" or "missing field …". That means Zest
+  and the installed Codex are out of step, so the message leads with the
+  version from `initialize`'s `userAgent` (`cli_version`) and says that
+  updating the Codex CLI (or Zest) usually fixes it: "Codex 0.140.0 did not
+  understand `turn/start` as Zest sent it, …". Zest refuses no version up
+  front; no floor has been verified.
 - Claude Code and Codex report token usage into `Completion.usage`; Cursor ACP
   carries none (`usage_available: false`). Claude Code rate-limit events become
   `Completion.limits`.
