@@ -1733,29 +1733,62 @@ fn effective_search_path() -> Option<std::ffi::OsString> {
         .or(Some(existing))
 }
 
+/// The user's own `Path` from `HKCU\Environment`, expanded.
+///
+/// Read through the registry API on every spawn, so a CLI installed after Zest
+/// started is still found. This used to start `reg.exe` and parse its output,
+/// twice per spawn (once to resolve the program, once for its PATH), each time
+/// blocking the async thread on a process launch.
 #[cfg(windows)]
 fn windows_user_path() -> Option<std::ffi::OsString> {
-    let output = std::process::Command::new("reg.exe")
-        .hide_console_window()
-        .args(["query", "HKCU\\Environment", "/v", "Path"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    };
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, name) = (wide("Environment"), wide("Path"));
+    // Unexpanded, so it is expanded against Zest's own environment below.
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
+    // A second try covers the value growing between asking its size and
+    // reading it.
+    for _ in 0..2 {
+        let mut bytes = 0u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                flags,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut bytes,
+            )
+        };
+        if status != 0 || bytes == 0 {
+            return None;
+        }
+        let mut buffer = vec![0u16; (bytes as usize).div_ceil(2)];
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                flags,
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if status != 0 {
+            continue;
+        }
+        let end = buffer
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(buffer.len());
+        let expanded = expand_windows_environment(&String::from_utf16_lossy(&buffer[..end]));
+        return (!expanded.trim().is_empty()).then(|| expanded.into());
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let line = text.lines().find(|line| {
-        let trimmed = line.trim_start();
-        trimmed.starts_with("Path")
-            && (trimmed.contains("REG_EXPAND_SZ") || trimmed.contains("REG_SZ"))
-    })?;
-    let value = line
-        .split_once("REG_EXPAND_SZ")
-        .or_else(|| line.split_once("REG_SZ"))?
-        .1
-        .trim();
-    let expanded = expand_windows_environment(value);
-    (!expanded.trim().is_empty()).then(|| expanded.into())
+    None
 }
 
 #[cfg(windows)]
@@ -3607,6 +3640,41 @@ mod tests {
     #[test]
     fn empty_worker_envelope_does_not_become_zero_usage() {
         assert!(external_usage_from_value(&json!({"type":"result","response":"done"})).is_none());
+    }
+
+    /// `windows_user_path` used to start `reg.exe` and parse its output. The
+    /// registry API must read the same value, and much faster.
+    #[cfg(windows)]
+    #[test]
+    fn the_user_path_matches_what_reg_exe_reports_without_starting_it() {
+        let started = std::time::Instant::now();
+        let output = std::process::Command::new("reg.exe")
+            .hide_console_window()
+            .args(["query", "HKCU\\Environment", "/v", "Path"])
+            .output()
+            .expect("reg.exe runs");
+        let reg_exe_took = started.elapsed();
+        let text = String::from_utf8_lossy(&output.stdout);
+        let reported = text
+            .lines()
+            .map(str::trim_start)
+            .find(|line| line.starts_with("Path"))
+            .and_then(|line| {
+                line.split_once("REG_EXPAND_SZ")
+                    .or_else(|| line.split_once("REG_SZ"))
+            })
+            .map(|(_, value)| expand_windows_environment(value.trim()))
+            .filter(|value| !value.trim().is_empty());
+
+        let started = std::time::Instant::now();
+        let read = windows_user_path();
+        let api_took = started.elapsed();
+
+        assert_eq!(read, reported.map(Into::into));
+        assert!(
+            api_took < reg_exe_took,
+            "the registry API ({api_took:?}) should beat starting reg.exe ({reg_exe_took:?})"
+        );
     }
 
     #[cfg(windows)]
