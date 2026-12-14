@@ -474,7 +474,7 @@ impl ClaudeNormalizer {
 
         if raw.get("is_error").and_then(Value::as_bool) == Some(true) {
             let message = if text.trim().is_empty() {
-                "Claude Code returned an error result.".to_string()
+                error_result_reason(raw)
             } else {
                 text
             };
@@ -558,6 +558,41 @@ fn error_text(value: &Value) -> Option<String> {
         return Some(text.to_string());
     }
     string_field(value, &["message", "error", "detail"])
+}
+
+/// Why an error `result` with no `result` text ended the turn.
+///
+/// The CLI puts the reason in `errors` and the category in `subtype`. Both
+/// were dropped, so a resume of a session the CLI no longer has read
+/// "Claude Code returned an error result." while the record said "No
+/// conversation found with session ID: …".
+fn error_result_reason(raw: &Value) -> String {
+    let errors: Vec<String> = raw
+        .get("errors")
+        .and_then(Value::as_array)
+        .map(|errors| {
+            errors
+                .iter()
+                .filter_map(error_text)
+                .map(|error| error.trim().to_string())
+                .filter(|error| !error.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !errors.is_empty() {
+        return errors.join("; ");
+    }
+    match raw.get("subtype").and_then(Value::as_str) {
+        Some("error_max_turns") => "Claude Code stopped: it reached its turn limit.".into(),
+        Some("error_max_budget_usd") => {
+            "Claude Code stopped: it reached its spending limit.".into()
+        }
+        Some("error_during_execution") => "Claude Code hit an error while running the turn.".into(),
+        Some(subtype) if !subtype.trim().is_empty() => {
+            format!("Claude Code returned an error result ({subtype}).")
+        }
+        _ => "Claude Code returned an error result.".into(),
+    }
 }
 
 /// First line, clipped, for a row title.
@@ -816,6 +851,55 @@ mod tests {
             vec![ExternalAgentEvent::Error("model overloaded".into())]
         );
         assert_eq!(normalizer.result_error(), Some("model overloaded"));
+    }
+
+    /// Recorded from Claude Code 2.1.302 with `--resume` of a session id it
+    /// does not have: no `result` text, the reason only in `errors`.
+    #[test]
+    fn an_error_result_without_text_keeps_the_reason_from_errors() {
+        let mut normalizer = normalizer();
+        let events = normalizer.normalize(&json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "duration_ms": 0,
+            "is_error": true,
+            "num_turns": 0,
+            "stop_reason": null,
+            "session_id": "3f0c2d1e-0000-4000-8000-000000000000",
+            "total_cost_usd": 0,
+            "permission_denials": [],
+            "errors": ["No conversation found with session ID: 3f0c2d1e-0000-4000-8000-000000000000"]
+        }));
+
+        let reason = "No conversation found with session ID: 3f0c2d1e-0000-4000-8000-000000000000";
+        assert_eq!(events, vec![ExternalAgentEvent::Error(reason.into())]);
+        assert_eq!(normalizer.result_error(), Some(reason));
+    }
+
+    #[test]
+    fn an_error_result_without_text_or_errors_names_its_subtype() {
+        let mut turn_limit = normalizer();
+        turn_limit.normalize(&json!({
+            "type": "result",
+            "subtype": "error_max_turns",
+            "is_error": true,
+        }));
+        assert_eq!(
+            turn_limit.result_error(),
+            Some("Claude Code stopped: it reached its turn limit.")
+        );
+
+        let mut unknown = normalizer();
+        unknown.normalize(&json!({
+            "type": "result",
+            "subtype": "error_something_new",
+            "is_error": true,
+            "errors": ["  "],
+        }));
+        assert_eq!(
+            unknown.result_error(),
+            Some("Claude Code returned an error result (error_something_new).")
+        );
     }
 
     /// A subagent's words are not the parent's answer. Splicing them into the
