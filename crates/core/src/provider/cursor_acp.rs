@@ -589,7 +589,7 @@ async fn rpc_request(
             .next(provider.timeout(), req.cancel.as_ref())
             .await?
         else {
-            return Err(HarnessError::PrematureEof);
+            return Err(process.exited_error().await);
         };
 
         if message.get("id").and_then(Value::as_u64) == Some(id) && message.get("method").is_none()

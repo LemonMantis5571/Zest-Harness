@@ -91,7 +91,7 @@ fn first_version(line: &str) -> Option<CliVersion> {
 
 /// Drop ANSI escape sequences (`ESC [ ... final`), which a CLI can emit even
 /// when its output is a pipe.
-fn strip_ansi(raw: &str) -> String {
+pub(super) fn strip_ansi(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {

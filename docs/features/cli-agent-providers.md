@@ -112,7 +112,7 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   transport EOF. Zest supplies project guidance via `developerInstructions`
   (using `PROVIDER_OWNED_PARENT_SYSTEM`, never Claude Code wording) instead of
   overwriting Codex's native cached `baseInstructions`, and `JsonlProcess`
-  drains child `stderr` to EOF while bounding retained bytes at 64 KiB so chatty
+  drains child `stderr` to EOF while keeping only its last 64 KiB, so chatty
   MCP/CLI logs cannot back-pressure or stall the transport pipe. The sandbox
   follows the chat's approval mode (`launch_policy`): Bypass gets `never` +
   `workspace-write`; Auto and Accept edits get `on-request` + `workspace-write`,
@@ -172,6 +172,16 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
 - Cursor reuses one warm process per provider while the wire model is unchanged;
   cancel or error discards it. Side conversations get a separate `Ask`-mode
   instance so they do not evict the parent session.
+- A CLI that stops mid-turn is named with its cause. When Codex's or Cursor's
+  stdout ends before the protocol finished, `JsonlProcess::exited_error` waits
+  up to 500 ms for the exit code and reports it with the last line of stderr
+  that reads as an error (ANSI colour removed; stack frames, Node's version
+  banner and Rust's backtrace hint skipped; at most 400 characters):
+  "`codex` exited with code 3 before the turn finished: Error: ...". The error is
+  tagged as provider text, so the chat shows it instead of a generic sentence,
+  and Codex still treats it as a dead warm connection and respawns. A program
+  that cannot be started at all (any of the three CLIs) says it is not
+  installed or not on PATH and how to fix that.
 - Claude Code and Codex report token usage into `Completion.usage`; Cursor ACP
   carries none (`usage_available: false`). Claude Code rate-limit events become
   `Completion.limits`.

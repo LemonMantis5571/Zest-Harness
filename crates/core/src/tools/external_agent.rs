@@ -630,9 +630,16 @@ async fn spawn_headless_with_session(
         scrub_secret_environment(&mut command, &[]);
     }
 
+    // A missing CLI says how to fix it; keep that sentence rather than the
+    // error's debug rendering, which would put its kind in front of it.
     let mut process = JsonlProcess::spawn_command(command, &config.command)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| {
+            error
+                .provider_user_message()
+                .map(str::to_string)
+                .unwrap_or_else(|| error.to_string())
+        })?;
     if let Some(responder) = &control {
         for message in responder.prelude(prompt) {
             process
@@ -3672,6 +3679,29 @@ mod tests {
             }
             other => panic!("expected a provider stream error, got {other}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_missing_cli_is_named_with_its_fix() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = fixture_config("headless", false);
+        config.command = "zest-test-no-such-claude-91c2".into();
+        let mut sink = |_event| {};
+        let error = run_headless_command_streaming(
+            temp.path(),
+            &config,
+            "task",
+            None,
+            &mut sink,
+            None,
+            None,
+        )
+        .await
+        .expect_err("a missing CLI cannot run");
+        assert_eq!(
+            error.turn_message(),
+            "`zest-test-no-such-claude-91c2` is not installed or not on PATH. Install it, or set the provider's command to its full path."
+        );
     }
 
     #[tokio::test]
