@@ -241,6 +241,7 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   discovered as an effort, not a separate GPT model, and round-trips through
   fast variants. Composer and Gemini fallback choices have no invented effort
   control.
+- A stored Cursor session that the warm process does not hold (after a restart, a model change, a Stop or another chat's turn) is loaded with `session/load` when `initialize` advertises `agentCapabilities.loadSession`. While it loads, the history Cursor replays is dropped (`TurnState::replaying`). The mode is then always set, and the prompt carries only the newest message. If the load fails, Zest opens `session/new` and replays the transcript as before, with a "restarted" row.
 - Cursor reuses one warm process per provider while the wire model is unchanged;
   an error discards it. A Stop sends `session/cancel` (`cancel_prompt`) and
   waits up to 10 s (`CANCEL_GRACE`) for the prompt's own response,

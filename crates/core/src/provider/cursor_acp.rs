@@ -295,7 +295,7 @@ impl CursorAcpProvider {
             }
             _ => false,
         };
-        if previous_session.is_none() {
+        let initialized = if previous_session.is_none() {
             rpc_request(
                 &mut process,
                 &mut next_id,
@@ -309,12 +309,77 @@ impl CursorAcpProvider {
             .await
             .map_err(|error| {
                 super::cli_startup_error("Cursor", self.timeout_for("initialize"), error)
-            })?;
-        }
+            })?
+        } else {
+            Value::Null
+        };
+
+        // A stored session this process does not hold (after a restart, a
+        // model change, or another chat's turn) is loaded rather than replaced,
+        // when Cursor says it can load sessions.
+        let stored_session = match req.provider_session.as_ref() {
+            Some(super::ProviderSessionRef::CursorAcp { session_id }) if !reused_session => {
+                Some(session_id.clone())
+            }
+            _ => None,
+        };
+        let can_load = initialized
+            .pointer("/agentCapabilities/loadSession")
+            .and_then(Value::as_bool)
+            == Some(true);
+        let loaded = match stored_session.filter(|_| can_load) {
+            Some(session_id) => {
+                state.replaying = true;
+                let response = rpc_request(
+                    &mut process,
+                    &mut next_id,
+                    "session/load",
+                    json!({
+                        "sessionId": session_id,
+                        "cwd": self.root.display().to_string(),
+                        "mcpServers": []
+                    }),
+                    self,
+                    req,
+                    &mut state,
+                    on_event,
+                )
+                .await;
+                state.replaying = false;
+                match response {
+                    Ok(response) => {
+                        state.mark("session_loaded");
+                        let mut response = if response.is_object() {
+                            response
+                        } else {
+                            json!({})
+                        };
+                        response["sessionId"] = json!(session_id);
+                        Some(response)
+                    }
+                    Err(HarnessError::Cancelled) => return Err(HarnessError::Cancelled),
+                    // Cursor no longer has it: start a fresh session and replay
+                    // the transcript, as before, and say so.
+                    Err(_) => {
+                        on_event(StreamEvent::ProviderActivity {
+                            id: "cursor-session",
+                            title:
+                                "Started a new Cursor session: the saved one could not be loaded",
+                            status: "restarted",
+                        });
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        let continues_session = reused_session || loaded.is_some();
 
         let session = if reused_session {
             state.mark("session_reused");
             json!({"sessionId": previous_session, "models": {"currentModelId": previous_model}})
+        } else if let Some(loaded) = loaded {
+            loaded
         } else {
             rpc_request(
                 &mut process,
@@ -347,14 +412,17 @@ impl CursorAcpProvider {
 
         // Mode is the only lever that stops edits, so a failure to set it is a
         // failure of the turn's safety contract, not a cosmetic one. A new
-        // session starts in `agent`; a reused one is in whatever the last turn set.
+        // session starts in `agent`; a reused one is in whatever the last turn
+        // set; a loaded one could be in any mode, so it is always set.
         let mode = self.mode_for(req);
         let current_mode = if reused_session {
-            previous_mode
+            Some(previous_mode)
+        } else if continues_session {
+            None
         } else {
-            CursorMode::Agent
+            Some(CursorMode::Agent)
         };
-        if mode != current_mode {
+        if current_mode != Some(mode) {
             rpc_request(
                 &mut process,
                 &mut next_id,
@@ -386,7 +454,7 @@ impl CursorAcpProvider {
             "session/prompt",
             json!({
                 "sessionId": session_id,
-                "prompt": [{"type": "text", "text": if reused_session { prompt_for_turn(req) } else { prompt_for_fresh_session(req) }}]
+                "prompt": [{"type": "text", "text": if continues_session { prompt_for_turn(req) } else { prompt_for_fresh_session(req) }}]
             }),
             self,
             req,
@@ -513,6 +581,10 @@ struct TurnState {
     /// Tool-call titles by id. Cursor names a call once, then sends status-only
     /// updates for it, so the name has to be held here to survive them.
     titles: std::collections::HashMap<String, String>,
+    /// Set while `session/load` replays a stored conversation. The replay is
+    /// history Zest already shows, not this turn's answer, so its updates are
+    /// dropped.
+    replaying: bool,
 }
 
 impl TurnState {
@@ -709,7 +781,7 @@ fn absorb_notification(
     state: &mut TurnState,
     on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
 ) {
-    if method != "session/update" {
+    if method != "session/update" || state.replaying {
         return;
     }
     let Some(update) = params.and_then(|params| params.get("update")) else {
@@ -2242,5 +2314,105 @@ mod tests {
         let kept = slot.as_mut().expect("the process and session are kept");
         assert!(kept.process.is_running());
         assert_eq!(kept.session_id, "s-1");
+    }
+
+    /// The reported failure: after a restart, a model change or another chat's
+    /// turn, Cursor opened `session/new` and Zest replayed the transcript as
+    /// text, though Cursor still had the session.
+    #[tokio::test]
+    async fn a_stored_session_is_loaded_and_its_replay_is_not_the_answer() {
+        let (answer, streamed, rows, session) = continue_stored_session("cursor-load").await;
+        assert_eq!(answer, "loaded answer");
+        assert_eq!(
+            streamed, "loaded answer",
+            "the replayed history is not shown again"
+        );
+        assert!(rows.is_empty(), "{rows:?}");
+        assert_eq!(
+            session,
+            Some(super::super::ProviderSessionRef::CursorAcp {
+                session_id: "stored-1".into()
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_that_cannot_be_loaded_falls_back_to_a_fresh_one() {
+        let (answer, _, rows, session) = continue_stored_session("cursor-load-fails").await;
+        assert_eq!(answer, "fresh answer");
+        assert_eq!(
+            rows,
+            ["restarted: Started a new Cursor session: the saved one could not be loaded"]
+        );
+        assert_eq!(
+            session,
+            Some(super::super::ProviderSessionRef::CursorAcp {
+                session_id: "s-new".into()
+            })
+        );
+    }
+
+    /// Runs one turn on a fresh fixture process that was asked to continue
+    /// session `stored-1`, and returns the answer, the streamed text, the rows
+    /// and the session carried forward.
+    async fn continue_stored_session(
+        scenario: &str,
+    ) -> (
+        String,
+        String,
+        Vec<String>,
+        Option<super::super::ProviderSessionRef>,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let provider = CursorAcpProvider::new(
+            "cursor",
+            temp.path(),
+            crate::tools::external_agent::fixture_binary().to_string_lossy(),
+            None,
+            vec![scenario.to_string()],
+            false,
+            CursorMode::Agent,
+            60,
+        )
+        .unwrap();
+        let req = TurnRequest {
+            model: scenario.into(),
+            system: None,
+            messages: vec![
+                Message::user_text("earlier question"),
+                Message::assistant(vec![json!({"type": "text", "text": "earlier answer"})]),
+                Message::user_text("new question"),
+            ],
+            tools: Vec::new(),
+            allow_tool_use: true,
+            max_tokens: 64,
+            effort: None,
+            thinking: false,
+            provider_session: Some(super::super::ProviderSessionRef::CursorAcp {
+                session_id: "stored-1".into(),
+            }),
+            interaction: None,
+            cancel: None,
+        };
+        let mut streamed = String::new();
+        let mut rows = Vec::new();
+        let completion = tokio::time::timeout(
+            Duration::from_secs(60),
+            provider.run_turn(&req, &mut |event| match event {
+                StreamEvent::Text(text) => streamed.push_str(text),
+                StreamEvent::ProviderActivity { title, status, .. } => {
+                    rows.push(format!("{status}: {title}"))
+                }
+                _ => {}
+            }),
+        )
+        .await
+        .expect("the turn does not hang")
+        .expect("the turn completes");
+        let answer = completion.content[0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        (answer, streamed, rows, completion.provider_session)
     }
 }
