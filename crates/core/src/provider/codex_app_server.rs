@@ -3387,4 +3387,69 @@ mod tests {
         assert!(!kept, "no turn/completed means the process is not kept");
         assert!(started.elapsed() < Duration::from_secs(10));
     }
+
+    /// A turn recorded from a live `codex app-server` 0.172 by
+    /// `scripts/record-cli-traffic.mjs`, replayed through the real provider by
+    /// the fixture CLI. Re-record after a Codex update to see whether its
+    /// traffic still parses.
+    #[tokio::test]
+    async fn a_recorded_codex_turn_replays_into_an_answer_usage_and_a_thread() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/replay/codex-turn.jsonl"),
+            root.path().join("zest-replay.jsonl"),
+        )
+        .unwrap();
+        let provider = CodexAppServerProvider::new(
+            "codex",
+            root.path(),
+            crate::tools::external_agent::fixture_binary().to_string_lossy(),
+            "gpt-6-luna",
+            Vec::new(),
+            Vec::new(),
+            false,
+            60,
+        )
+        .unwrap();
+        let request = TurnRequest {
+            model: "gpt-6-luna".into(),
+            system: None,
+            messages: vec![Message::user_text(
+                "Reply with exactly the word OK and nothing else.",
+            )],
+            tools: Vec::new(),
+            allow_tool_use: false,
+            max_tokens: 64,
+            effort: None,
+            thinking: false,
+            provider_session: None,
+            interaction: None,
+            cancel: None,
+        };
+        let mut streamed = String::new();
+        let completion = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            provider.stream_turn(&request, &mut |event| {
+                if let StreamEvent::Text(text) = event {
+                    streamed.push_str(text);
+                }
+            }),
+        )
+        .await
+        .expect("the replayed turn finishes")
+        .expect("the recorded turn parses");
+
+        assert_eq!(completion.content[0]["text"], "OK");
+        assert_eq!(streamed, "OK");
+        assert_eq!(
+            completion.provider_session,
+            Some(ProviderSessionRef::CodexAppServer {
+                thread_id: "01a275f1-6d4f-7393-8238-0c95941eb9c9".into()
+            })
+        );
+        assert!(completion.usage_available);
+        assert_eq!(completion.usage.output_tokens, 5);
+        assert_eq!(completion.usage.prompt_tokens(), 23_187);
+    }
 }

@@ -493,7 +493,93 @@ fn cursor_load(has_session: bool) {
     }
 }
 
+/// The text after `key` in a compact JSON line, up to the closing quote.
+fn string_after<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let start = line.find(key)? + key.len();
+    let rest = &line[start..];
+    Some(&rest[..rest.find('"')?])
+}
+
+/// The number after `key` in a compact JSON line.
+fn number_after(line: &str, key: &str) -> Option<u64> {
+    let start = line.find(key)? + key.len();
+    line[start..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .ok()
+}
+
+/// Replays CLI traffic recorded by `scripts/record-cli-traffic.mjs`.
+///
+/// Each script line is one step, in the order the recording saw them:
+/// - `{"expect":"<method>","id":<n>}`: the next request (or, without
+///   `id`, notification) Zest sends must be `<method>`. Recorded request
+///   ids are mapped to the ids Zest actually used.
+/// - `{"send":<message>}`: what the CLI wrote, sent as-is, except that a
+///   response's leading `"id":<n>` is mapped to Zest's id.
+///
+/// A request that is not the one expected is answered "method not found",
+/// as a CLI that lacks it would, and the step keeps waiting. A request the
+/// recording needs and never gets fails the test by never being answered.
+fn replay(script: &str) {
+    let script = std::fs::read_to_string(script).expect("read the replay script");
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let mut ids = std::collections::HashMap::<u64, u64>::new();
+    for step in script.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if let Some(method) = string_after(step, r#"{"expect":""#) {
+            loop {
+                let line = receive(&mut reader);
+                let got = string_after(&line, r#""method":""#);
+                let id = number_after(&line, r#""id":"#);
+                if got == Some(method) {
+                    if let (Some(recorded), Some(id)) = (number_after(step, r#""id":"#), id) {
+                        ids.insert(recorded, id);
+                    }
+                    break;
+                }
+                if let (Some(other), Some(id)) = (got, id) {
+                    eprintln!("replay: answered {other} as unknown while waiting for {method}");
+                    send(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32601,"message":"not in the recording"}}}}"#
+                    ));
+                }
+            }
+        } else if let Some(message) = step
+            .strip_prefix(r#"{"send":"#)
+            .and_then(|rest| rest.strip_suffix('}'))
+        {
+            let mapped = number_after(message, r#"{"id":"#)
+                .filter(|_| message.contains(r#""result":"#) || message.contains(r#""error":"#))
+                .filter(|_| !message.contains(r#""method":"#))
+                .and_then(|recorded| ids.get(&recorded).map(|id| (recorded, *id)));
+            match mapped {
+                Some((recorded, id)) => send(&message.replacen(
+                    &format!(r#"{{"id":{recorded},"#),
+                    &format!(r#"{{"id":{id},"#),
+                    1,
+                )),
+                None => send(message),
+            }
+        } else {
+            panic!("unknown replay step: {step}");
+        }
+    }
+    let mut rest = String::new();
+    while reader.read_line(&mut rest).unwrap_or(0) > 0 {
+        rest.clear();
+    }
+}
+
 fn main() {
+    // A recorded CLI conversation in the working directory takes precedence:
+    // providers start their CLI in the project root, whatever its arguments.
+    if std::path::Path::new("zest-replay.jsonl").is_file() {
+        replay("zest-replay.jsonl");
+        return;
+    }
     let mut args = env::args();
     match args.nth(1).as_deref() {
         Some("headless") => headless(),

@@ -17,6 +17,7 @@ paths:
   - crates/core/src/secret_guard.rs
   - scripts/acp-probe.mjs
   - scripts/acp-timing-report.mjs
+  - scripts/record-cli-traffic.mjs
 verify:
   - cargo test -p zest-core --lib provider::claude_aliases
   - cargo test -p zest-core --lib provider::claude_cli_version
@@ -41,6 +42,17 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
 ## Behavior
 - Desktop chats accept complete `zest-html` assistant fences as offline interactive cards. These CLI-owned loops do not receive Zest's native screenshot-preview tools and must not claim automatic preview feedback. See [Interactive HTML artifacts](html-artifacts.md).
 
+- Recorded CLI traffic is replayed in tests. `npm run cli:record -- codex --model <id> --out <file>`
+  (`scripts/record-cli-traffic.mjs`) runs one short read-only, `ephemeral` Codex
+  turn, sending Zest's requests in Zest's order, and writes `{"expect":…}` /
+  `{"send":…}` steps. Project, home and user names, emails and ids are
+  scrubbed, and `account/*`, `mcpServer/*` and `remoteControl/*`
+  notifications are left out. The fixture CLI replays a `zest-replay.jsonl` it
+  finds in its working directory. Requests outside the recording are answered
+  "method not found", and recorded response ids are mapped to Zest's.
+  `a_recorded_codex_turn_replays_into_an_answer_usage_and_a_thread` runs
+  `crates/core/tests/fixtures/replay/codex-turn.jsonl` (codex-cli 0.172.0). Re-record
+  after a Codex update. Cursor traffic is not recorded in this format yet.
 - All three return `owns_agent_loop() = true`: the vendor CLI owns the session,
   model and tool loop, so Zest registers no local tools for them and never offers
   them as native delegated workers. Zest never reads their credentials.
