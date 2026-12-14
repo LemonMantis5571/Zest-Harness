@@ -271,6 +271,10 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   updating the Codex CLI (or Zest) usually fixes it: "Codex 0.140.0 did not
   understand `turn/start` as Zest sent it, …". Zest refuses no version up
   front; no floor has been verified.
+- How a Cursor turn ends is decided by `turn_ending` in `cursor_acp.rs`:
+  - An answer that is only Cursor's lost-connection lines (`Error: ConnectError: [`, `Error: RetriableError:`, "Something went wrong communicating with the server") fails the turn with that text and is not saved as the reply.
+  - `refusal` and `max_tokens` go to the agent loop, with or without text.
+  - `max_turn_requests`, `cancelled` and any other stop end the turn with what Cursor wrote and a "stopped" row, instead of the loop asking for more on its own. With no text they fail with the same reason.
 - Claude Code and Codex report token usage into `Completion.usage`; Cursor ACP
   carries none (`usage_available: false`). Claude Code rate-limit events become
   `Completion.limits`.
