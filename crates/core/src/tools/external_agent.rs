@@ -617,7 +617,7 @@ async fn spawn_headless_with_session(
     prompt: &str,
     cancel: Option<&CancelToken>,
     on_event: Option<&mut ExternalEventSink<'_>>,
-    control: Option<&mut dyn ControlResponder>,
+    mut control: Option<&mut dyn ControlResponder>,
     normalizer: Option<&mut dyn StreamNormalizer>,
 ) -> Result<ExternalAgentRun, String> {
     let args = expanded_args(config, prompt);
@@ -650,13 +650,22 @@ async fn spawn_headless_with_session(
     }
     let silence = Duration::from_secs(config.timeout_secs.min(MAX_TIMEOUT_SECS));
     let run_result = tokio::select! {
-        result = read_headless_with_session(&mut process, on_event, control, normalizer, silence) => result,
+        result = read_headless_with_session(&mut process, on_event, control.as_deref_mut(), normalizer, silence) => result,
         _ = wait_cancel(cancel) => Err(EXTERNAL_RUN_CANCELLED.to_string()),
     };
 
     let mut run = match run_result {
         Ok(run) => run,
         Err(error) => {
+            if error == EXTERNAL_RUN_CANCELLED {
+                if let Some(control) = control {
+                    if stop_gracefully(&mut process, control, STOP_GRACE).await {
+                        // Closing stdin is how the CLI learns the session is
+                        // over; give it a moment to exit on its own.
+                        process.shutdown(Duration::from_secs(5)).await;
+                    }
+                }
+            }
             process.kill().await;
             let _ = process.wait().await;
             let stderr = process.stderr_text().await;
@@ -678,7 +687,7 @@ async fn spawn_headless_with_session(
 async fn read_headless_with_session(
     process: &mut JsonlProcess,
     mut on_event: Option<&mut ExternalEventSink<'_>>,
-    mut control: Option<&mut dyn ControlResponder>,
+    mut control: Option<&mut (dyn ControlResponder + '_)>,
     mut normalizer: Option<&mut dyn StreamNormalizer>,
     silence: Duration,
 ) -> Result<ExternalAgentRun, String> {
@@ -1148,6 +1157,61 @@ pub(crate) trait ControlResponder: Send {
     }
 
     async fn respond(&mut self, message: &Value) -> Option<Value>;
+
+    /// The message that asks the CLI to end its turn, when the protocol has
+    /// one. Sent when the user stops the turn, before the CLI is closed.
+    fn interrupt(&mut self) -> Option<Value> {
+        None
+    }
+
+    /// The answer to a request that arrives after the user stopped the turn.
+    /// Nobody is asked: approvals are declined.
+    fn answer_unattended(&mut self, _message: &Value) -> Option<Value> {
+        None
+    }
+}
+
+/// How long a stopped CLI gets to end its turn before it is killed.
+const STOP_GRACE: Duration = Duration::from_secs(10);
+
+/// Ask the CLI to end its turn, and give it `grace` to report the end.
+///
+/// A Stop used to kill the CLI mid-turn, so it never got to close the turn
+/// in its saved session. `true` when the CLI's `result` arrived in time;
+/// the caller then closes stdin and lets it exit.
+async fn stop_gracefully(
+    process: &mut JsonlProcess,
+    control: &mut (dyn ControlResponder + '_),
+    grace: Duration,
+) -> bool {
+    let Some(interrupt) = control.interrupt() else {
+        return false;
+    };
+    if process.send(&interrupt).await.is_err() {
+        return false;
+    }
+    let wind_down = async {
+        loop {
+            let Ok(Some(line)) = process.next_line(grace, None).await else {
+                return false;
+            };
+            // A line cut by the cancelled read, or any other noise.
+            let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            if message.get("type").and_then(Value::as_str) == Some("result") {
+                return true;
+            }
+            if let Some(reply) = control.answer_unattended(&message) {
+                if process.send(&reply).await.is_err() {
+                    return false;
+                }
+            }
+        }
+    };
+    tokio::time::timeout(grace, wind_down)
+        .await
+        .unwrap_or(false)
 }
 
 /// Resolve once the run is out of budget: `activity`'s total and no-progress
@@ -3002,6 +3066,10 @@ mod isolation_precondition_tests {
     }
 }
 
+/// Builds the scripted CLI in `tests/fixtures`, for provider tests too.
+#[cfg(test)]
+pub(crate) use tests::fixture_binary;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4051,7 +4119,7 @@ mod tests {
         }
     }
 
-    fn fixture_binary() -> &'static std::path::PathBuf {
+    pub(crate) fn fixture_binary() -> &'static std::path::PathBuf {
         static FIXTURE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
         FIXTURE.get_or_init(|| {
             let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

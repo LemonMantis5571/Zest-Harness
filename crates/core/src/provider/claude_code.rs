@@ -16,9 +16,9 @@ use super::claude_aliases;
 use super::claude_cli_version::{self, CliVersion};
 use super::claude_control::{
     control_response, decide, grant_target, initialize_request_id, initialize_response,
-    prepare_approval, preview_permission, remember_session_grant, render_diff, risk_for,
-    stream_json_user_message, summarize, surface_for, unhandled_request_response, Surface,
-    ToolPermissionRequest,
+    interrupt_request, prepare_approval, preview_permission, remember_session_grant, render_diff,
+    risk_for, stream_json_user_message, summarize, surface_for, unhandled_request_response,
+    Surface, ToolPermissionRequest,
 };
 use super::claude_stream::ClaudeNormalizer;
 use super::stream_contract::{RunOutcome, StreamNormalizer};
@@ -815,6 +815,24 @@ impl ControlResponder for ClaudePermissions {
         vec![stream_json_user_message(prompt)]
     }
 
+    fn interrupt(&mut self) -> Option<Value> {
+        Some(interrupt_request(&new_id("zest-interrupt")))
+    }
+
+    /// After a Stop nobody is asked: a tool request is denied with a reason
+    /// the model can read, and a late `initialize` is still acknowledged.
+    fn answer_unattended(&mut self, message: &Value) -> Option<Value> {
+        if let Some(request_id) = initialize_request_id(message) {
+            return Some(initialize_response(request_id));
+        }
+        let request = ToolPermissionRequest::parse(message)?;
+        Some(control_response(
+            &request.request_id,
+            false,
+            "The user stopped the turn.",
+        ))
+    }
+
     async fn respond(&mut self, message: &Value) -> Option<Value> {
         if let Some(request_id) = initialize_request_id(message) {
             return Some(initialize_response(request_id));
@@ -948,6 +966,67 @@ mod tests {
         // Transcript lines are not requests and pass through to the reader.
         let assistant = json!({"type": "assistant", "message": {"content": []}});
         assert_eq!(responder.respond(&assistant).await, None);
+    }
+
+    /// The reported failure: Stop killed Claude Code mid-turn, so it never
+    /// closed the turn in its saved session.
+    #[tokio::test]
+    async fn a_stop_interrupts_claude_code_and_lets_it_close() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("closed");
+        let config = crate::config::ExternalAgentConfig {
+            mode: crate::config::ExternalAgentMode::Headless,
+            command: crate::tools::external_agent::fixture_binary()
+                .to_string_lossy()
+                .into_owned(),
+            args: vec![
+                "claude_interrupt".into(),
+                marker.to_string_lossy().into_owned(),
+            ],
+            allow_mcp: false,
+            model: None,
+            workspace: crate::config::ExternalWorkspace::Current,
+            timeout_secs: 30,
+            idle_timeout_secs: None,
+        };
+        let (cards, _rx) = unbounded_channel();
+        let mut responder = ClaudePermissions {
+            host: None,
+            root: temp.path().to_path_buf(),
+            cards,
+            approved: Arc::new(Mutex::new(Vec::new())),
+        };
+        let cancel = crate::cancel::CancelToken::new();
+        let stopper = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            stopper.cancel();
+        });
+        let mut sink = |_event| {};
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            run_headless_command_streaming(
+                temp.path(),
+                &config,
+                "long task",
+                Some(&cancel),
+                &mut sink,
+                Some(&mut responder),
+                None,
+            ),
+        )
+        .await
+        .expect("a stop does not hang")
+        .expect_err("a stopped turn is not a completed one");
+
+        assert!(
+            matches!(error, crate::error::HarnessError::Cancelled),
+            "{error:?}"
+        );
+        assert!(
+            marker.exists(),
+            "Claude Code got the interrupt, its last request was denied, and it exited on stdin EOF"
+        );
     }
 
     fn provider(permission_mode: ClaudeCodePermissionMode) -> ClaudeCodeProvider {
