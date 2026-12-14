@@ -430,6 +430,33 @@ impl CodexAppServerProvider {
             on_event,
         )
         .await?;
+        // Zest's own guess comes from files on disk, once. Codex knows whether
+        // it can make a request, so ask it before the turn starts, rather than
+        // let the model call fail at the far end. An older Codex without
+        // `account/read` goes on as before.
+        let account = rpc_request(
+            &mut process,
+            &mut request_id,
+            "account/read",
+            json!({}),
+            self.startup_timeout(),
+            req.cancel.as_ref(),
+            req.interaction.clone(),
+            state,
+            on_event,
+        )
+        .await;
+        match account {
+            Ok(account) if is_signed_out(&account) => {
+                let _ = process.kill().await;
+                return Err(super::cli_failure(
+                    "codex_not_signed_in",
+                    "Codex is not signed in. Run `codex login`, then send your message again.",
+                ));
+            }
+            Err(HarnessError::Cancelled) => return Err(HarnessError::Cancelled),
+            _ => {}
+        }
         Ok((process, request_id))
     }
 
@@ -1958,6 +1985,17 @@ fn is_response_for(message: &Value, id: u64) -> bool {
     message.get("id").and_then(Value::as_u64) == Some(id)
 }
 
+/// Whether `account/read` says Codex has no account to make a request with.
+///
+/// 0.172 answers `{account: null | {type, …}, userId, requiresOpenaiAuth}`.
+/// Only those two fields are read; the email and user id in it are not kept.
+/// A model provider that needs no OpenAI sign-in reports
+/// `requiresOpenaiAuth: false` with no account, which is not signed out.
+fn is_signed_out(account: &Value) -> bool {
+    account.get("account").is_some_and(Value::is_null)
+        && account.get("requiresOpenaiAuth").and_then(Value::as_bool) == Some(true)
+}
+
 /// Codex's JSON-RPC error answer to `method`, in its own words.
 ///
 /// Codex answers a method, field or value it does not know with -32600
@@ -2132,6 +2170,71 @@ mod tests {
                 "You've hit your usage limit."
             )
         ));
+    }
+
+    /// `account/read` answers in the shape a live `codex app-server` 0.172
+    /// gives (`GetAccountResponse`); the personal fields are placeholders.
+    #[test]
+    fn only_a_missing_account_that_openai_requires_is_signed_out() {
+        assert!(is_signed_out(&json!({
+            "account": null, "userId": null, "requiresOpenaiAuth": true
+        })));
+        assert!(!is_signed_out(&json!({
+            "account": {"type": "chatgpt", "email": "user@example.com", "planType": "plus", "workspaceName": null},
+            "userId": "user-1",
+            "requiresOpenaiAuth": true
+        })));
+        assert!(!is_signed_out(&json!({
+            "account": {"type": "apiKey"}, "userId": null, "requiresOpenaiAuth": true
+        })));
+        // A local model provider needs no OpenAI account.
+        assert!(!is_signed_out(&json!({
+            "account": null, "userId": null, "requiresOpenaiAuth": false
+        })));
+        // A shape this version does not know is not read as signed out.
+        assert!(!is_signed_out(&json!({})));
+    }
+
+    /// Starts a real app-server and runs only `initialize` and `account/read`:
+    /// no thread, no model call, no quota. Checks that a signed-in Codex gets
+    /// past the sign-in check, and that the check speaks the CLI's protocol.
+    #[tokio::test]
+    #[ignore = "live Codex CLI; requires `codex login`"]
+    async fn live_a_signed_in_codex_passes_the_sign_in_check() {
+        let root = tempfile::tempdir().unwrap();
+        let provider = CodexAppServerProvider::new(
+            "codex",
+            root.path(),
+            "codex",
+            "gpt-5.6-sol",
+            Vec::new(),
+            Vec::new(),
+            false,
+            120,
+        )
+        .unwrap();
+        let request = TurnRequest {
+            model: "gpt-5.6-sol".into(),
+            system: None,
+            messages: vec![Message::user_text("unused")],
+            tools: Vec::new(),
+            allow_tool_use: false,
+            max_tokens: 16,
+            effort: None,
+            thinking: false,
+            provider_session: None,
+            interaction: None,
+            cancel: None,
+        };
+        let (mut process, request_id) = provider
+            .spawn_initialized(&request, &mut StreamState::default(), &mut |_| {})
+            .await
+            .expect("a signed-in Codex starts");
+        assert_eq!(
+            request_id, 3,
+            "initialize and account/read were both answered"
+        );
+        let _ = process.kill().await;
     }
 
     /// Codex's JSON-RPC errors were shown as "Try again." Its answer to an
@@ -3260,7 +3363,8 @@ mod tests {
             .as_mut()
             .expect("the app-server is kept for the next turn");
         assert!(kept.process.is_running());
-        assert_eq!(kept.request_id, 5, "the interrupt used its own request id");
+        // initialize, account/read, thread/start, turn/start, turn/interrupt.
+        assert_eq!(kept.request_id, 6, "the interrupt used its own request id");
     }
 
     #[tokio::test]

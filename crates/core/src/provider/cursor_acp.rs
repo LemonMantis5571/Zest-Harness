@@ -295,7 +295,7 @@ impl CursorAcpProvider {
             }
             _ => false,
         };
-        let initialized = if previous_session.is_none() {
+        if previous_session.is_none() {
             rpc_request(
                 &mut process,
                 &mut next_id,
@@ -309,16 +309,8 @@ impl CursorAcpProvider {
             .await
             .map_err(|error| {
                 super::cli_startup_error("Cursor", self.timeout_for("initialize"), error)
-            })?
-        } else {
-            Value::Null
-        };
-
-        // A CLI that has never been signed in answers session/new with
-        // "Authentication required", which is a sign-in problem rather than a
-        // protocol one. Say so with the command that fixes it.
-        let needs_login = matches!(self.auth, AuthStatus::NotLoggedIn { .. })
-            && initialized.get("authMethods").is_some();
+            })?;
+        }
 
         let session = if reused_session {
             state.mark("session_reused");
@@ -334,17 +326,7 @@ impl CursorAcpProvider {
                 &mut state,
                 on_event,
             )
-            .await
-            .map_err(|error| {
-                if needs_login {
-                    super::cli_failure(
-                        "cursor_not_signed_in",
-                        "Cursor is not signed in. Run `cursor-agent login`, then send your message again.",
-                    )
-                } else {
-                    error
-                }
-            })?
+            .await?
         };
 
         let session_id = session
@@ -1174,6 +1156,19 @@ fn protocol_error(method: &str, error: &Value) -> HarnessError {
         .or_else(|| error.get("message"))
         .and_then(Value::as_str)
         .unwrap_or("unknown error");
+    // ACP's -32000 is "authentication required". Whatever Zest read from
+    // Cursor's files when it started, the CLI's answer is what is true now, on
+    // any request: a session that expired mid-chat fails `session/prompt`.
+    if error.get("code").and_then(Value::as_i64) == Some(-32000)
+        || message
+            .to_ascii_lowercase()
+            .contains("authentication required")
+    {
+        return super::cli_failure(
+            "cursor_not_signed_in",
+            "Cursor is not signed in. Run `cursor-agent login`, then send your message again.",
+        );
+    }
     super::cli_failure(
         "cursor_rejected",
         &format!("Cursor rejected `{method}`: {message}"),
@@ -1977,17 +1972,41 @@ mod tests {
     fn a_rejection_reaches_the_chat_in_cursor_s_words() {
         let error = protocol_error(
             "session/new",
-            &json!({"code": -32000, "message": "Internal error", "data": {"message": "Authentication required"}}),
+            &json!({"code": -32602, "message": "Invalid params", "data": {"message": "cwd must be absolute"}}),
         );
         assert_eq!(
             error.turn_message(),
-            "Cursor rejected `session/new`: Authentication required"
+            "Cursor rejected `session/new`: cwd must be absolute"
         );
-        let empty = super::super::cli_failure(
-            "cursor_not_signed_in",
-            "Cursor is not signed in. Run `cursor-agent login`, then send your message again.",
-        );
-        assert!(empty.turn_message().contains("cursor-agent login"));
+    }
+
+    /// The reported failure: the sign-in hint fired only when Zest's snapshot
+    /// of Cursor's files, taken at start-up, said signed out, and only on
+    /// `session/new`. A sign-in that expired later read "Cursor rejected …".
+    #[test]
+    fn auth_required_means_sign_in_whatever_the_snapshot_said() {
+        let signed_out =
+            "Cursor is not signed in. Run `cursor-agent login`, then send your message again.";
+        for (method, error) in [
+            (
+                "session/new",
+                json!({"code": -32000, "message": "Internal error", "data": {"message": "Authentication required"}}),
+            ),
+            (
+                "session/prompt",
+                json!({"code": -32000, "message": "Authentication required"}),
+            ),
+            (
+                "session/load",
+                json!({"code": -32603, "message": "Internal error", "data": {"message": "authentication required: token expired"}}),
+            ),
+        ] {
+            assert_eq!(
+                protocol_error(method, &error).turn_message(),
+                signed_out,
+                "{method}: {error}"
+            );
+        }
     }
 
     #[tokio::test]
