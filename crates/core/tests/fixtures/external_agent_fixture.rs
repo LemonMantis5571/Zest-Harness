@@ -258,6 +258,74 @@ fn claude_interrupt(marker: &str) {
     std::fs::write(marker, "closed").expect("write marker");
 }
 
+/// The number after `"id":` in a JSON-RPC line.
+fn request_id(line: &str) -> u64 {
+    let start = line.find("\"id\":").expect("request has an id") + 5;
+    line[start..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .expect("numeric id")
+}
+
+/// A Codex app-server through one turn that the user stops. Started as
+/// `<fixture> app-server --listen stdio://`, like the real CLI.
+fn codex_app_server() {
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let initialize = receive(&mut reader);
+    assert!(initialize.contains("\"initialize\""), "{initialize}");
+    send(&format!(
+        r#"{{"id":{},"result":{{"userAgent":"fixture/0.172.0"}}}}"#,
+        request_id(&initialize)
+    ));
+    assert!(receive(&mut reader).contains("\"initialized\""));
+    let thread = receive(&mut reader);
+    assert!(thread.contains("\"thread/start\""), "{thread}");
+    send(&format!(
+        r#"{{"id":{},"result":{{"thread":{{"id":"t-main"}}}}}}"#,
+        request_id(&thread)
+    ));
+    let turn = receive(&mut reader);
+    assert!(turn.contains("\"turn/start\""), "{turn}");
+    send(&format!(
+        r#"{{"id":{},"result":{{"turn":{{"id":"turn-1"}}}}}}"#,
+        request_id(&turn)
+    ));
+    send(r#"{"method":"item/agentMessage/delta","params":{"threadId":"t-main","turnId":"turn-1","itemId":"m1","delta":"working"}}"#);
+
+    // The user pressed Stop.
+    let interrupt = receive(&mut reader);
+    assert!(
+        interrupt.contains("\"turn/interrupt\"") && interrupt.contains("\"turnId\":\"turn-1\""),
+        "{interrupt}"
+    );
+    // Another thread ending is not this turn ending.
+    send(r#"{"method":"turn/completed","params":{"threadId":"t-other","turn":{"id":"x","status":"completed"}}}"#);
+    // An approval mid-stop must be declined, not shown.
+    send(r#"{"id":99,"method":"item/commandExecution/requestApproval","params":{"command":"rm -rf build","cwd":"."}}"#);
+    let reply = receive(&mut reader);
+    assert!(reply.contains("\"id\":99") && reply.contains("decline"), "{reply}");
+    send(&format!(r#"{{"id":{},"result":{{}}}}"#, request_id(&interrupt)));
+    send(r#"{"method":"turn/completed","params":{"threadId":"t-main","turn":{"id":"turn-1","status":"interrupted"}}}"#);
+
+    // Stay up until Zest lets go, as a kept process does.
+    let mut rest = String::new();
+    while reader.read_line(&mut rest).unwrap_or(0) > 0 {
+        rest.clear();
+    }
+}
+
+/// A Codex app-server that never answers `turn/interrupt`.
+fn codex_ignores_interrupt() {
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let interrupt = receive(&mut reader);
+    assert!(interrupt.contains("\"turn/interrupt\""), "{interrupt}");
+    std::thread::sleep(std::time::Duration::from_secs(300));
+}
+
 fn main() {
     let mut args = env::args();
     match args.nth(1).as_deref() {
@@ -270,6 +338,8 @@ fn main() {
         Some("stream_json_input") => stream_json_input(),
         Some("ask_then_result") => ask_then_result(),
         Some("acp") => acp(),
+        Some("app-server") => codex_app_server(),
+        Some("codex_ignores_interrupt") => codex_ignores_interrupt(),
         Some("claude_interrupt") => claude_interrupt(&args.next().expect("marker file")),
         Some("delegation") => delegation(&args.next().unwrap_or_default()),
         Some("delegation_hang") => delegation_hang(),

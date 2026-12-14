@@ -162,6 +162,12 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   (`APP_SERVER_ARGS`, no `--listen`) (`initialize`, `thread/start|resume|fork`, `turn/start`), keeping a
   warm app-server connection across turns and discarding/respawning on cancel or
   transport EOF. Zest supplies project guidance via `developerInstructions`
+  warm app-server connection across turns and respawning after transport EOF.
+  A Stop sends `turn/interrupt` (`interrupt_turn`) and waits up to 10 s
+  (`INTERRUPT_GRACE`) for that turn's `turn/completed`. Meanwhile every
+  request is answered as if nobody is there, so approvals are declined without
+  a card. If the turn ends in time, the process is kept warm; otherwise it is
+  killed. Zest supplies project guidance via `developerInstructions`
   (using `PROVIDER_OWNED_PARENT_SYSTEM`, never Claude Code wording) instead of
   overwriting Codex's native cached `baseInstructions`, and `JsonlProcess`
   drains child `stderr` to EOF while keeping only its last 64 KiB, so chatty

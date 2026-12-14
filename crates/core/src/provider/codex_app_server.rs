@@ -40,6 +40,9 @@ use crate::tools::sensitive::write_risk;
 /// did not know would stop every turn while model discovery, started without
 /// it, still worked.
 pub(super) const APP_SERVER_ARGS: &[&str] = &["app-server"];
+/// How long a stopped turn gets to end after `turn/interrupt` before its
+/// process is killed.
+const INTERRUPT_GRACE: Duration = Duration::from_secs(10);
 /// `thread/start.sandbox` is the CLI kebab-case enum.
 const THREAD_SANDBOX_WRITE: &str = "workspace-write";
 const THREAD_SANDBOX_READ_ONLY: &str = "read-only";
@@ -608,6 +611,9 @@ impl CodexAppServerProvider {
         .await?;
         let mut turn_id = parse_turn_id(&turn_response);
         state.scope.turn_id = turn_id.clone();
+        // Set when a Stop ended the turn the way Codex expects, so the process
+        // and its thread can be kept.
+        let mut stopped_cleanly = false;
 
         let outcome: Result<()> = async {
             loop {
@@ -616,15 +622,15 @@ impl CodexAppServerProvider {
                     Ok(None) => return Err(process.exited_error().await),
                     Err(HarnessError::Cancelled) => {
                         if let Some(turn_id) = turn_id.as_deref() {
-                            let _ = process
-                                .send(&json!({
-                                    "id": request_id,
-                                    "method": "turn/interrupt",
-                                    "params": {"threadId": thread_id, "turnId": turn_id}
-                                }))
-                                .await;
+                            stopped_cleanly = interrupt_turn(
+                                &mut process,
+                                &mut request_id,
+                                &thread_id,
+                                turn_id,
+                                INTERRUPT_GRACE,
+                            )
+                            .await;
                         }
-                        let _ = process.kill().await;
                         return Err(HarnessError::Cancelled);
                     }
                     Err(error) => return Err(error),
@@ -668,7 +674,12 @@ impl CodexAppServerProvider {
             )
             .await;
         }
-        outcome?;
+        if let Err(error) = outcome {
+            if stopped_cleanly {
+                self.keep_warm(process, request_id).await;
+            }
+            return Err(error);
+        }
 
         if state.text.trim().is_empty() {
             return Err(super::cli_failure(
@@ -686,6 +697,13 @@ impl CodexAppServerProvider {
             provider_session: Some(ProviderSessionRef::CodexAppServer { thread_id }),
         };
         let _ = turn_id;
+        self.keep_warm(process, request_id).await;
+        Ok(completion)
+    }
+
+    /// Keep a live process for the next turn, unless another turn already
+    /// left one.
+    async fn keep_warm(&self, mut process: JsonlProcess, request_id: u64) {
         if process.is_running() {
             let mut slot = self.connection.lock().await;
             if slot.is_none() {
@@ -693,14 +711,10 @@ impl CodexAppServerProvider {
                     process,
                     request_id,
                 });
-            } else {
-                drop(slot);
-                let _ = process.kill().await;
+                return;
             }
-        } else {
-            let _ = process.kill().await;
         }
-        Ok(completion)
+        let _ = process.kill().await;
     }
 }
 
@@ -865,6 +879,76 @@ fn subagent_may_show(method: &str) -> bool {
             | "item/commandExecution/outputDelta"
             | "item/fileChange/outputDelta"
     )
+}
+
+/// Ask Codex to stop a turn and wait up to `grace` for it to end.
+///
+/// A Stop used to kill the app-server outright: the warm process went with
+/// it, and Codex never recorded the turn as interrupted. `true` when this
+/// turn's `turn/completed` arrived in time, so the process can be kept.
+/// Requests that arrive meanwhile are answered as if nobody is there, which
+/// declines every approval; the user has already said stop.
+async fn interrupt_turn(
+    process: &mut JsonlProcess,
+    request_id: &mut u64,
+    thread_id: &str,
+    turn_id: &str,
+    grace: Duration,
+) -> bool {
+    let id = *request_id;
+    *request_id = (*request_id).saturating_add(1);
+    let interrupt = json!({
+        "id": id,
+        "method": "turn/interrupt",
+        "params": {"threadId": thread_id, "turnId": turn_id}
+    });
+    if process.send(&interrupt).await.is_err() {
+        return false;
+    }
+    let wind_down = async {
+        loop {
+            let Ok(Some(message)) = process.next(grace, None).await else {
+                return false;
+            };
+            if is_response_for(&message, id) {
+                if message.get("error").is_some() {
+                    return false;
+                }
+                continue;
+            }
+            let Some(method) = message.get("method").and_then(Value::as_str) else {
+                continue;
+            };
+            let params = message.get("params").cloned().unwrap_or(Value::Null);
+            if let Some(request) = message.get("id") {
+                let result = server_request_result(
+                    method,
+                    Some(&params),
+                    &mut StreamState::default(),
+                    None,
+                    &mut |_| {},
+                )
+                .await;
+                if process
+                    .send(&json!({"id": request, "result": result}))
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+                continue;
+            }
+            let ended = method == "turn/completed"
+                && params.get("threadId").and_then(Value::as_str) == Some(thread_id)
+                && params.pointer("/turn/id").and_then(Value::as_str) == Some(turn_id);
+            if ended {
+                return true;
+            }
+        }
+    };
+    tokio::time::timeout(grace, wind_down)
+        .await
+        .unwrap_or(false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3016,5 +3100,85 @@ mod tests {
         );
         assert_eq!(params["developerInstructions"], "Follow local AGENTS.md.");
         assert!(params.get("baseInstructions").is_none());
+    }
+
+    fn fixture_provider(root: &std::path::Path) -> CodexAppServerProvider {
+        let fixture = crate::tools::external_agent::fixture_binary();
+        CodexAppServerProvider::new(
+            "codex",
+            root,
+            fixture.to_string_lossy(),
+            "gpt-5.6-sol",
+            vec!["gpt-5.6-sol".into()],
+            Vec::new(),
+            false,
+            60,
+        )
+        .unwrap()
+    }
+
+    /// The reported failure: Stop killed the app-server, so the warm process
+    /// was lost and Codex never recorded the turn as interrupted.
+    #[tokio::test]
+    async fn a_stopped_turn_is_interrupted_and_the_process_is_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let provider = fixture_provider(temp.path());
+        let cancel = crate::cancel::CancelToken::new();
+        let req = TurnRequest {
+            model: "gpt-5.6-sol".into(),
+            system: None,
+            messages: vec![crate::anthropic::types::Message::user_text("long task")],
+            tools: Vec::new(),
+            allow_tool_use: false,
+            max_tokens: 64,
+            effort: None,
+            thinking: false,
+            provider_session: None,
+            interaction: None,
+            cancel: Some(cancel.clone()),
+        };
+        let mut text = String::new();
+        let error = tokio::time::timeout(
+            Duration::from_secs(60),
+            provider.run_turn(&req, &mut |event| {
+                if let StreamEvent::Text(delta) = event {
+                    text.push_str(delta);
+                    cancel.cancel();
+                }
+            }),
+        )
+        .await
+        .expect("a stop does not hang")
+        .expect_err("a stopped turn is not a completed one");
+
+        assert!(matches!(error, HarnessError::Cancelled), "{error:?}");
+        assert_eq!(text, "working");
+        let mut slot = provider.connection.lock().await;
+        let kept = slot
+            .as_mut()
+            .expect("the app-server is kept for the next turn");
+        assert!(kept.process.is_running());
+        assert_eq!(kept.request_id, 5, "the interrupt used its own request id");
+    }
+
+    #[tokio::test]
+    async fn an_app_server_that_ignores_the_interrupt_is_given_up_on() {
+        let fixture = crate::tools::external_agent::fixture_binary();
+        let mut command = tokio::process::Command::new(fixture);
+        command.arg("codex_ignores_interrupt");
+        let mut process = JsonlProcess::spawn_command(command, "fixture")
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let kept = interrupt_turn(
+            &mut process,
+            &mut 7,
+            "t-main",
+            "turn-1",
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(!kept, "no turn/completed means the process is not kept");
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }
