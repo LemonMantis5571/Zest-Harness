@@ -230,6 +230,11 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
    `JsonlProcess::next` skips stdout lines that are not JSON objects (a shim's
    warning, a blank line). It fails only after 100 such lines in a row
    (`MAX_STRAY_LINES`), and the error quotes the last one.
+   `JsonlProcess::next_line` keeps the start of an unfinished line in the
+   process (`partial`, filled through `fill_buf`). A read that times out or is
+   cancelled loses no bytes, and the next read carries on from the same place.
+   A line still growing past 64 MiB (`MAX_LINE_BYTES`) is a `line_too_long`
+   error. A last line with no newline is still read.
 5. Cursor timing: `ZEST_ACP_TIMING_FILE` makes `AcpTiming` append one JSON row
    per turn (no prompts or output); summarize with
    `node scripts/acp-timing-report.mjs <file>`. See

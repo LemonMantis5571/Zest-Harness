@@ -47,6 +47,10 @@ pub(crate) fn is_process_exit(error: &HarnessError) -> bool {
 /// it gives up on the stream.
 const MAX_STRAY_LINES: usize = 100;
 
+/// The longest stdout line Zest holds. A line still growing past this is not a
+/// message, and holding it would grow memory without bound.
+const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
+
 pub struct JsonlProcess {
     child: Child,
     /// The command as configured, used to name the program in errors.
@@ -68,6 +72,12 @@ pub struct JsonlProcess {
     stderr: Arc<Mutex<Vec<u8>>>,
     /// Drains stderr to EOF so a chatty CLI never blocks on a full pipe.
     stderr_reader: Option<JoinHandle<()>>,
+    /// The start of a line whose newline has not arrived. It lives here, not
+    /// in the read, so a read that times out or is cancelled loses nothing and
+    /// the next read carries on from the same byte.
+    partial: Vec<u8>,
+    /// [`MAX_LINE_BYTES`], lowered only by tests.
+    line_limit: usize,
 }
 
 impl JsonlProcess {
@@ -139,6 +149,8 @@ impl JsonlProcess {
             stdout: BufReader::new(stdout),
             stderr: tail,
             stderr_reader: Some(stderr_reader),
+            partial: Vec::new(),
+            line_limit: MAX_LINE_BYTES,
         })
     }
 
@@ -211,19 +223,17 @@ impl JsonlProcess {
         timeout_duration: Duration,
         cancel: Option<&CancelToken>,
     ) -> Result<Option<String>> {
-        let mut line = String::new();
-        let read = self.stdout.read_line(&mut line);
-        let result = tokio::select! {
+        let read = read_line_into(&mut self.stdout, &mut self.partial, self.line_limit);
+        let line = tokio::select! {
             result = timeout(timeout_duration, read) => result
-                .map_err(|_| HarnessError::StreamIdleTimeout)?,
+                .map_err(|_| HarnessError::StreamIdleTimeout)??,
             _ = wait_cancel(cancel) => return Err(HarnessError::Cancelled),
         };
-        let count = result
-            .map_err(|error| HarnessError::Other(format!("provider stdout failed: {error}")))?;
-        if count == 0 {
-            return Ok(None);
-        }
-        Ok(Some(line.trim_end_matches(&['\r', '\n'][..]).to_string()))
+        Ok(line.map(|bytes| {
+            String::from_utf8_lossy(&bytes)
+                .trim_end_matches(&['\r', '\n'][..])
+                .to_string()
+        }))
     }
 
     /// All the stderr Zest kept, once the CLI has closed it.
@@ -320,6 +330,52 @@ fn clip(text: &str, limit: usize) -> String {
     }
     let clipped: String = text.chars().take(limit.saturating_sub(1)).collect();
     format!("{clipped}\u{2026}")
+}
+
+/// Read up to and including a newline, keeping what arrives in `partial`.
+///
+/// Safe to drop at any await: `fill_buf` consumes nothing until `consume`,
+/// and the bytes it returns move into `partial` with no await in between.
+/// `read_line` kept them in the future instead, so a timeout or a cancel
+/// threw away the start of a line and the next read began in its middle.
+async fn read_line_into(
+    stdout: &mut BufReader<ChildStdout>,
+    partial: &mut Vec<u8>,
+    limit: usize,
+) -> Result<Option<Vec<u8>>> {
+    loop {
+        let available = stdout
+            .fill_buf()
+            .await
+            .map_err(|error| HarnessError::Other(format!("provider stdout failed: {error}")))?;
+        if available.is_empty() {
+            // End of output: a last line without a newline is still a line.
+            return Ok((!partial.is_empty()).then(|| std::mem::take(partial)));
+        }
+        let (take, complete) = match available.iter().position(|byte| *byte == b'\n') {
+            Some(newline) => (newline + 1, true),
+            None => (available.len(), false),
+        };
+        if partial.len() + take > limit {
+            partial.clear();
+            return Err(HarnessError::Stream {
+                kind: "line_too_long".into(),
+                message: format!(
+                    "a stdout line passed {} without ending, so Zest stopped reading",
+                    if limit >= 1024 * 1024 {
+                        format!("{} MiB", limit / (1024 * 1024))
+                    } else {
+                        format!("{limit} bytes")
+                    }
+                ),
+            });
+        }
+        partial.extend_from_slice(&available[..take]);
+        stdout.consume(take);
+        if complete {
+            return Ok(Some(std::mem::take(partial)));
+        }
+    }
 }
 
 impl Drop for JsonlProcess {
@@ -667,5 +723,89 @@ mod tests {
         let reason = stderr_reason(&format!("Error: {}", "y".repeat(2_000))).unwrap();
         assert_eq!(reason.chars().count(), MAX_REASON_CHARS);
         assert!(reason.ends_with('…'));
+    }
+
+    /// A process running `powershell` on Windows and `sh` elsewhere.
+    async fn script_process(windows: &str, posix: &str) -> JsonlProcess {
+        let command = if cfg!(windows) {
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-Command", windows]);
+            cmd
+        } else {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", posix]);
+            cmd
+        };
+        JsonlProcess::spawn_command(command, "partial-line-test")
+            .await
+            .unwrap()
+    }
+
+    /// The reported failure: a read that timed out (or was cancelled) dropped
+    /// the start of a line, and the next read began in its middle. No process
+    /// could be kept after a timeout because of it.
+    #[tokio::test]
+    async fn a_line_split_across_a_timeout_arrives_whole() {
+        let mut proc = script_process(
+            "[Console]::Out.Write('{\"id\":'); [Console]::Out.Flush(); Start-Sleep -Seconds 2; [Console]::Out.WriteLine('7}')",
+            "printf '{\"id\":'; sleep 2; printf '7}\\n'",
+        )
+        .await;
+        let started = std::time::Instant::now();
+        let mut timed_out_mid_line = false;
+        let message = loop {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "no line arrived"
+            );
+            match proc.next(Duration::from_millis(250), None).await {
+                Err(HarnessError::StreamIdleTimeout) => {
+                    timed_out_mid_line |= !proc.partial.is_empty();
+                }
+                Ok(Some(message)) => break message,
+                other => panic!("unexpected read: {other:?}"),
+            }
+        };
+        assert!(
+            timed_out_mid_line,
+            "a read timed out after the first half arrived"
+        );
+        assert_eq!(message, serde_json::json!({"id": 7}));
+    }
+
+    #[tokio::test]
+    async fn a_line_that_never_ends_is_cut_off_at_the_limit() {
+        let mut proc = script_process(
+            "[Console]::Out.Write(('x' * 5000)); [Console]::Out.Flush(); Start-Sleep -Seconds 30",
+            "head -c 5000 /dev/zero | tr '\\0' 'x'; sleep 30",
+        )
+        .await;
+        proc.line_limit = 4096;
+        let error = proc
+            .next_line(Duration::from_secs(60), None)
+            .await
+            .expect_err("a line past the limit is an error");
+        assert!(
+            error
+                .to_string()
+                .contains("a stdout line passed 4096 bytes without ending"),
+            "{error}"
+        );
+        assert!(proc.partial.is_empty(), "the oversized line is not kept");
+    }
+
+    #[tokio::test]
+    async fn a_last_line_without_a_newline_is_still_read() {
+        let mut proc = script_process(
+            "[Console]::Out.Write('{\"done\":true}')",
+            "printf '{\"done\":true}'",
+        )
+        .await;
+        let message = proc.next(Duration::from_secs(60), None).await.unwrap();
+        assert_eq!(message, Some(serde_json::json!({"done": true})));
+        assert_eq!(
+            proc.next(Duration::from_secs(60), None).await.unwrap(),
+            None
+        );
     }
 }
