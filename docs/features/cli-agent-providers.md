@@ -136,6 +136,13 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   ends the round, so the questions after it get no answer. A question marked
   `isSecret` is never put on a card, because the answer would stay in the
   chat transcript: it gets no answer and a failed row instead.
+- A Stop on a Claude Code turn sends the `interrupt` control request
+  (`ControlResponder::interrupt`, `stop_gracefully` in `external_agent.rs`).
+  The runner then waits up to 10 s (`STOP_GRACE`) for the CLI's `result`,
+  denying any tool request meanwhile with "The user stopped the turn."
+  (`answer_unattended`). Then it closes stdin and gives the CLI 5 s to exit
+  before killing it. A CLI that does not answer the interrupt is killed after
+  the 10 s.
 - Claude permission requests (`can_use_tool`) become Zest approval cards; every
   path that cannot reach a human answers deny. A file the user allows on a card
   is remembered for the turn, so the secret guard does not ask about it again.

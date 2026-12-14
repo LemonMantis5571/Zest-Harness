@@ -267,6 +267,16 @@ pub(crate) fn unhandled_request_response(message: &Value) -> Option<Value> {
     }))
 }
 
+/// Asks the CLI to end the turn in progress: the `interrupt` control request
+/// the Agent SDK sends for its own `interrupt()`.
+pub(crate) fn interrupt_request(request_id: &str) -> Value {
+    json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": { "subtype": "interrupt" },
+    })
+}
+
 /// The decision, in the shape the CLI's schema accepts.
 ///
 /// `message` is mandatory on a deny — the CLI rejects a `deny` without one — and

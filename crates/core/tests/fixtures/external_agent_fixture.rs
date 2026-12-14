@@ -226,6 +226,38 @@ fn acp() {
     send(r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#);
 }
 
+/// Claude Code stopped mid-turn: it waits for the `interrupt` control
+/// request, asks one last permission (which must be denied), ends the turn
+/// with a `result`, and exits on stdin EOF, leaving `marker` as proof that
+/// it was closed rather than killed.
+fn claude_interrupt(marker: &str) {
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let prompt = receive(&mut reader);
+    assert!(prompt.contains("\"type\":\"user\""), "{prompt}");
+    send(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"working"}}}"#);
+
+    let interrupt = receive(&mut reader);
+    assert!(
+        interrupt.contains("\"control_request\"") && interrupt.contains("\"interrupt\""),
+        "{interrupt}"
+    );
+    send(r#"{"type":"control_request","request_id":"tool-9","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm -rf build"}}}"#);
+    let reply = receive(&mut reader);
+    assert!(
+        reply.contains("\"tool-9\"") && reply.contains("\"deny\""),
+        "{reply}"
+    );
+    send(r#"{"type":"control_response","response":{"subtype":"success","request_id":"zest-interrupt"}}"#);
+    send(r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":[]}"#);
+
+    let mut rest = String::new();
+    while reader.read_line(&mut rest).unwrap_or(0) > 0 {
+        rest.clear();
+    }
+    std::fs::write(marker, "closed").expect("write marker");
+}
+
 fn main() {
     let mut args = env::args();
     match args.nth(1).as_deref() {
@@ -238,6 +270,7 @@ fn main() {
         Some("stream_json_input") => stream_json_input(),
         Some("ask_then_result") => ask_then_result(),
         Some("acp") => acp(),
+        Some("claude_interrupt") => claude_interrupt(&args.next().expect("marker file")),
         Some("delegation") => delegation(&args.next().unwrap_or_default()),
         Some("delegation_hang") => delegation_hang(),
         Some("delegation_bad_reviewer") => {
