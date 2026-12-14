@@ -103,6 +103,13 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   also use bounded version resources, requiring ProductName `Claude Code` and a
   valid fixed file-version record. Custom commands and explicit paths remain
   unknown. Unit fixtures can still `seed` a version to exercise the warning contract.
+- A Claude Code error `result` with no `result` text is reported by its
+  `errors` list (joined with "; "), or else by its `subtype`
+  (`error_max_turns`: "it reached its turn limit"; `error_during_execution`;
+  `error_max_budget_usd`; any other subtype named in brackets)
+  (`error_result_reason` in `claude_stream.rs`). A `--resume` of a session the
+  CLI no longer has arrives this way, as "No conversation found with session
+  ID: …".
 - Claude permission requests (`can_use_tool`) become Zest approval cards; every
   path that cannot reach a human answers deny. A file the user allows on a card
   is remembered for the turn, so the secret guard does not ask about it again.
