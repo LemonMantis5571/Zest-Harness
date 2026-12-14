@@ -241,7 +241,11 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   fast variants. Composer and Gemini fallback choices have no invented effort
   control.
 - Cursor reuses one warm process per provider while the wire model is unchanged;
-  cancel or error discards it. Side conversations get a separate `Ask`-mode
+  an error discards it. A Stop sends `session/cancel` (`cancel_prompt`) and
+  waits up to 10 s (`CANCEL_GRACE`) for the prompt's own response,
+  answering a permission request meanwhile with `cancelled`. If the prompt
+  ends in time, the process and its session are kept; otherwise they are
+  dropped. Side conversations get a separate `Ask`-mode
   instance so they do not evict the parent session.
 - A CLI that stops mid-turn is named with its cause. When Codex's or Cursor's
   stdout ends before the protocol finished, `JsonlProcess::exited_error` waits
