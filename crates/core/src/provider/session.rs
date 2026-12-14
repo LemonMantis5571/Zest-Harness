@@ -4,7 +4,9 @@
 //! It owns only process lifetime, bounded stderr, line framing, timeout, and
 //! cancellation. Provider adapters remain responsible for protocol semantics.
 
+use std::path::Path;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -14,12 +16,37 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::cancel::{wait_cancel, CancelToken};
-use crate::error::{HarnessError, Result};
+use crate::error::{HarnessError, Result, PROVIDER_MESSAGE_PREFIX};
 
+/// Stderr kept per process. The *last* bytes, because a CLI that fails writes
+/// its reason at the end, after whatever start-up logging came first.
 const MAX_STDERR_BYTES: usize = 64 * 1024;
+/// How long a CLI whose output ended gets to report its exit status, and its
+/// stderr reader to take the last line, before Zest describes it without them.
+const EXIT_GRACE: Duration = Duration::from_millis(500);
+/// Longest stderr excerpt quoted in an error.
+const MAX_REASON_CHARS: usize = 400;
+
+/// The `HarnessError::Stream` kind, after [`PROVIDER_MESSAGE_PREFIX`], of a
+/// CLI whose output ended before the protocol said it was done.
+const PROCESS_EXITED: &str = "process_exited";
+/// The kind of a CLI that could not be started at all.
+const PROCESS_NOT_STARTED: &str = "process_not_started";
+
+/// Whether `error` is a CLI that stopped mid-protocol: the process is gone, so
+/// a warm connection to it has to be replaced, not reused.
+pub(crate) fn is_process_exit(error: &HarnessError) -> bool {
+    matches!(
+        error.root(),
+        HarnessError::Stream { kind, .. }
+            if kind.strip_prefix(PROVIDER_MESSAGE_PREFIX) == Some(PROCESS_EXITED)
+    )
+}
 
 pub struct JsonlProcess {
     child: Child,
+    /// The command as configured, used to name the program in errors.
+    label: String,
     #[cfg(windows)]
     pid: Option<u32>,
     #[cfg(windows)]
@@ -33,7 +60,10 @@ pub struct JsonlProcess {
     /// turn's terminal event and only then let the CLI see EOF and exit.
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
-    stderr: Option<JoinHandle<Vec<u8>>>,
+    /// The last [`MAX_STDERR_BYTES`] of stderr, readable while the CLI runs.
+    stderr: Arc<Mutex<Vec<u8>>>,
+    /// Drains stderr to EOF so a chatty CLI never blocks on a full pipe.
+    stderr_reader: Option<JoinHandle<()>>,
 }
 
 impl JsonlProcess {
@@ -55,7 +85,7 @@ impl JsonlProcess {
         let job = None;
         let mut child = command
             .spawn()
-            .map_err(|error| HarnessError::Other(format!("could not start `{label}`: {error}")))?;
+            .map_err(|error| start_failure(label, &error))?;
         #[cfg(windows)]
         let (pid, tree_owned) = if let Some(pid) = child.id() {
             let tree_owned = job.as_ref().map(|job| job.assign(pid)).unwrap_or(false);
@@ -76,26 +106,26 @@ impl JsonlProcess {
             .stderr
             .take()
             .ok_or_else(|| HarnessError::Other("provider stderr was not piped".into()))?;
-        let stderr = tokio::spawn(async move {
+        let tail = Arc::new(Mutex::new(Vec::new()));
+        let sink = tail.clone();
+        let stderr_reader = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
-            let mut bytes = Vec::new();
             let mut chunk = [0u8; 4096];
             loop {
                 match reader.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let remaining = MAX_STDERR_BYTES.saturating_sub(bytes.len());
-                        if remaining > 0 {
-                            bytes.extend_from_slice(&chunk[..n.min(remaining)]);
+                        if let Ok(mut bytes) = sink.lock() {
+                            keep_tail(&mut bytes, &chunk[..n], MAX_STDERR_BYTES);
                         }
                     }
                 }
             }
-            bytes
         });
 
         Ok(Self {
             child,
+            label: label.to_string(),
             #[cfg(windows)]
             pid,
             #[cfg(windows)]
@@ -103,7 +133,8 @@ impl JsonlProcess {
             job,
             stdin: Some(stdin),
             stdout: BufReader::new(stdout),
-            stderr: Some(stderr),
+            stderr: tail,
+            stderr_reader: Some(stderr_reader),
         })
     }
 
@@ -168,12 +199,47 @@ impl JsonlProcess {
         Ok(Some(line.trim_end_matches(&['\r', '\n'][..]).to_string()))
     }
 
+    /// All the stderr Zest kept, once the CLI has closed it.
     pub async fn stderr_text(mut self) -> String {
-        let bytes = match self.stderr.take() {
-            Some(task) => task.await.unwrap_or_default(),
-            None => Vec::new(),
-        };
+        if let Some(reader) = self.stderr_reader.take() {
+            let _ = reader.await;
+        }
+        self.stderr_tail()
+    }
+
+    /// The stderr kept so far, without waiting for more.
+    pub fn stderr_tail(&self) -> String {
+        let bytes = self
+            .stderr
+            .lock()
+            .map(|bytes| bytes.clone())
+            .unwrap_or_default();
         String::from_utf8_lossy(&bytes).trim().to_string()
+    }
+
+    /// Why the CLI's output ended before the protocol said it was done: its
+    /// exit code and the last error it wrote to stderr, as a message the chat
+    /// can show.
+    ///
+    /// Call it where stdout reached EOF mid-turn. Without it the user read
+    /// "The provider stopped sending a reply" while the CLI had already said
+    /// what was wrong — a bad flag, a broken config, an expired login — on a
+    /// pipe nobody looked at.
+    pub async fn exited_error(&mut self) -> HarnessError {
+        let exit = match timeout(EXIT_GRACE, self.child.wait()).await {
+            Ok(Ok(status)) => Exit::Exited(status.code()),
+            _ => Exit::StillRunning,
+        };
+        // Stderr reaches EOF with the process. A grandchild that inherited it
+        // can hold it open, so the wait is bounded.
+        let drained = match self.stderr_reader.as_mut() {
+            Some(reader) => timeout(EXIT_GRACE, reader).await.is_ok(),
+            None => false,
+        };
+        if drained {
+            self.stderr_reader = None;
+        }
+        exit_failure(&self.label, exit, &self.stderr_tail())
     }
 
     pub async fn kill(&mut self) {
@@ -233,10 +299,129 @@ impl Drop for JsonlProcess {
             job.terminate();
         }
         let _ = self.child.start_kill();
-        if let Some(stderr) = self.stderr.take() {
-            stderr.abort();
+        if let Some(reader) = self.stderr_reader.take() {
+            reader.abort();
         }
     }
+}
+
+/// Append `chunk`, keeping only the last `limit` bytes.
+fn keep_tail(buffer: &mut Vec<u8>, chunk: &[u8], limit: usize) {
+    if chunk.len() >= limit {
+        buffer.clear();
+        buffer.extend_from_slice(&chunk[chunk.len() - limit..]);
+        return;
+    }
+    buffer.extend_from_slice(chunk);
+    if buffer.len() > limit {
+        let excess = buffer.len() - limit;
+        buffer.drain(..excess);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Exit {
+    /// The exit code, or `None` when a signal ended it.
+    Exited(Option<i32>),
+    /// Stdout closed but the process had not exited within [`EXIT_GRACE`].
+    StillRunning,
+}
+
+/// The program's name as a person would type it: `codex`, not
+/// `C:\Users\…\npm\codex.cmd`.
+fn program_name(label: &str) -> String {
+    Path::new(label.trim())
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| label.trim().to_string())
+}
+
+fn provider_error(kind: &str, message: String) -> HarnessError {
+    HarnessError::Stream {
+        kind: format!("{PROVIDER_MESSAGE_PREFIX}{kind}"),
+        message,
+    }
+}
+
+/// A CLI that could not be started. A missing program is the usual case, and
+/// the one with a fix the user can act on, so it says what to do.
+fn start_failure(label: &str, error: &std::io::Error) -> HarnessError {
+    let program = program_name(label);
+    let message = if error.kind() == std::io::ErrorKind::NotFound {
+        format!(
+            "`{program}` is not installed or not on PATH. Install it, or set the provider's command to its full path."
+        )
+    } else {
+        format!("Zest could not start `{program}`: {error}")
+    };
+    provider_error(PROCESS_NOT_STARTED, message)
+}
+
+fn exit_failure(label: &str, exit: Exit, stderr: &str) -> HarnessError {
+    let program = program_name(label);
+    let ended = match exit {
+        Exit::Exited(Some(code)) => format!("`{program}` exited with code {code}"),
+        Exit::Exited(None) => format!("`{program}` was stopped by a signal"),
+        Exit::StillRunning => format!("`{program}` closed its output"),
+    };
+    let message = match stderr_reason(stderr) {
+        Some(reason) => format!("{ended} before the turn finished: {reason}"),
+        None => format!("{ended} before the turn finished, without saying why."),
+    };
+    provider_error(PROCESS_EXITED, message)
+}
+
+/// The line of a CLI's stderr that says why it failed.
+///
+/// The last line that reads as an error, not merely the last line: Node ends a
+/// crash with its version banner and Rust with a backtrace hint, neither of
+/// which is the reason. A reason that ends in `:` continues on the next line,
+/// as a Rust panic does.
+fn stderr_reason(stderr: &str) -> Option<String> {
+    let clean = super::claude_cli_version::strip_ansi(stderr);
+    let lines: Vec<&str> = clean
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !is_noise(line))
+        .collect();
+    let index = lines
+        .iter()
+        .rposition(|line| reads_as_error(line))
+        .or_else(|| lines.len().checked_sub(1))?;
+    let mut reason = lines[index].to_string();
+    if reason.ends_with(':') {
+        if let Some(next) = lines.get(index + 1) {
+            reason.push(' ');
+            reason.push_str(next);
+        }
+    }
+    let reason = crate::error::extract_api_error_message(&reason).unwrap_or(reason);
+    Some(clip_chars(&reason, MAX_REASON_CHARS))
+}
+
+/// Lines that come with a failure but never explain it.
+fn is_noise(line: &str) -> bool {
+    line.starts_with("at ")
+        || line.starts_with("note: run with `RUST_BACKTRACE")
+        || line.starts_with("Node.js v")
+}
+
+fn reads_as_error(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.starts_with("error")
+        || lower.starts_with("fatal")
+        || lower.contains("error:")
+        || lower.contains(" error ")
+        || lower.contains("panicked at")
+}
+
+fn clip_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let clipped: String = text.chars().take(limit - 1).collect();
+    format!("{clipped}…")
 }
 
 #[cfg(test)]
@@ -275,5 +460,120 @@ mod tests {
         let _ = proc.wait().await;
         let captured = proc.stderr_text().await;
         assert_eq!(captured.len(), MAX_STDERR_BYTES);
+    }
+
+    /// The reported failure: a CLI that rejected its arguments exited at once,
+    /// and the chat said only that the provider stopped sending a reply. The
+    /// reason was the last thing on stderr, after more start-up noise than the
+    /// old head-only capture kept.
+    #[tokio::test]
+    async fn an_early_exit_names_the_exit_code_and_the_last_error_line() {
+        let command = if cfg!(windows) {
+            let mut cmd = Command::new("powershell");
+            cmd.args([
+                "-NoProfile",
+                "-Command",
+                "[Console]::Error.WriteLine(('x' * 131072)); [Console]::Error.WriteLine('Error: unexpected argument --listen'); [Console]::Error.WriteLine('Node.js v24.16.0'); exit 3",
+            ]);
+            cmd
+        } else {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                "head -c 131072 /dev/zero | tr '\\0' 'x' >&2; printf '\\nError: unexpected argument --listen\\nNode.js v24.16.0\\n' >&2; exit 3",
+            ]);
+            cmd
+        };
+        let mut proc = JsonlProcess::spawn_command(command, "C:/tools/codex.cmd")
+            .await
+            .unwrap();
+        let line = proc.next(Duration::from_secs(60), None).await.unwrap();
+        assert!(line.is_none(), "the fixture writes nothing on stdout");
+
+        let error = proc.exited_error().await;
+        assert!(is_process_exit(&error), "{error}");
+        let shown = error
+            .provider_user_message()
+            .expect("the reason is shown, not replaced with a generic sentence");
+        assert_eq!(
+            shown,
+            "`codex` exited with code 3 before the turn finished: Error: unexpected argument --listen"
+        );
+        assert_eq!(error.turn_message(), shown);
+    }
+
+    #[tokio::test]
+    async fn a_missing_program_says_how_to_fix_it() {
+        let command = Command::new("zest-test-no-such-cli-7f3a");
+        let error = match JsonlProcess::spawn_command(command, "zest-test-no-such-cli-7f3a").await {
+            Ok(_) => panic!("a missing program cannot start"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.turn_message(),
+            "`zest-test-no-such-cli-7f3a` is not installed or not on PATH. Install it, or set the provider's command to its full path."
+        );
+        assert!(!is_process_exit(&error));
+    }
+
+    #[test]
+    fn stderr_keeps_its_last_bytes() {
+        let mut buffer = Vec::new();
+        keep_tail(&mut buffer, b"abcdef", 4);
+        assert_eq!(buffer, b"cdef");
+        keep_tail(&mut buffer, b"gh", 4);
+        assert_eq!(buffer, b"efgh");
+        keep_tail(&mut buffer, b"i", 4);
+        assert_eq!(buffer, b"fghi");
+    }
+
+    #[test]
+    fn the_reason_is_the_last_error_line_not_the_stack_or_the_banner() {
+        let node = "starting up\n\
+            Error: Cannot find module 'undici'\n    \
+            at Module._resolveFilename (node:internal/modules/cjs/loader:1145:15)\n    \
+            at node:internal/main/run_main_module:28:49\n\n\
+            Node.js v24.16.0\n";
+        assert_eq!(
+            stderr_reason(node).as_deref(),
+            Some("Error: Cannot find module 'undici'")
+        );
+
+        let panic = "thread 'main' panicked at src/main.rs:5:5:\n\
+            config file is not valid TOML\n\
+            note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n";
+        assert_eq!(
+            stderr_reason(panic).as_deref(),
+            Some("thread 'main' panicked at src/main.rs:5:5: config file is not valid TOML")
+        );
+
+        let tracing = "\u{1b}[2m2026-12-14T10:00:00Z\u{1b}[0m \u{1b}[31mERROR\u{1b}[0m codex_core: failed to load auth\n";
+        assert_eq!(
+            stderr_reason(tracing).as_deref(),
+            Some("2026-12-14T10:00:00Z ERROR codex_core: failed to load auth")
+        );
+
+        assert_eq!(stderr_reason("only this\n").as_deref(), Some("only this"));
+        assert_eq!(stderr_reason("  \n\n"), None);
+    }
+
+    #[test]
+    fn an_exit_without_stderr_still_says_what_happened() {
+        let error = exit_failure("cursor-agent", Exit::Exited(Some(1)), "");
+        assert_eq!(
+            error.turn_message(),
+            "`cursor-agent` exited with code 1 before the turn finished, without saying why."
+        );
+        let error = exit_failure("codex", Exit::StillRunning, "");
+        assert!(error
+            .turn_message()
+            .starts_with("`codex` closed its output"));
+    }
+
+    #[test]
+    fn a_long_reason_is_clipped() {
+        let reason = stderr_reason(&format!("Error: {}", "y".repeat(2_000))).unwrap();
+        assert_eq!(reason.chars().count(), MAX_REASON_CHARS);
+        assert!(reason.ends_with('…'));
     }
 }

@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use super::claude_control::{preview_permission, remember_session_grant, settle_card, Surface};
-use super::session::JsonlProcess;
+use super::session::{is_process_exit, JsonlProcess};
 use super::{
     catalogue, Completion, EffortPolicy, ModelSpec, Provider, ProviderCommandRequest,
     ProviderFileChangeRequest, ProviderInteractionHost, ProviderQuestionRequest,
@@ -150,7 +150,7 @@ fn is_dead_connection_error(err: &HarnessError) -> bool {
     match err {
         HarnessError::PrematureEof => true,
         HarnessError::Other(msg) => msg.starts_with("provider stdin "),
-        _ => false,
+        other => is_process_exit(other),
     }
 }
 
@@ -582,7 +582,7 @@ impl CodexAppServerProvider {
             loop {
                 let message = match process.next(self.timeout(), req.cancel.as_ref()).await {
                     Ok(Some(message)) => message,
-                    Ok(None) => return Err(HarnessError::PrematureEof),
+                    Ok(None) => return Err(process.exited_error().await),
                     Err(HarnessError::Cancelled) => {
                         if let Some(turn_id) = turn_id.as_deref() {
                             let _ = process
@@ -762,7 +762,7 @@ async fn rpc_request(
         .await?;
     loop {
         let Some(message) = process.next(timeout, cancel).await? else {
-            return Err(HarnessError::PrematureEof);
+            return Err(process.exited_error().await);
         };
         if is_response_for(&message, id) {
             if message.get("error").is_some() {
@@ -1720,6 +1720,23 @@ mod tests {
             err.turn_message(),
             "The 'gpt-6-luna' model is not supported when using Codex with a ChatGPT account."
         );
+    }
+
+    /// A warm app-server that died between turns reports how it exited now,
+    /// and that report must still send the turn to a fresh process.
+    #[test]
+    fn an_exited_app_server_is_a_dead_connection() {
+        let exited = HarnessError::Stream {
+            kind: format!("{PROVIDER_MESSAGE_PREFIX}process_exited"),
+            message: "`codex` exited with code 1 before the turn finished: boom".into(),
+        };
+        assert!(is_dead_connection_error(&exited));
+        assert!(!is_dead_connection_error(
+            &HarnessError::from_provider_stream(
+                "usageLimitExceeded",
+                "You've hit your usage limit."
+            )
+        ));
     }
 
     #[test]
