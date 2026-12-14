@@ -443,18 +443,16 @@ impl CursorAcpProvider {
             other => other?,
         };
 
-        let stop_reason = result
-            .get("stopReason")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-
         let text = state.text.trim().to_string();
-        if text.is_empty() {
-            return Err(super::cli_failure(
-                "cursor_empty_answer",
-                "Cursor ended the turn without an answer.",
-            ));
+        let ending = turn_ending(result.get("stopReason").and_then(Value::as_str), &text)?;
+        if let Some(title) = &ending.row {
+            on_event(StreamEvent::ProviderActivity {
+                id: "cursor-stop",
+                title,
+                status: "stopped",
+            });
         }
+        let stop_reason = Some(ending.stop_reason.to_string());
         state.mark("completed");
         *cached = Some(CursorConnection {
             process,
@@ -1182,8 +1180,174 @@ fn protocol_error(method: &str, error: &Value) -> HarnessError {
     )
 }
 
+/// How a Cursor turn that answered `session/prompt` ends, for the agent loop.
+#[derive(Debug, PartialEq)]
+struct TurnEnding {
+    /// `end_turn`, `refusal` or `max_tokens`, the stops the agent loop acts on.
+    stop_reason: &'static str,
+    /// Why Cursor stopped early, shown as a row when the turn keeps its text.
+    row: Option<String>,
+}
+
+/// Map ACP's `stopReason` and the streamed text to how the turn ends.
+///
+/// The agent loop answers a stop it does not know by asking for more, up to
+/// three times. For Cursor, which runs its own loop, that would spend requests
+/// nobody asked for after Cursor chose to stop, so only the stops the loop
+/// handles on purpose are passed on; the others end the turn with what Cursor
+/// wrote and a row that says why.
+fn turn_ending(stop_reason: Option<&str>, text: &str) -> Result<TurnEnding> {
+    if is_lost_connection(text) {
+        return Err(super::cli_failure(
+            "cursor_connection_lost",
+            &format!("Cursor could not reach its server, so the turn did not finish: {text}"),
+        ));
+    }
+    let stopped = match stop_reason {
+        None | Some("end_turn") => None,
+        // The loop turns these into "The model declined this request." and a
+        // continuation; both work without text.
+        Some("refusal") => {
+            return Ok(TurnEnding {
+                stop_reason: "refusal",
+                row: None,
+            })
+        }
+        Some("max_tokens") => {
+            return Ok(TurnEnding {
+                stop_reason: "max_tokens",
+                row: None,
+            })
+        }
+        Some("max_turn_requests") => {
+            Some("Cursor reached its limit of model requests for one turn".to_string())
+        }
+        Some("cancelled") => Some("Cursor cancelled the turn".to_string()),
+        Some(other) => Some(format!("Cursor stopped the turn ({other})")),
+    };
+    if text.is_empty() {
+        let message = match &stopped {
+            Some(why) => format!("{why} before it answered."),
+            None => "Cursor ended the turn without an answer.".to_string(),
+        };
+        let kind = if stopped.is_some() {
+            "cursor_stopped"
+        } else {
+            "cursor_empty_answer"
+        };
+        return Err(super::cli_failure(kind, &message));
+    }
+    Ok(TurnEnding {
+        stop_reason: "end_turn",
+        row: stopped,
+    })
+}
+
+/// Whether the whole answer is Cursor saying it lost its connection to its
+/// own servers. Cursor streams that as ordinary answer text; t3code reports
+/// these lines from Cursor's SDK, which talks to the same backend.
+fn is_lost_connection(text: &str) -> bool {
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    std::iter::once(first).chain(lines).all(|line| {
+        line.starts_with("Error: ConnectError: [")
+            || line.starts_with("Error: RetriableError:")
+            || line == "Something went wrong communicating with the server. Please try again."
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    /// The reported failure: Cursor streamed its lost-connection message as
+    /// the answer, Zest saved it as the reply, and the next turn built on it.
+    #[test]
+    fn a_lost_connection_is_a_failed_turn_not_an_answer() {
+        for text in [
+            "Error: ConnectError: [unavailable] upstream connect error",
+            "Error: RetriableError: stream closed\nError: ConnectError: [deadline_exceeded] timed out",
+            "Something went wrong communicating with the server. Please try again.",
+        ] {
+            let error = super::turn_ending(Some("end_turn"), text).unwrap_err();
+            assert_eq!(
+                error.turn_message(),
+                format!("Cursor could not reach its server, so the turn did not finish: {text}")
+            );
+        }
+        // An answer that mentions such an error is still an answer.
+        let quoted = "The log says:\nError: ConnectError: [unavailable] upstream connect error";
+        assert_eq!(
+            super::turn_ending(Some("end_turn"), quoted).unwrap(),
+            super::TurnEnding {
+                stop_reason: "end_turn",
+                row: None
+            }
+        );
+    }
+
+    /// `max_turn_requests` went to the agent loop as an unknown stop, which
+    /// asked Cursor to continue three more times without the user saying so.
+    #[test]
+    fn a_stop_the_loop_does_not_handle_ends_the_turn_with_a_row() {
+        assert_eq!(
+            super::turn_ending(Some("max_turn_requests"), "Half done.").unwrap(),
+            super::TurnEnding {
+                stop_reason: "end_turn",
+                row: Some("Cursor reached its limit of model requests for one turn".into())
+            }
+        );
+        assert_eq!(
+            super::turn_ending(Some("cancelled"), "Partial.").unwrap(),
+            super::TurnEnding {
+                stop_reason: "end_turn",
+                row: Some("Cursor cancelled the turn".into())
+            }
+        );
+        assert_eq!(
+            super::turn_ending(Some("paused"), "Partial.").unwrap(),
+            super::TurnEnding {
+                stop_reason: "end_turn",
+                row: Some("Cursor stopped the turn (paused)".into())
+            }
+        );
+        assert_eq!(
+            super::turn_ending(Some("max_turn_requests"), "")
+                .unwrap_err()
+                .turn_message(),
+            "Cursor reached its limit of model requests for one turn before it answered."
+        );
+    }
+
+    /// A refusal without text used to fail as "Cursor ended the turn without
+    /// an answer." instead of reaching the loop as a refusal.
+    #[test]
+    fn refusal_and_max_tokens_reach_the_loop_with_or_without_text() {
+        for (reason, text) in [
+            ("refusal", ""),
+            ("refusal", "I can't help with that."),
+            ("max_tokens", ""),
+            ("max_tokens", "The first half"),
+        ] {
+            assert_eq!(
+                super::turn_ending(Some(reason), text).unwrap(),
+                super::TurnEnding {
+                    stop_reason: if reason == "refusal" {
+                        "refusal"
+                    } else {
+                        "max_tokens"
+                    },
+                    row: None
+                },
+                "{reason} with {text:?}"
+            );
+        }
+        assert_eq!(
+            super::turn_ending(None, "").unwrap_err().turn_message(),
+            "Cursor ended the turn without an answer."
+        );
+    }
+
     #[tokio::test]
     #[ignore = "offline ACP fixture requires Node.js"]
     async fn reused_connection_isolates_sessions_and_discards_failed_turns() {
