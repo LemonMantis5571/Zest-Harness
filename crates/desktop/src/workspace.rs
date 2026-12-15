@@ -972,6 +972,8 @@ impl Workspace {
             Panel::Extras => self.load_extras(cx),
             Panel::Mcp => self.load_mcp(cx),
             Panel::Providers => self.load_providers(cx),
+            // Models offers Sign in only for a provider that is not signed in.
+            Panel::Settings => self.check_sign_ins(),
             Panel::Advisor => self.load_advisor(cx),
             Panel::Delegation => self.load_board(true, cx),
             Panel::Activity => {
@@ -1333,7 +1335,8 @@ impl Workspace {
                             ws.select_model(&pick_id, None, None, w, cx);
                         }));
 
-                    if is_current && can_login {
+                    let offer_login = self.login.is_some() || self.needs_sign_in(id);
+                    if is_current && can_login && offer_login {
                         if self.login.is_some() {
                             row = row.child(
                                 div()
