@@ -21,6 +21,8 @@ a replacement for the commit history.
 - Workbench > Activity can remove a project action. One written in
   `.zest/actions.toml` is deleted from it; a detected one (Cargo, npm, pytest,
   go) is hidden through a new `hidden` list in that file.
+- Recent projects in the sidebar have a **Remove from Zest** button. It takes
+  the project out of Zest's list and leaves its folder and chats on disk.
 - Workbench > Worktrees can delete a worktree chat. It asks first, refuses
   while the checkout has uncommitted changes, deletes the folder with the chats
   saved in it, and keeps the branch and its commits.
