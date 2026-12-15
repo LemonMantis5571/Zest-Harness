@@ -10,6 +10,12 @@ a replacement for the commit history.
 - Customize > Models no longer shows **Sign in** for ChatGPT, the Codex CLI or
   Claude Code when you are already signed in.
 
+### Added
+
+- Workbench > Activity can remove a project action. One written in
+  `.zest/actions.toml` is deleted from it; a detected one (Cargo, npm, pytest,
+  go) is hidden through a new `hidden` list in that file.
+
 ## 0.5.0 stable - 2026-12-15
 
 ### Changed
