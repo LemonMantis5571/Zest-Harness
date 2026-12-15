@@ -35,7 +35,7 @@ Run `npm run gpui -- --demo` for a temporary offline workspace. Send `Demo: writ
 
 | Area | Available in the native window |
 | --- | --- |
-| Workspace and history | Open a project, start or rename chats, pin a chat, split the workspace and switch between independent sessions. Ctrl+K opens a command palette over actions, pages and chats; Search finds saved message text. A transcript result opens the matching message. |
+| Workspace and history | Open a project, start or rename chats, pin or delete any chat from its sidebar row, split the workspace and switch between independent sessions. Ctrl+K opens a command palette over actions, pages and chats; Search finds saved message text. A transcript result opens the matching message. |
 | Agent conversation | Send, stream, stop, and reopen a conversation with saved provider context. Markdown, code, thinking, tool results, and provider activity render in the transcript. Follow-ups queue in order and can be edited or removed. After stop, error or reopen, use **Resume queued** to send the oldest pending input. |
 | Files and interaction | Attach files or paste images, inspect proposed tool inputs, approve or deny individual requests and answer agent questions. The agent uses Zest's shared tools and approval policy. |
 | Provider and commands | Choose a configured provider, model, effort and permission mode. The settings panel exposes supported sign-in flows. Use skills, MCP slash commands, plan mode and the independent `/btw` conversation. |
@@ -47,7 +47,7 @@ Run `npm run gpui -- --demo` for a temporary offline workspace. Send `Demo: writ
 
 `workspace.rs` owns navigation. Each open chat owns a `Root` view and its own command channel. `native.rs` sends work to the shared Rust agent on Tokio, checkpoints before turns and writes the transcript, provider history and run status. Each approval or question has an individual response channel. `side.rs` keeps side questions out of the main transcript.
 
-The sidebar reads saved summaries in the background at startup and when opening Find chats. Turn events update the affected chat directly, and pinned chats appear first. Find chats uses the [shared local transcript index](threads-and-history.md), including for older histories over 8 MiB. A transcript result opens the answer's rendered row below that turn's reasoning and tool trace.
+The sidebar reads saved summaries in the background at startup and when opening Find chats. Turn events update the affected chat directly, and pinned chats appear first. Each saved chat's row shows Pin and Delete on hover (always on the open chat), drawn by `chat_row` in `workspace/chrome.rs`; Delete asks in a "Delete chat?" dialog first ([threads-and-history](threads-and-history.md)). Find chats uses the [shared local transcript index](threads-and-history.md), including for older histories over 8 MiB. A transcript result opens the answer's rendered row below that turn's reasoning and tool trace.
 
 `npm run gpui:test` drives a native window, the real agent loop, the thread store and an offline provider in a temporary Git repository. Windows CI runs the same scenario in a GPUI test window through `cargo test`, including an approved edit that is committed and reviewed after reopening, then the delegation board's worker, reviewer and apply sequence. The original rendering fixtures remain available with `--selftest-queue` and `--agent --history=500`.
 
