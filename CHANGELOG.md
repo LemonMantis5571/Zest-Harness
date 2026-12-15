@@ -31,6 +31,10 @@ a replacement for the commit history.
   saved in it, and keeps the branch and its commits.
 - Saved split views in the sidebar have a **Remove split view** button. Their
   chats stay in the list.
+- Chats in the desktop sidebar have Pin and Delete buttons again, shown when
+  you hover a row and always on the open chat. They work on any chat in the
+  project without opening it. Delete asks first ("Delete chat?") and, like
+  the header's Delete, is refused while that chat's turn runs.
 
 ## 0.5.0 stable - 2026-12-15
 

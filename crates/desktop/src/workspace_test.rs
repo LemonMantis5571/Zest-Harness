@@ -712,3 +712,82 @@ fn deleting_active_chat_opens_next_without_panicking() {
     app.run_until_parked();
     app.quit();
 }
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn sidebar_row_pins_and_deletes_a_chat_that_is_not_open() {
+    let project_dir = tempfile::tempdir().unwrap();
+    let project_state = Project::open(project_dir.path().to_owned(), true).unwrap();
+    let store = project_state.store.clone();
+    let mut closed = Thread::new();
+    closed.set_title("Closed chat").unwrap();
+    closed.updated_at = 100;
+    let closed_id = closed.id.clone();
+    store.save(&closed).unwrap();
+    let mut open = Thread::new();
+    open.set_title("Open chat").unwrap();
+    open.updated_at = 200;
+    let open_id = open.id.clone();
+    store.save(&open).unwrap();
+
+    let mut app = gpui::TestAppContext::single();
+    app.update(composer::bind_keys);
+    app.update(|cx| cx.bind_keys([KeyBinding::new("escape", ClosePanel, Some("Workspace"))]));
+    let window = app.open_window(size(px(1000.), px(700.)), |w, cx| {
+        Workspace::new(project_state, w, cx)
+    });
+    app.run_until_parked();
+
+    window
+        .update(&mut app, |ws, w, cx| {
+            ws.open(&open_id, w, cx);
+            assert!(ws.history.iter().any(|row| row.id == closed_id));
+
+            // Pin changes the closed chat's file and moves its row first.
+            ws.set_chat_pinned(&closed_id, true, cx);
+            assert!(store.load(&closed_id).unwrap().pinned);
+            assert_eq!(ws.history[0].id, closed_id);
+            assert!(ws.history[0].pinned);
+            assert!(!ws.chats.contains_key(&closed_id), "pinning does not open the chat");
+
+            // A chat whose turn runs is refused before the dialog.
+            ws.chats[&open_id].update(cx, |r, _| r.turn_active = true);
+            ws.ask_delete_chat(&open_id, w, cx);
+            assert!(ws.row_delete.is_none());
+            ws.chats[&open_id].update(cx, |r, _| r.turn_active = false);
+
+            // Delete asks first and deletes nothing yet.
+            ws.ask_delete_chat(&closed_id, w, cx);
+            assert_eq!(ws.row_delete.as_deref(), Some(closed_id.as_str()));
+            assert!(ws.delete_chat_dialog(cx).is_some());
+            assert!(store.exists(&closed_id));
+        })
+        .unwrap();
+    app.run_until_parked();
+    app.simulate_keystrokes(window.into(), "escape");
+    app.run_until_parked();
+
+    window
+        .update(&mut app, |ws, w, cx| {
+            assert!(ws.row_delete.is_none(), "Escape cancels the dialog");
+            assert!(store.exists(&closed_id));
+            assert_eq!(ws.panel, Panel::Chat);
+
+            // The dialog's Delete runs the header's delete for that row's chat.
+            ws.ask_delete_chat(&closed_id, w, cx);
+            ws.delete_chat(&closed_id, w, cx);
+            assert!(ws.row_delete.is_none());
+            assert!(!store.exists(&closed_id), "the saved file is gone");
+            assert!(!ws.history.iter().any(|row| row.id == closed_id));
+            assert_eq!(ws.active, open_id, "the open chat stays open");
+        })
+        .unwrap();
+
+    app.update(|cx| {
+        for window in cx.windows() {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        }
+    });
+    app.run_until_parked();
+    app.quit();
+}
