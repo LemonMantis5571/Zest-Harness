@@ -3868,7 +3868,7 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.track_navigation();
         let main = if self.panel == Panel::Chat {
-            let chat = chrome::canvas_frame(self.panes(cx));
+            let chat = chrome::canvas_frame(self.panes(cx), self.surfaces().canvas);
             match self.dock {
                 Some(tool) => {
                     // Keep the panel inside a window that got smaller since it was sized.
@@ -3883,6 +3883,7 @@ impl Render for Workspace {
             self.page_frame(self.panel_body(cx), cx)
         };
         let toasts = self.toast_stack(cx);
+        let backdrop = self.extras.backdrop();
         div()
             .id("workspace")
             .key_context("Workspace")
@@ -3904,20 +3905,19 @@ impl Render for Workspace {
                     ws.page(Panel::Chat, w, cx);
                 }
             }))
-            .bg(rgb(crate::theme::header()))
+            .bg(rgb(if backdrop.is_some() { crate::theme::background() } else { crate::theme::header() }))
             .font_family(sans())
             .text_color(rgb(fg()))
             .text_size(px(14.))
             .relative()
-            .when_some(self.extras.image.clone(), |d, image| {
-                d.child(
-                    img(image)
-                        .absolute()
-                        .inset_0()
-                        .size_full()
-                        .object_fit(ObjectFit::Cover)
-                        .opacity(0.25),
-                )
+            .when_some(self.extras.image.clone().zip(backdrop), |d, (image, backdrop)| {
+                d.child(img(image).absolute().inset_0().size_full().object_fit(ObjectFit::Cover))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bg(crate::theme::alpha(crate::theme::background(), backdrop.scrim)),
+                    )
             })
             .child(self.sidebar(cx))
             .child(

@@ -211,6 +211,22 @@ impl Workspace {
         .detach();
     }
 
+    /// Takes another project out of the sidebar and the recent list. Its folder and chats stay.
+    fn forget_project(&mut self, path: PathBuf, name: String, cx: &mut Context<Self>) {
+        match launcher::forget_recent_project(&self.project.registry_dir, &path) {
+            Ok(()) => {
+                self.other_projects.retain(|(p, _, _)| *p != path);
+                self.toast(
+                    ToastKind::Success,
+                    format!("Removed {name} from Zest. Its folder and chats are still on disk."),
+                    cx,
+                );
+            }
+            Err(e) => self.toast(ToastKind::Error, e, cx),
+        }
+        cx.notify();
+    }
+
     fn open_other_project_chat(
         &mut self,
         path: PathBuf,
@@ -242,6 +258,8 @@ impl Workspace {
         for (p_idx, (path, name, chats)) in self.other_projects.iter().enumerate() {
             let open_path = path.clone();
             let new_chat_path = path.clone();
+            let forget_path = path.clone();
+            let forget_name = name.clone();
             let mut group = div().flex_none().flex().flex_col().gap(px(2.)).child(
                 div()
                     .flex()
@@ -283,6 +301,14 @@ impl Workspace {
                         SharedString::from(format!("New chat in {name}")),
                         cx.listener(move |ws, _, w, cx| {
                             ws.open_other_project_chat(new_chat_path.clone(), None, w, cx);
+                        }),
+                    ))
+                    .child(ui::icon_button_xs(
+                        SharedString::from(format!("other-proj-forget-{p_idx}")),
+                        Icon::X,
+                        SharedString::from(format!("Remove {name} from Zest")),
+                        cx.listener(move |ws, _, _, cx| {
+                            ws.forget_project(forget_path.clone(), forget_name.clone(), cx);
                         }),
                     )),
             );
@@ -360,7 +386,7 @@ impl Workspace {
                 .items_center()
                 .gap(px(2.))
                 .py(px(6.))
-                .bg(rgb(theme::sidebar()))
+                .bg(self.surfaces().sidebar)
                 .border_r_1()
                 .border_color(rgb(theme::sidebar_line()))
                 .child(ui::icon_button("expand-sidebar", Icon::PanelLeft, "Show sidebar", cx.listener(|ws, _, _, cx| {
@@ -563,16 +589,26 @@ impl Workspace {
             )
             .child(ui::icon_button_xs("compact-new-chat", Icon::Plus, "New chat in this project", cx.listener(|ws, _, w, cx| ws.new_chat(w, cx))));
         let splits = div().flex().flex_col().children(self.saved_layouts.iter().enumerate().map(|(index, group)| {
-            chat_row(
-                SharedString::from(format!("saved-split-{index}")),
-                Icon::Columns2,
-                format!("Split view with {} chats", group.ids().len()),
-                String::new(),
-                false,
-                false,
-                false,
-                cx.listener(move |ws, _, w, cx| ws.reopen_group(index, w, cx)),
-            )
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .child(div().flex_1().min_w_0().child(chat_row(
+                    SharedString::from(format!("saved-split-{index}")),
+                    Icon::Columns2,
+                    format!("Split view with {} chats", group.ids().len()),
+                    String::new(),
+                    false,
+                    false,
+                    false,
+                    cx.listener(move |ws, _, w, cx| ws.reopen_group(index, w, cx)),
+                )))
+                .child(ui::icon_button_xs(
+                    SharedString::from(format!("forget-split-{index}")),
+                    Icon::X,
+                    "Remove split view",
+                    cx.listener(move |ws, _, _, cx| ws.forget_group(index, cx)),
+                ))
         }));
         let current_group = div()
             .flex_none()
@@ -692,7 +728,7 @@ impl Workspace {
             .flex_none()
             .flex()
             .flex_col()
-            .bg(rgb(theme::sidebar()))
+            .bg(self.surfaces().sidebar)
             .border_r_1()
             .border_color(rgb(theme::sidebar_line()))
             .child(top)
@@ -823,7 +859,7 @@ impl Workspace {
             .flex()
             .items_center()
             .gap_2()
-            .bg(rgb(theme::header()))
+            .bg(self.surfaces().header)
             .border_b_1()
             .border_color(rgb(crate::theme::canvas_line()))
             .child(
@@ -939,7 +975,7 @@ impl Workspace {
             .min_h_0()
             .flex()
             .justify_center()
-            .bg(rgb(theme::canvas()))
+            .bg(self.surfaces().canvas)
             .child(
                 div()
                     .w_full()
@@ -1485,8 +1521,8 @@ impl Workspace {
     }
 }
 
-/// The chat area as a rounded, bordered canvas inset below the header.
-pub(super) fn canvas_frame(content: AnyElement) -> Div {
+/// The chat area as a rounded, bordered canvas inset below the header, filled with `fill`.
+pub(super) fn canvas_frame(content: AnyElement, fill: Hsla) -> Div {
     div()
         .flex_1()
         .min_h_0()
@@ -1498,7 +1534,7 @@ pub(super) fn canvas_frame(content: AnyElement) -> Div {
         .rounded(px(12.))
         .border_1()
         .border_color(alpha(theme::foreground(), 0.14))
-        .bg(rgb(theme::canvas()))
+        .bg(fill)
         .overflow_hidden()
         .child(content)
 }

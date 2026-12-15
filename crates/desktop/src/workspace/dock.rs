@@ -266,7 +266,7 @@ impl Workspace {
             .rounded(px(12.))
             .border_1()
             .border_color(alpha(theme::foreground(), 0.14))
-            .bg(rgb(theme::canvas()))
+            .bg(self.surfaces().canvas)
             .overflow_hidden()
             .child(header)
             .child(

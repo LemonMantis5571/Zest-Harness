@@ -12,12 +12,25 @@ a replacement for the commit history.
   the CLI exited before Zest sent the message.
 - Customize > Models no longer shows **Sign in** for ChatGPT, the Codex CLI or
   Claude Code when you are already signed in.
+- The wallpaper add-on is visible again in the desktop app. With a wallpaper
+  set, the sidebar, chat header and chat canvas are see-through over the
+  image, with a scrim weighted per look, and muted text and borders are lifted
+  so they stay readable in light and dark themes. Before, the image showed
+  only in the header strip and the thin margins. With no wallpaper, nothing
+  changes.
 
 ### Added
 
 - Workbench > Activity can remove a project action. One written in
   `.zest/actions.toml` is deleted from it; a detected one (Cargo, npm, pytest,
   go) is hidden through a new `hidden` list in that file.
+- Recent projects in the sidebar have a **Remove from Zest** button. It takes
+  the project out of Zest's list and leaves its folder and chats on disk.
+- Workbench > Worktrees can delete a worktree chat. It asks first, refuses
+  while the checkout has uncommitted changes, deletes the folder with the chats
+  saved in it, and keeps the branch and its commits.
+- Saved split views in the sidebar have a **Remove split view** button. Their
+  chats stay in the list.
 
 ## 0.5.0 stable - 2026-12-15
 
