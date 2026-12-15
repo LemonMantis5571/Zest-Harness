@@ -173,6 +173,16 @@ impl Workspace {
         self.open(&next, w, cx);
     }
 
+    /// Takes a saved split view out of the sidebar. Its chats stay as they are.
+    pub(super) fn forget_group(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.saved_layouts.len() {
+            return;
+        }
+        self.saved_layouts.remove(index);
+        self.toast(ToastKind::Success, "Removed the split view. Its chats are still in the list.", cx);
+        cx.notify();
+    }
+
     pub(super) fn add_pane(
         &mut self,
         direction: Direction,

@@ -5,6 +5,11 @@ a replacement for the commit history.
 
 ## Unreleased
 
+### Added
+
+- Saved split views in the sidebar have a **Remove split view** button. Their
+  chats stay in the list.
+
 ## 0.5.0 stable - 2026-12-15
 
 ### Changed
