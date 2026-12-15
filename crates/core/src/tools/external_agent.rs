@@ -12,6 +12,7 @@
 //! intentional escape hatch for non-Git/read-only projects and is gated as an
 //! exec-risk tool before the child starts.
 
+use crate::process_job::HideConsoleWindow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -24,7 +25,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufRead
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::AbortHandle;
-use tokio::time::{sleep, Instant};
+use tokio::time::sleep;
 
 use super::approval::{ApprovalPreview, ToolRisk};
 use super::outcome::{ToolMetadata, ToolOutcome};
@@ -616,7 +617,7 @@ async fn spawn_headless_with_session(
     prompt: &str,
     cancel: Option<&CancelToken>,
     on_event: Option<&mut ExternalEventSink<'_>>,
-    control: Option<&mut dyn ControlResponder>,
+    mut control: Option<&mut dyn ControlResponder>,
     normalizer: Option<&mut dyn StreamNormalizer>,
 ) -> Result<ExternalAgentRun, String> {
     let args = expanded_args(config, prompt);
@@ -629,9 +630,16 @@ async fn spawn_headless_with_session(
         scrub_secret_environment(&mut command, &[]);
     }
 
+    // A missing CLI says how to fix it; keep that sentence rather than the
+    // error's debug rendering, which would put its kind in front of it.
     let mut process = JsonlProcess::spawn_command(command, &config.command)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| {
+            error
+                .provider_user_message()
+                .map(str::to_string)
+                .unwrap_or_else(|| error.to_string())
+        })?;
     if let Some(responder) = &control {
         for message in responder.prelude(prompt) {
             process
@@ -640,15 +648,24 @@ async fn spawn_headless_with_session(
                 .map_err(|error| error.to_string())?;
         }
     }
-    let timeout = Duration::from_secs(config.timeout_secs.min(MAX_TIMEOUT_SECS));
+    let silence = Duration::from_secs(config.timeout_secs.min(MAX_TIMEOUT_SECS));
     let run_result = tokio::select! {
-        result = read_headless_with_session(&mut process, on_event, control, normalizer, timeout) => result,
+        result = read_headless_with_session(&mut process, on_event, control.as_deref_mut(), normalizer, silence) => result,
         _ = wait_cancel(cancel) => Err(EXTERNAL_RUN_CANCELLED.to_string()),
     };
 
     let mut run = match run_result {
         Ok(run) => run,
         Err(error) => {
+            if error == EXTERNAL_RUN_CANCELLED {
+                if let Some(control) = control {
+                    if stop_gracefully(&mut process, control, STOP_GRACE).await {
+                        // Closing stdin is how the CLI learns the session is
+                        // over; give it a moment to exit on its own.
+                        process.shutdown(Duration::from_secs(5)).await;
+                    }
+                }
+            }
             process.kill().await;
             let _ = process.wait().await;
             let stderr = process.stderr_text().await;
@@ -670,26 +687,26 @@ async fn spawn_headless_with_session(
 async fn read_headless_with_session(
     process: &mut JsonlProcess,
     mut on_event: Option<&mut ExternalEventSink<'_>>,
-    mut control: Option<&mut dyn ControlResponder>,
+    mut control: Option<&mut (dyn ControlResponder + '_)>,
     mut normalizer: Option<&mut dyn StreamNormalizer>,
-    timeout: Duration,
+    silence: Duration,
 ) -> Result<ExternalAgentRun, String> {
-    let started = Instant::now();
     let mut run = ExternalAgentRun::default();
-    // Time spent waiting on a human approval is not CLI work. Counting it
-    // against the turn budget made the card appear and then die: the outer
-    // deadline fired, the waiter was dropped, and Allow came back as
-    // "approval expired".
-    let mut human_wait = Duration::ZERO;
+    // `silence` bounds the wait for each line, not the turn. A whole-turn
+    // clock stopped Claude Code fifteen minutes into work it was still
+    // reporting, which Codex and Cursor, timed on silence, never did. Time
+    // spent waiting on a human approval is between reads, so it never counts.
     loop {
-        let remaining = timeout.saturating_sub(started.elapsed().saturating_sub(human_wait));
-        if remaining.is_zero() {
-            return Err(format!("timed out after {} seconds", timeout.as_secs()));
-        }
         let line = process
-            .next_line(remaining, None)
+            .next_line(silence, None)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| match error {
+                crate::error::HarnessError::StreamIdleTimeout => format!(
+                    "The CLI printed nothing for {} seconds, so Zest stopped the turn.",
+                    silence.as_secs()
+                ),
+                other => other.to_string(),
+            })?;
         let Some(line) = line else {
             break;
         };
@@ -703,16 +720,13 @@ async fn read_headless_with_session(
                 // the responder answers it on stdin and the line never
                 // reaches the accumulator.
                 if let Some(responder) = control.as_deref_mut() {
-                    let paused = Instant::now();
                     if let Some(reply) = responder.respond(&value).await {
-                        human_wait += paused.elapsed();
                         process
                             .send(&reply)
                             .await
                             .map_err(|error| error.to_string())?;
                         continue;
                     }
-                    human_wait += paused.elapsed();
                 }
                 let event_start = run.events.len();
                 match normalizer.as_deref_mut() {
@@ -849,6 +863,7 @@ fn session_evidence_for(
     config: &ExternalAgentConfig,
 ) -> ExternalSessionEvidence {
     let branch = std::process::Command::new("git")
+        .hide_console_window()
         .args(["branch", "--show-current"])
         .current_dir(cwd)
         .output()
@@ -1142,6 +1157,61 @@ pub(crate) trait ControlResponder: Send {
     }
 
     async fn respond(&mut self, message: &Value) -> Option<Value>;
+
+    /// The message that asks the CLI to end its turn, when the protocol has
+    /// one. Sent when the user stops the turn, before the CLI is closed.
+    fn interrupt(&mut self) -> Option<Value> {
+        None
+    }
+
+    /// The answer to a request that arrives after the user stopped the turn.
+    /// Nobody is asked: approvals are declined.
+    fn answer_unattended(&mut self, _message: &Value) -> Option<Value> {
+        None
+    }
+}
+
+/// How long a stopped CLI gets to end its turn before it is killed.
+const STOP_GRACE: Duration = Duration::from_secs(10);
+
+/// Ask the CLI to end its turn, and give it `grace` to report the end.
+///
+/// A Stop used to kill the CLI mid-turn, so it never got to close the turn
+/// in its saved session. `true` when the CLI's `result` arrived in time;
+/// the caller then closes stdin and lets it exit.
+async fn stop_gracefully(
+    process: &mut JsonlProcess,
+    control: &mut (dyn ControlResponder + '_),
+    grace: Duration,
+) -> bool {
+    let Some(interrupt) = control.interrupt() else {
+        return false;
+    };
+    if process.send(&interrupt).await.is_err() {
+        return false;
+    }
+    let wind_down = async {
+        loop {
+            let Ok(Some(line)) = process.next_line(grace, None).await else {
+                return false;
+            };
+            // A line cut by the cancelled read, or any other noise.
+            let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            if message.get("type").and_then(Value::as_str) == Some("result") {
+                return true;
+            }
+            if let Some(reply) = control.answer_unattended(&message) {
+                if process.send(&reply).await.is_err() {
+                    return false;
+                }
+            }
+        }
+    };
+    tokio::time::timeout(grace, wind_down)
+        .await
+        .unwrap_or(false)
 }
 
 /// Resolve once the run is out of budget: `activity`'s total and no-progress
@@ -1570,6 +1640,9 @@ pub fn prepare_external_command(command: &mut Command) {
 pub fn prepare_sync_external_command(command: &mut std::process::Command) {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
         if let Some(path) = effective_search_path() {
             command.env("PATH", path);
         }
@@ -1660,28 +1733,62 @@ fn effective_search_path() -> Option<std::ffi::OsString> {
         .or(Some(existing))
 }
 
+/// The user's own `Path` from `HKCU\Environment`, expanded.
+///
+/// Read through the registry API on every spawn, so a CLI installed after Zest
+/// started is still found. This used to start `reg.exe` and parse its output,
+/// twice per spawn (once to resolve the program, once for its PATH), each time
+/// blocking the async thread on a process launch.
 #[cfg(windows)]
 fn windows_user_path() -> Option<std::ffi::OsString> {
-    let output = std::process::Command::new("reg.exe")
-        .args(["query", "HKCU\\Environment", "/v", "Path"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    };
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, name) = (wide("Environment"), wide("Path"));
+    // Unexpanded, so it is expanded against Zest's own environment below.
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
+    // A second try covers the value growing between asking its size and
+    // reading it.
+    for _ in 0..2 {
+        let mut bytes = 0u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                flags,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut bytes,
+            )
+        };
+        if status != 0 || bytes == 0 {
+            return None;
+        }
+        let mut buffer = vec![0u16; (bytes as usize).div_ceil(2)];
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                flags,
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if status != 0 {
+            continue;
+        }
+        let end = buffer
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(buffer.len());
+        let expanded = expand_windows_environment(&String::from_utf16_lossy(&buffer[..end]));
+        return (!expanded.trim().is_empty()).then(|| expanded.into());
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let line = text.lines().find(|line| {
-        let trimmed = line.trim_start();
-        trimmed.starts_with("Path")
-            && (trimmed.contains("REG_EXPAND_SZ") || trimmed.contains("REG_SZ"))
-    })?;
-    let value = line
-        .split_once("REG_EXPAND_SZ")
-        .or_else(|| line.split_once("REG_SZ"))?
-        .1
-        .trim();
-    let expanded = expand_windows_environment(value);
-    (!expanded.trim().is_empty()).then(|| expanded.into())
+    None
 }
 
 #[cfg(windows)]
@@ -2650,6 +2757,7 @@ async fn create_acp_terminal(session: &mut AcpSession, params: &Value) -> Result
         .min(MAX_ACP_TERMINAL_OUTPUT_BYTES as u64) as usize;
 
     let mut command = Command::new(command_name);
+    command.hide_console_window();
     command
         .args(args)
         .current_dir(cwd)
@@ -2990,6 +3098,10 @@ mod isolation_precondition_tests {
         assert!(message.contains("api inside it is"), "{message}");
     }
 }
+
+/// Builds the scripted CLI in `tests/fixtures`, for provider tests too.
+#[cfg(test)]
+pub(crate) use tests::fixture_binary;
 
 #[cfg(test)]
 mod tests {
@@ -3530,6 +3642,41 @@ mod tests {
         assert!(external_usage_from_value(&json!({"type":"result","response":"done"})).is_none());
     }
 
+    /// `windows_user_path` used to start `reg.exe` and parse its output. The
+    /// registry API must read the same value, and much faster.
+    #[cfg(windows)]
+    #[test]
+    fn the_user_path_matches_what_reg_exe_reports_without_starting_it() {
+        let started = std::time::Instant::now();
+        let output = std::process::Command::new("reg.exe")
+            .hide_console_window()
+            .args(["query", "HKCU\\Environment", "/v", "Path"])
+            .output()
+            .expect("reg.exe runs");
+        let reg_exe_took = started.elapsed();
+        let text = String::from_utf8_lossy(&output.stdout);
+        let reported = text
+            .lines()
+            .map(str::trim_start)
+            .find(|line| line.starts_with("Path"))
+            .and_then(|line| {
+                line.split_once("REG_EXPAND_SZ")
+                    .or_else(|| line.split_once("REG_SZ"))
+            })
+            .map(|(_, value)| expand_windows_environment(value.trim()))
+            .filter(|value| !value.trim().is_empty());
+
+        let started = std::time::Instant::now();
+        let read = windows_user_path();
+        let api_took = started.elapsed();
+
+        assert_eq!(read, reported.map(Into::into));
+        assert!(
+            api_took < reg_exe_took,
+            "the registry API ({api_took:?}) should beat starting reg.exe ({reg_exe_took:?})"
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn expands_user_path_variables_before_starting_a_worker() {
@@ -3668,6 +3815,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_missing_cli_is_named_with_its_fix() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = fixture_config("headless", false);
+        config.command = "zest-test-no-such-claude-91c2".into();
+        let mut sink = |_event| {};
+        let error = run_headless_command_streaming(
+            temp.path(),
+            &config,
+            "task",
+            None,
+            &mut sink,
+            None,
+            None,
+        )
+        .await
+        .expect_err("a missing CLI cannot run");
+        assert_eq!(
+            error.turn_message(),
+            "`zest-test-no-such-claude-91c2` is not installed or not on PATH. Install it, or set the provider's command to its full path."
+        );
+    }
+
+    #[tokio::test]
     async fn forwards_headless_partial_events_before_the_final_result() {
         let temp = tempfile::tempdir().unwrap();
         let config = fixture_config("stream", true);
@@ -3793,6 +3963,56 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// The reported failure: a Claude Code turn still working at fifteen
+    /// minutes was stopped, because `timeout_secs` was a clock on the whole
+    /// turn. It is a limit on silence now, like Codex's and Cursor's.
+    #[tokio::test]
+    async fn a_turn_that_keeps_talking_outlives_the_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = fixture_config("slow_stream", false);
+        config.timeout_secs = 1;
+        let mut sink = |_event| {};
+        let run = run_headless_command_streaming(
+            temp.path(),
+            &config,
+            "long task",
+            None,
+            &mut sink,
+            None,
+            None,
+        )
+        .await
+        .expect("two seconds of steady output is not a stalled CLI");
+        assert_eq!(run.text(), ".....");
+    }
+
+    #[tokio::test]
+    async fn a_silent_cli_is_stopped_with_a_reason() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = fixture_config("silent", false);
+        config.timeout_secs = 1;
+        let mut sink = |_event| {};
+        let error = tokio::time::timeout(
+            Duration::from_secs(20),
+            run_headless_command_streaming(
+                temp.path(),
+                &config,
+                "task",
+                None,
+                &mut sink,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("a silent CLI must be stopped, not waited on")
+        .expect_err("a silent CLI fails the turn");
+        assert_eq!(
+            error.turn_message(),
+            "The CLI printed nothing for 1 seconds, so Zest stopped the turn."
+        );
     }
 
     #[tokio::test]
@@ -3967,7 +4187,7 @@ mod tests {
         }
     }
 
-    fn fixture_binary() -> &'static std::path::PathBuf {
+    pub(crate) fn fixture_binary() -> &'static std::path::PathBuf {
         static FIXTURE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
         FIXTURE.get_or_init(|| {
             let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

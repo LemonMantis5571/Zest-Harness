@@ -52,15 +52,13 @@ jobs:
         with:
           save-if: ${{ github.ref_name == github.event.repository.default_branch }}
 
-      # A checksum-verified prebuilt binary. Compiling it from source took 4 to
-      # 6 minutes on every run that started with a cold cache.
-      - name: Install cargo-audit
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-audit
-
+      # RustSec runs in Linux full verify only. cargo audit checks every package in both
+      # lockfiles whatever the host, so a Windows run would repeat it, and installing
+      # cargo-audit here needs unzip, which the windows-2025-vs2026 image dropped in
+      # 20261207.
       - name: Verify
         shell: pwsh
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          ZEST_RUSTSEC: skip
         run: ./scripts/release-verify.ps1

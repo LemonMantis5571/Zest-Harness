@@ -70,11 +70,19 @@ Step "cargo test" {
   cargo test --workspace --all-targets
 }
 
+# Audits the root lockfile and the desktop app's own lockfile. CI sets ZEST_RUSTSEC=skip in its
+# Windows jobs, because the Linux job audits the same lockfiles, and on a pull request that
+# changes neither, so an advisory published upstream does not fail unrelated PRs; the daily
+# rustsec.yml run reports it instead.
 Step "RustSec (cargo audit)" {
-  if (Get-Command cargo-audit -ErrorAction SilentlyContinue) {
+  if ($env:ZEST_RUSTSEC -eq "skip") {
+    Write-Host "Skipped (ZEST_RUSTSEC=skip): in CI the Linux job audits both lockfiles, on pull requests only when one changes."
+  } elseif (Get-Command cargo-audit -ErrorAction SilentlyContinue) {
     cargo audit
+    if ($LASTEXITCODE -eq 0) { cargo audit --file crates/desktop/Cargo.lock }
   } elseif (Get-Command cargo-deny -ErrorAction SilentlyContinue) {
     cargo deny check advisories
+    if ($LASTEXITCODE -eq 0) { cargo deny --manifest-path crates/desktop/Cargo.toml check advisories }
   } else {
     throw "cargo-audit (or cargo-deny) is required for the RustSec gate. Install: cargo install cargo-audit --locked"
   }

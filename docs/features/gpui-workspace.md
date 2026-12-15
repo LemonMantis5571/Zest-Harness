@@ -35,7 +35,7 @@ Run `npm run gpui -- --demo` for a temporary offline workspace. Send `Demo: writ
 
 | Area | Available in the native window |
 | --- | --- |
-| Workspace and history | Open a project, start or rename chats, pin a chat, split the workspace and switch between independent sessions. Ctrl+K searches chat titles and saved message text. A transcript result opens the matching message. |
+| Workspace and history | Open a project, start or rename chats, pin a chat, split the workspace and switch between independent sessions. Ctrl+K opens a command palette over actions, pages and chats; Search finds saved message text. A transcript result opens the matching message. |
 | Agent conversation | Send, stream, stop, and reopen a conversation with saved provider context. Markdown, code, thinking, tool results, and provider activity render in the transcript. Follow-ups queue in order and can be edited or removed. After stop, error or reopen, use **Resume queued** to send the oldest pending input. |
 | Files and interaction | Attach files or paste images, inspect proposed tool inputs, approve or deny individual requests and answer agent questions. The agent uses Zest's shared tools and approval policy. |
 | Provider and commands | Choose a configured provider, model, effort and permission mode. The settings panel exposes supported sign-in flows. Use skills, MCP slash commands, plan mode and the independent `/btw` conversation. |
@@ -66,6 +66,10 @@ Worktrees, Pull requests and Add-ons have native sidebar entries. Browser action
 Buttons have accessible names. The composer exposes its text as AccessKit text runs with the caret and selection, so Windows UI Automation offers TextPattern as well as ValuePattern. Windows CI launches the demo and runs `scripts/check-desktop-accessibility.ps1 -Check` to fail on an unnamed button or an unreadable composer.
 
 `npm run gpui:package` builds local x64 installers (MSI and NSIS on Windows, DEB, RPM and AppImage on Linux). The Linux AppImage uses the host GTK 3, WebKitGTK 4.1 and Vulkan runtime. Tagged releases ship these installers. `crates/desktop/build.rs` embeds Zest's icon and version into the Windows executable (`zest.rc`); GPUI also uses that icon for its windows.
+
+### Testing pitfall
+
+`offline_workspace_smoke` closes its window and drains pending work before `quit`. Each chat's bridge task wakes the window from a Tokio thread when it ends, and if that happens while GPUI's test scheduler is shutting down the two deadlock (it hung the Linux job until #74).
 
 ## History
 

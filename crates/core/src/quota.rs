@@ -6,6 +6,7 @@
 //! without a supported read-only check are returned as unavailable rather than
 //! guessed.
 
+use crate::process_job::HideConsoleWindow;
 use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -408,6 +409,7 @@ async fn fetch_codex_rate_limits(provider_id: &str) -> ProviderQuotaView {
     // the provider spawn does. Without this the CLI is invisible on Windows,
     // where npm installs it as a `.cmd` shim.
     let mut builder = Command::new(crate::tools::external_agent::resolve_program(&command));
+    builder.hide_console_window();
     builder
         .arg("app-server")
         .stdin(Stdio::piped())

@@ -1,12 +1,14 @@
 ---
 title: Linked pull requests
-summary: Zest detects the GitHub pull request for a chat's branch, lists linked pull requests across projects, and shows their checks and diff.
+summary: Commit, push and open a pull request from a chat with model-drafted text; Zest detects the GitHub pull request for a chat's branch, lists linked pull requests across projects, and shows their checks and diff.
 paths:
   - crates/core/src/pull_request.rs
+  - crates/core/src/ship.rs
   - crates/core/src/workspace_changes.rs
   - crates/desktop/src/workspace/projects.rs
 verify:
   - cargo test -p zest-core --lib -- pull_request::tests
+  - cargo test -p zest-core --lib -- ship::
   - cargo test -p zest-core --lib -- workspace_changes
   - cargo test --locked --release --manifest-path crates/desktop/Cargo.toml -- workspace::projects::
 ---
@@ -14,6 +16,26 @@ verify:
 # Linked pull requests
 
 ## Behavior
+- **Commit and open pull request** (the chat header's pull request button, in a
+  Git project outside demo mode) opens Workbench > Changes and drafts the work
+  with the chat's own provider and model (`ship::draft`, a tool-less turn with
+  no approval host): a commit message, a pull request title and description,
+  and, when the checkout is on the default branch (`origin/HEAD`, else `main`
+  or `master`) or detached, a branch name. The prompt carries the redacted
+  uncommitted diff (24 KiB at most), the changed files, the last 15 commit
+  subjects so the text follows the repository's conventions, the commits
+  already on the branch, and the chat's title. Co-Authored-By, Signed-off-by
+  and "Generated with" lines are dropped, and the branch name is reduced to
+  lowercase words joined by `-` that pass `is_safe_git_ref`.
+- The draft only fills the fields (commit message, pull request title,
+  description, branch); **Draft with AI** on the Changes page does the same.
+  **Commit, push & open PR** (`ship::ship`) then creates the branch if one is
+  named, commits everything except likely secret files (named in the notice),
+  pushes with upstream, and opens the pull request with `gh pr create`, or
+  reuses the branch's existing one. The pull request and branch are saved in
+  the chat's `ThreadGitContext`, the URL opens in the browser, and the fields
+  clear. A failing step stops there with its error under the actions and as a
+  toast; earlier steps stay done.
 - A chat learns its pull request from `gh pr view --json
   number,title,state,isDraft,url,additions,deletions,changedFiles` run in the
   project on the current branch (3 s timeout). The desktop app looks it up when
@@ -69,6 +91,11 @@ verify:
    HTTP(S) URLs.
 
 ## Verify
+`ship::` tests cover reading the draft (attribution dropped, branch names made
+safe or derived from the subject, no branch on a feature branch), the prompt's
+contents, and the whole flow against a local bare remote: a branch off `main`,
+a commit without the stray `.env`, and the push. Opening the pull request needs
+`gh` and GitHub, so it is checked by hand.
 `pull_request::tests` covers parsing running and completed checks and external
 statuses. `workspace::projects::` checks the worktree count label. There is no
 offline end-to-end test for pull requests: in a repository with a pushed branch

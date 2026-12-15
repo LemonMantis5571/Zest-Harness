@@ -31,8 +31,8 @@ use crate::provider::{
 };
 use crate::thread::{new_id, ThreadInput, ThreadInputTarget};
 use crate::tools::approval::{
-    ApprovalDecision, ApprovalPolicy, ApprovalRequest, Approver, DenyApprover, PolicyOutcome,
-    ToolRisk,
+    ApprovalDecision, ApprovalMode, ApprovalPolicy, ApprovalRequest, Approver, DenyApprover,
+    PolicyOutcome, ToolRisk,
 };
 use crate::tools::consult_advisor::ConsultAdvisor;
 use crate::tools::prepared::PreparedToolCall;
@@ -51,6 +51,79 @@ pub const REPEATED_CALL_LIMIT: u32 = 3;
 /// Rounds in a row the agent asks the model to continue a response that was
 /// empty or cut off before the turn gives up.
 const MAX_CONTINUATIONS: u32 = 3;
+
+/// Autonomous `/goal` evaluation follow-up rounds allowed inside one user turn.
+const MAX_GOAL_CONTINUATIONS: u32 = 4;
+
+fn is_prose_only_path(path: Option<&str>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    let parts: Vec<&str> = path
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    !parts.is_empty()
+        && parts.into_iter().all(|part| {
+            let lower = part.to_ascii_lowercase();
+            matches!(
+                std::path::Path::new(&lower)
+                    .extension()
+                    .and_then(|ext| ext.to_str()),
+                Some("md" | "markdown" | "txt" | "rst" | "adoc")
+            )
+        })
+}
+
+fn assistant_text_from_blocks(blocks: &[serde_json::Value]) -> String {
+    blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(serde_json::Value::as_str) == Some("text"))
+        .filter_map(|b| b.get("text").and_then(serde_json::Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn pre_finish_harness_note(
+    needs_verification: bool,
+    pending_todos: &[crate::tools::todo::TodoItem],
+) -> Option<String> {
+    if !needs_verification && pending_todos.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if needs_verification {
+        parts.push(
+            "You modified code or configuration files in this turn without running a build, \
+             typecheck, or test command via `bash`. Run the relevant verification check now \
+             (or state explicitly why verification cannot run)."
+                .to_string(),
+        );
+    }
+    if !pending_todos.is_empty() {
+        let items = pending_todos
+            .iter()
+            .map(|item| format!("`{}` ({})", item.content, item.id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(format!(
+            "Unfinished items remain in `todo_write`: {items}. Complete them and update \
+             `todo_write` to `completed`, or explain why they are blocked."
+        ));
+    }
+    Some(format!("[Zest harness check: {}]", parts.join(" ")))
+}
+
+fn goal_continuation_note(criteria: &str) -> String {
+    format!(
+        "[Zest goal check: The active goal is not marked complete yet (\"{criteria}\"). \
+         Continue. Include `{}` when every requirement is met, or `{}` if you are blocked \
+         on user input.]",
+        crate::commands::GOAL_MET_MARKER,
+        crate::commands::GOAL_BLOCKED_MARKER
+    )
+}
 
 /// What the model is told after a response that did not finish, by stop
 /// reason; `None` is an empty response.
@@ -210,6 +283,13 @@ pub struct Agent {
     /// The same advisor registered as `consult_advisor`, kept here so Zest can
     /// also consult it on its own (`docs/plans/advisor.md`, step 2).
     advisor: Option<Arc<ConsultAdvisor>>,
+    /// Session checklist shared with the `todo_write` tool, checked before ending
+    /// a turn while a `/goal` is active, and preserved across context compaction.
+    todo_store: Option<crate::tools::todo::TodoStore>,
+    /// Optional `/goal` acceptance criteria for autonomous multi-round completion.
+    goal: Option<String>,
+    /// Set when the most recent turn emitted `[GOAL_MET]` under an active goal.
+    goal_satisfied: bool,
 }
 
 impl Agent {
@@ -239,7 +319,28 @@ impl Agent {
             turn_usage: None,
             sensitive_tool_ids: Vec::new(),
             advisor: None,
+            todo_store: None,
+            goal: None,
+            goal_satisfied: false,
         }
+    }
+
+    /// Share the checklist store registered on `todo_write` so Zest can guard
+    /// premature completion and preserve unfinished items across compaction.
+    pub fn with_todo_store(mut self, store: crate::tools::todo::TodoStore) -> Self {
+        self.todo_store = Some(store);
+        self
+    }
+
+    /// Configure an active `/goal` criteria string for autonomous continuation.
+    pub fn with_goal(mut self, goal: Option<String>) -> Self {
+        self.goal = goal.map(|g| g.trim().to_string()).filter(|g| !g.is_empty());
+        self
+    }
+
+    /// True when the last completed turn satisfied its active `/goal`.
+    pub fn goal_satisfied(&self) -> bool {
+        self.goal_satisfied
     }
 
     /// Let Zest consult this advisor on its own. Register the same instance as
@@ -458,8 +559,10 @@ impl Agent {
     ///
     /// The summarization request receives the persistence-safe history, so a
     /// sensitive tool result cannot be copied into the durable checkpoint. It
-    /// calls no tools and asks for no thinking: compaction is maintenance, not
-    /// a second agent turn, and it must remain cheap across providers. The tool
+    /// calls no tools and omits the thinking and effort fields: compaction is
+    /// maintenance, not a second agent turn, and it must remain cheap across
+    /// providers. A model whose thinking is always on (Opus 5.5) still thinks,
+    /// at the API's default effort. The tool
     /// list is still declared where that keeps the cached prefix intact — see
     /// `allow_tool_use`, which is what actually forbids the call.
     pub async fn compact_context(&mut self) -> Result<CompactionOutcome> {
@@ -563,7 +666,9 @@ impl Agent {
     /// result cannot be copied into the durable checkpoint, and is fitted to
     /// the context window first: when even the history being summarized is too
     /// long, long tool results are shortened and then the oldest exchanges left
-    /// out. It calls no tools and asks for no thinking, and `cancel` stops it.
+    /// out. It calls no tools and omits the thinking and effort fields (a model
+    /// whose thinking is always on still thinks, at the API's default effort),
+    /// and `cancel` stops it.
     async fn write_checkpoint(
         &mut self,
         history: Vec<Message>,
@@ -664,7 +769,7 @@ impl Agent {
             }
         }
 
-        let summary = completion
+        let mut summary = completion
             .content
             .iter()
             .filter(|block| block.get("type").and_then(|kind| kind.as_str()) == Some("text"))
@@ -677,6 +782,17 @@ impl Agent {
             return Err(HarnessError::Other(
                 "provider returned an empty context checkpoint".into(),
             ));
+        }
+        if let Some(store) = &self.todo_store {
+            let items = crate::tools::todo::snapshot_todos(store);
+            if !items.is_empty() {
+                summary.push_str("\n\n## Active Checklist\n");
+                summary.push_str(&crate::tools::todo::format_todo_checklist(&items));
+            }
+        }
+        if let Some(goal) = &self.goal {
+            summary.push_str("\n\n## Active Goal\n");
+            summary.push_str(goal);
         }
         Ok(summary)
     }
@@ -1026,7 +1142,21 @@ impl Agent {
             self.last_usage = progress.last_usage;
         }
         // A provider-side thread never saw the interruption note.
-        self.provider_session = None;
+        if !self.keeps_session_after(error) {
+            self.provider_session = None;
+        }
+    }
+
+    /// Whether the provider's own session survives this failed turn.
+    ///
+    /// A CLI provider that owns the loop records a user Stop in its own
+    /// session (Codex marks the turn interrupted, Claude Code and Cursor end
+    /// it), and its next prompt carries only the new message. Dropping the
+    /// session there opened a fresh native thread and replayed the whole
+    /// transcript as text. Any other failure, and any API provider, still
+    /// starts over.
+    fn keeps_session_after(&self, error: &HarnessError) -> bool {
+        matches!(error, HarnessError::Cancelled) && self.provider.owns_agent_loop()
     }
 
     async fn run_turn_steps(
@@ -1042,15 +1172,23 @@ impl Agent {
             sensitive: turn_sensitive,
             last_usage,
         } = progress;
+        self.goal_satisfied = false;
         // Zest's own advisor consultations: at most one before a turn that
         // changed files ends, and one after two failed tool calls in a row.
         let mut wrote_files = false;
+        let mut unverified_code_writes = false;
+        let mut user_denied_exec = false;
+        let mut reminded_before_finish = false;
+        let mut goal_continuations = 0u32;
         let mut failure_streak = 0u32;
         let mut reviewed_before_finish = false;
         let mut consulted_on_failures = false;
         // Rounds in a row that ended part-way and were asked to continue.
         let mut continuations = 0u32;
         let mut steps = 0u32;
+        // Why the next request is made, for the usage trace; see
+        // `TaskRequestUsage::trigger`.
+        let mut trigger: &'static str = "step";
         // Set once the step limit is reached: the next round may not call tools.
         let mut wrapping_up = false;
         let mut repeats = RepeatTracker::default();
@@ -1124,6 +1262,7 @@ impl Agent {
             steps += 1;
             if self.max_steps > 0 && steps > self.max_steps && !wrapping_up {
                 wrapping_up = true;
+                trigger = "step_limit";
                 staged.push(Message::user_text(step_limit_note(self.max_steps)));
                 publish_side_context(self, staged, turn_sensitive, on_side_context);
             }
@@ -1156,8 +1295,7 @@ impl Agent {
                         if let Ok(mut ledger) = ledger.lock() {
                             ledger.record_task_request(
                                 task_id,
-                                task_request_usage(
-                                    "agent",
+                                loop_request_usage(
                                     self.provider.id(),
                                     &request,
                                     request_started
@@ -1166,11 +1304,14 @@ impl Agent {
                                         .min(u128::from(u64::MAX))
                                         as u64,
                                     None,
+                                    trigger,
                                 ),
                             );
                         }
                     }
-                    self.provider_session = None;
+                    if !self.keeps_session_after(&e) {
+                        self.provider_session = None;
+                    }
                     // Too long for the model: compact and try the step again,
                     // once.
                     if e.is_context_limit() && !compacted_for_limit && staged.len() >= 4 {
@@ -1223,8 +1364,7 @@ impl Agent {
                     if let Some(task_id) = self.active_usage_task_id.as_deref() {
                         ledger.record_task_request(
                             task_id,
-                            task_request_usage(
-                                "agent",
+                            loop_request_usage(
                                 self.provider.id(),
                                 &request,
                                 request_started
@@ -1233,6 +1373,7 @@ impl Agent {
                                     .min(u128::from(u64::MAX))
                                     as u64,
                                 Some(&completion),
+                                trigger,
                             ),
                         );
                     }
@@ -1247,6 +1388,9 @@ impl Agent {
                 .get_or_insert_with(TurnUsageSummary::default)
                 .record(&completion.usage, completion.usage_available);
             *last_usage = Some(completion.usage.clone());
+            // Whatever asked for this round has been answered; the next one is
+            // an ordinary step unless a harness note below says otherwise.
+            trigger = "step";
 
             // Arguments a model got almost right are repaired here; the rest
             // are answered with an error result below instead of running.
@@ -1281,6 +1425,7 @@ impl Agent {
                         "provider returned an empty assistant response".into(),
                     ));
                 }
+                trigger = "continuation";
                 staged.push(Message::user_text(continuation_note(None)));
                 publish_side_context(self, staged, turn_sensitive, on_side_context);
                 continue;
@@ -1303,6 +1448,39 @@ impl Agent {
 
             match stop {
                 Some("end_turn") | None => {
+                    if !reminded_before_finish {
+                        let mode = self
+                            .policy
+                            .lock()
+                            .map(|guard| guard.mode())
+                            .unwrap_or_default();
+                        // Not for models that check their own work: there the
+                        // note only buys an extra round.
+                        let needs_verification = unverified_code_writes
+                            && !user_denied_exec
+                            && mode != ApprovalMode::Plan
+                            && self.tools.risk("bash").is_some()
+                            && !crate::provider::verifies_unprompted(&self.model);
+                        // The checklist is the model's own; it is held to it
+                        // only while a `/goal` asks for completion.
+                        let pending_todos = if self.goal.is_some() {
+                            self.todo_store
+                                .as_ref()
+                                .map(crate::tools::todo::unfinished_todo_items)
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        if let Some(note) =
+                            pre_finish_harness_note(needs_verification, &pending_todos)
+                        {
+                            reminded_before_finish = true;
+                            trigger = "harness_check";
+                            staged.push(Message::user_text(note));
+                            publish_side_context(self, staged, turn_sensitive, on_side_context);
+                            continue;
+                        }
+                    }
                     if wrote_files && !reviewed_before_finish {
                         reviewed_before_finish = true;
                         let review = self
@@ -1320,9 +1498,26 @@ impl Agent {
                         {
                             // One more round to act on it; the review does not
                             // run again this turn.
+                            trigger = "finish_review";
                             staged.push(Message::user_text(crate::advisor::finish_review_note(
                                 &advice,
                             )));
+                            publish_side_context(self, staged, turn_sensitive, on_side_context);
+                            continue;
+                        }
+                    }
+                    if let Some(criteria) = self.goal.clone() {
+                        let text = assistant_text_from_blocks(&content);
+                        if text.contains(crate::commands::GOAL_MET_MARKER) {
+                            self.goal_satisfied = true;
+                        } else if !text.contains(crate::commands::GOAL_BLOCKED_MARKER)
+                            && goal_continuations < MAX_GOAL_CONTINUATIONS
+                        {
+                            goal_continuations += 1;
+                            // The harness check stays once per turn: a goal
+                            // round does not re-arm it.
+                            trigger = "goal_round";
+                            staged.push(Message::user_text(goal_continuation_note(&criteria)));
                             publish_side_context(self, staged, turn_sensitive, on_side_context);
                             continue;
                         }
@@ -1332,7 +1527,10 @@ impl Agent {
 
                 // A server-side tool hit its iteration cap. Resend as-is; the
                 // server picks up where it left off.
-                Some("pause_turn") => continue,
+                Some("pause_turn") => {
+                    trigger = "pause_turn";
+                    continue;
+                }
 
                 Some("refusal") => {
                     return Err(HarnessError::StoppedEarly(
@@ -1452,6 +1650,16 @@ impl Agent {
                         }
                         if outcome.risk == ToolRisk::Write && !outcome.is_error {
                             wrote_files = true;
+                            if !is_prose_only_path(outcome.path.as_deref()) {
+                                unverified_code_writes = true;
+                            }
+                        }
+                        if matches!(call.name.as_str(), "bash" | "html_preview") {
+                            if outcome.denied {
+                                user_denied_exec = true;
+                            } else if !outcome.is_error {
+                                unverified_code_writes = false;
+                            }
                         }
                         // The advisor's own failures (a spent budget, a timeout)
                         // say nothing about the work, so they neither count nor
@@ -1541,6 +1749,7 @@ impl Agent {
                         }
                     }
                     if reason != "tool_use" {
+                        trigger = "continuation";
                         staged.push(Message::user_text(continuation_note(Some(reason))));
                     }
                     publish_side_context(self, staged, turn_sensitive, on_side_context);
@@ -1554,6 +1763,7 @@ impl Agent {
                     if continuations > MAX_CONTINUATIONS {
                         return Err(stopped_after_continuations(reason));
                     }
+                    trigger = "continuation";
                     staged.push(Message::user_text(continuation_note(Some(reason))));
                     publish_side_context(self, staged, turn_sensitive, on_side_context);
                 }
@@ -1568,7 +1778,7 @@ impl Agent {
                     .get("text")
                     .and_then(serde_json::Value::as_str)
                     .is_some_and(|text| !text.trim().is_empty()),
-                Some("thinking" | "redacted_thinking") | None => false,
+                Some("thinking" | "redacted_thinking" | "reasoning_encrypted") | None => false,
                 Some(_) => true,
             },
         )
@@ -1793,6 +2003,7 @@ impl Agent {
                                 images: outcome.images,
                                 summary: outcome.summary,
                                 failed: outcome.failed,
+                                denied: false,
                             },
                             Err(message) => {
                                 let mut failed = ToolCallOutcome::failed(message, risk);
@@ -1844,12 +2055,19 @@ impl Agent {
                     }
                 }
             }
+            let touched: Vec<String> = prepared
+                .touched_paths()
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
             let outcome = self
                 .run_gated_call(&calls[index], prepared, on_event, cancel)
                 .await;
             if !outcome.is_error {
-                if let Some(path) = outcome.path.as_ref().filter(|path| !path.is_empty()) {
-                    dirty_paths.insert(path.clone());
+                for path in touched {
+                    if !path.is_empty() {
+                        dirty_paths.insert(path);
+                    }
                 }
             }
             slots[index] = Some(outcome);
@@ -1967,6 +2185,7 @@ impl Agent {
                 images: Vec::new(),
                 summary: None,
                 failed: false,
+                denied: false,
             },
             Ok(_) => ToolCallOutcome::failed("the user submitted an empty answer", ToolRisk::Read),
             Err(message) => ToolCallOutcome::failed(message, ToolRisk::Read),
@@ -2043,20 +2262,20 @@ impl Agent {
             match decision {
                 ApprovalDecision::AllowOnce => {}
                 ApprovalDecision::AllowSession => {
-                    // Record against the exact target that was on the card.
-                    if let Ok(mut policy) = self.policy.lock() {
-                        policy.trust(&call.name, &target);
+                    // Record against the exact target that was on the card;
+                    // sensitive secret files remain strictly per-call.
+                    if risk != ToolRisk::Sensitive {
+                        if let Ok(mut policy) = self.policy.lock() {
+                            policy.trust(&call.name, &target);
+                        }
                     }
                 }
                 ApprovalDecision::Deny => {
                     if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
                         return ToolCallOutcome::failed("turn cancelled during approval", risk);
                     }
-                    return ToolCallOutcome::failed(
-                        format!(
-                            "user denied permission to run `{}` ({summary_for_deny})",
-                            call.name
-                        ),
+                    return ToolCallOutcome::denied(
+                        denial_message(&call.name, &summary_for_deny, self.approver.attended()),
                         risk,
                     );
                 }
@@ -2098,6 +2317,7 @@ impl Agent {
                 images: outcome.images,
                 summary: outcome.summary,
                 failed: outcome.failed,
+                denied: false,
             },
             Err(message) => {
                 let mut failed = ToolCallOutcome::failed(message, risk);
@@ -2123,10 +2343,16 @@ struct ToolCallOutcome {
     summary: Option<String>,
     /// The tool ran, but what it ran failed (a non-zero exit).
     failed: bool,
+    /// The approver refused the call: a user said no, or nobody was there to
+    /// ask.
+    denied: bool,
 }
 
 fn should_reprepare(prepared: &PreparedToolCall, dirty_paths: &HashSet<String>) -> bool {
-    !prepared.preview.path.is_empty() && dirty_paths.contains(&prepared.preview.path)
+    prepared
+        .touched_paths()
+        .into_iter()
+        .any(|path| !path.is_empty() && dirty_paths.contains(path))
 }
 
 impl ToolCallOutcome {
@@ -2141,7 +2367,30 @@ impl ToolCallOutcome {
             images: Vec::new(),
             summary: None,
             failed: false,
+            denied: false,
         }
+    }
+
+    fn denied(body: impl Into<String>, risk: ToolRisk) -> Self {
+        Self {
+            denied: true,
+            ..Self::failed(body, risk)
+        }
+    }
+}
+
+/// What the model is told when the approver refused `tool`. An unattended run
+/// has nobody to ask, so it must not read as a person's decision the model
+/// could wait out or ask about again.
+fn denial_message(tool: &str, summary: &str, attended: bool) -> String {
+    if attended {
+        format!("user denied permission to run `{tool}` ({summary})")
+    } else {
+        format!(
+            "`{tool}` was not run ({summary}): this run is unattended, so nothing that needs \
+             approval can run. Only allowlisted inspection and check commands run here. Carry \
+             on without it, and say in your report what you could not do."
+        )
     }
 }
 
@@ -2353,6 +2602,23 @@ pub(crate) fn task_request_usage(
             0
         },
         source_estimates: request_source_estimates(request),
+        trigger: None,
+        stop_reason: completion.and_then(|completion| completion.stop_reason.clone()),
+    }
+}
+
+/// [`task_request_usage`] for a round of the agent loop, labelled with why
+/// the loop made it.
+fn loop_request_usage(
+    provider_id: &str,
+    request: &TurnRequest,
+    elapsed_ms: u64,
+    completion: Option<&Completion>,
+    trigger: &str,
+) -> TaskRequestUsage {
+    TaskRequestUsage {
+        trigger: Some(trigger.to_string()),
+        ..task_request_usage("agent", provider_id, request, elapsed_ms, completion)
     }
 }
 
@@ -2604,6 +2870,9 @@ mod tests {
     #[test]
     fn empty_provider_responses_are_not_assistant_output() {
         assert!(!Agent::has_assistant_output(&[]));
+        assert!(!Agent::has_assistant_output(&[json!({
+            "type": "reasoning_encrypted", "id": "rs_1", "data": "opaque"
+        })]));
         assert!(!Agent::has_assistant_output(&[json!({
             "type": "text",
             "text": "  "
@@ -2923,6 +3192,108 @@ mod tests {
                 provider_session: None,
             })
         }
+    }
+
+    /// A provider that hands back session `thread-1`, fails its second turn
+    /// with `failure`, and records the session each request carried.
+    struct SessionProvider {
+        owns_loop: bool,
+        failure: fn() -> HarnessError,
+        seen: Arc<Mutex<Vec<Option<ProviderSessionRef>>>>,
+    }
+
+    #[async_trait]
+    impl Provider for SessionProvider {
+        fn id(&self) -> &str {
+            "session-test"
+        }
+
+        fn default_model(&self) -> &str {
+            "fake-model"
+        }
+
+        fn auth_status(&self) -> AuthStatus {
+            AuthStatus::Ready { account: None }
+        }
+
+        fn owns_agent_loop(&self) -> bool {
+            self.owns_loop
+        }
+
+        async fn stream_turn(
+            &self,
+            req: &TurnRequest,
+            _on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
+        ) -> Result<Completion> {
+            let turn = {
+                let mut seen = self.seen.lock().unwrap();
+                seen.push(req.provider_session.clone());
+                seen.len()
+            };
+            if turn == 2 {
+                return Err((self.failure)());
+            }
+            Ok(Completion {
+                content: vec![json!({ "type": "text", "text": "done" })],
+                stop_reason: Some("end_turn".into()),
+                usage: Usage::default(),
+                usage_available: false,
+                limits: None,
+                served_model: None,
+                provider_session: Some(ProviderSessionRef::CodexAppServer {
+                    thread_id: "thread-1".into(),
+                }),
+            })
+        }
+    }
+
+    /// Runs three turns with the second one failing, and returns the session
+    /// the third turn was sent with.
+    async fn session_after_a_failed_turn(
+        owns_loop: bool,
+        failure: fn() -> HarnessError,
+    ) -> Option<ProviderSessionRef> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider: Arc<dyn Provider> = Arc::new(SessionProvider {
+            owns_loop,
+            failure,
+            seen: seen.clone(),
+        });
+        let mut agent = Agent::new(provider, ToolRegistry::new());
+        for prompt in ["first", "second", "third"] {
+            let _ = agent
+                .send_user_cancellable(Message::user_text(prompt), &mut |_| {}, None, None, None)
+                .await;
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        seen[2].clone()
+    }
+
+    /// The reported failure: after a Stop, the next Codex, Claude Code or
+    /// Cursor turn opened a fresh native thread and replayed the transcript.
+    #[tokio::test]
+    async fn a_cli_session_survives_a_user_stop() {
+        assert_eq!(
+            session_after_a_failed_turn(true, || HarnessError::Cancelled).await,
+            Some(ProviderSessionRef::CodexAppServer {
+                thread_id: "thread-1".into()
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_or_an_api_provider_still_starts_over() {
+        assert_eq!(
+            session_after_a_failed_turn(true, || HarnessError::Other("boom".into())).await,
+            None,
+            "a failure is not a stop"
+        );
+        assert_eq!(
+            session_after_a_failed_turn(false, || HarnessError::Cancelled).await,
+            None,
+            "an API provider's thread never saw the interruption note"
+        );
     }
 
     type CapabilityObservations = Arc<Mutex<Vec<(Option<String>, usize)>>>;
@@ -4706,6 +5077,309 @@ mod tests {
                 .unwrap();
             assert!(strong.requests().is_empty());
             assert_eq!(chat.requests().len(), 2);
+        }
+
+        struct FakeBash;
+        #[async_trait::async_trait]
+        impl Tool for FakeBash {
+            fn name(&self) -> &str {
+                "bash"
+            }
+            fn description(&self) -> &str {
+                "run command"
+            }
+            fn input_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "properties": {"command": {"type": "string"}, "cwd": {"type": "string"}}})
+            }
+            fn risk(&self) -> ToolRisk {
+                ToolRisk::Exec
+            }
+            fn prepare(
+                &self,
+                input: serde_json::Value,
+            ) -> std::result::Result<PreparedToolCall, String> {
+                Ok(PreparedToolCall::plain("bash", ToolRisk::Exec, input).auto_eligible(true))
+            }
+            async fn run(&self, _: serde_json::Value) -> std::result::Result<ToolOutcome, String> {
+                Ok(ToolOutcome::text("exit 0"))
+            }
+        }
+
+        struct CodeWriter(&'static str);
+        #[async_trait::async_trait]
+        impl Tool for CodeWriter {
+            fn name(&self) -> &str {
+                "write_code"
+            }
+            fn description(&self) -> &str {
+                "write file"
+            }
+            fn input_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            fn risk(&self) -> ToolRisk {
+                ToolRisk::Write
+            }
+            fn prepare(
+                &self,
+                input: serde_json::Value,
+            ) -> std::result::Result<PreparedToolCall, String> {
+                Ok(PreparedToolCall::plain_with_preview(
+                    "write_code",
+                    ToolRisk::Write,
+                    input,
+                    crate::tools::approval::ApprovalPreview {
+                        path: self.0.into(),
+                        summary: format!("write {}", self.0),
+                        diff: String::new(),
+                    },
+                ))
+            }
+            async fn run(&self, _: serde_json::Value) -> std::result::Result<ToolOutcome, String> {
+                Ok(ToolOutcome::text("wrote file"))
+            }
+        }
+
+        #[tokio::test]
+        async fn unverified_code_write_triggers_one_verification_nudge_when_bash_is_registered() {
+            let chat = Replay::new(
+                "chat",
+                vec![
+                    calls(&["write_code"]),
+                    text("Edited src/lib.rs."),
+                    calls(&["bash"]),
+                    text("Verified with cargo test."),
+                ],
+            );
+            let mut tools = ToolRegistry::new();
+            tools.register(Arc::new(CodeWriter("src/lib.rs")));
+            tools.register(Arc::new(FakeBash));
+            let mut agent = Agent::new(chat.clone(), tools)
+                .with_approver(Arc::new(AllowApprover))
+                .with_policy(Arc::new(Mutex::new(ApprovalPolicy::new(
+                    ApprovalMode::Auto,
+                ))));
+            agent.send("Fix bug", &mut |_| {}).await.unwrap();
+            let reqs = chat.requests();
+            assert_eq!(reqs.len(), 4);
+            assert!(last_text(&reqs[2]).contains("[Zest harness check:"));
+        }
+
+        #[tokio::test]
+        async fn prose_only_edit_does_not_trigger_verification_nudge() {
+            let chat = Replay::new(
+                "chat",
+                vec![calls(&["write_code"]), text("Updated README.md.")],
+            );
+            let mut tools = ToolRegistry::new();
+            tools.register(Arc::new(CodeWriter("README.md")));
+            tools.register(Arc::new(FakeBash));
+            let mut agent = Agent::new(chat.clone(), tools)
+                .with_approver(Arc::new(AllowApprover))
+                .with_policy(Arc::new(Mutex::new(ApprovalPolicy::new(
+                    ApprovalMode::Auto,
+                ))));
+            agent.send("Update docs", &mut |_| {}).await.unwrap();
+            assert_eq!(chat.requests().len(), 2);
+        }
+
+        #[tokio::test]
+        async fn unfinished_todos_nudge_once_and_goal_loops_until_goal_met() {
+            let todo_store: crate::tools::todo::TodoStore = Arc::default();
+            {
+                let mut guard = todo_store.lock().unwrap();
+                guard.push(crate::tools::todo::TodoItem {
+                    id: "1".into(),
+                    content: "Pass unit tests".into(),
+                    status: crate::tools::todo::TodoStatus::InProgress,
+                });
+            }
+            let chat = Replay::new(
+                "chat",
+                vec![
+                    text("Step 1 done."),
+                    Completion {
+                        content: vec![serde_json::json!({
+                            "type": "tool_use",
+                            "id": "todo-1",
+                            "name": "todo_write",
+                            "input": { "todos": [{ "id": "1", "content": "Pass unit tests", "status": "completed" }] }
+                        })],
+                        stop_reason: Some("tool_use".into()),
+                        usage: Usage::default(),
+                        usage_available: false,
+                        limits: None,
+                        served_model: None,
+                        provider_session: None,
+                    },
+                    text("Almost done."),
+                    text("All unit tests pass. [GOAL_MET]"),
+                ],
+            );
+            let mut tools = ToolRegistry::new();
+            crate::tools::register_todo_tool(&mut tools, todo_store.clone());
+            let mut agent = Agent::new(chat.clone(), tools)
+                .with_todo_store(todo_store)
+                .with_goal(Some("All unit tests pass".into()));
+            agent.send("Finish task", &mut |_| {}).await.unwrap();
+            assert!(agent.goal_satisfied());
+            let reqs = chat.requests();
+            assert_eq!(reqs.len(), 4);
+            assert!(last_text(&reqs[1]).contains("Unfinished items remain in `todo_write`"));
+            assert!(last_text(&reqs[3]).contains("[Zest goal check:"));
+        }
+
+        fn code_agent(chat: Arc<Replay>, approver: Arc<dyn Approver>, mode: ApprovalMode) -> Agent {
+            let mut tools = ToolRegistry::new();
+            tools.register(Arc::new(CodeWriter("src/lib.rs")));
+            tools.register(Arc::new(FakeBash));
+            Agent::new(chat, tools)
+                .with_approver(approver)
+                .with_policy(Arc::new(Mutex::new(ApprovalPolicy::new(mode))))
+        }
+
+        /// Each round in the usage trace says why it was made and how it ended,
+        /// so the cost of a harness note can be read from the trace.
+        #[tokio::test]
+        async fn usage_trace_labels_harness_rounds_and_records_stop_reasons() {
+            let chat = Replay::new(
+                "chat",
+                vec![
+                    calls(&["write_code"]),
+                    text("Edited src/lib.rs."),
+                    calls(&["bash"]),
+                    text("Checked."),
+                ],
+            );
+            let ledger = Arc::new(Mutex::new(Ledger::default()));
+            let mut agent = code_agent(chat.clone(), Arc::new(AllowApprover), ApprovalMode::Auto)
+                .with_ledger(ledger.clone());
+            agent.send("Fix bug", &mut |_| {}).await.unwrap();
+            let ledger = ledger.lock().unwrap();
+            let requests = &ledger.tasks()[0].requests;
+            let triggers: Vec<_> = requests
+                .iter()
+                .map(|request| request.trigger.as_deref())
+                .collect();
+            assert_eq!(
+                triggers,
+                [
+                    Some("step"),
+                    Some("step"),
+                    Some("harness_check"),
+                    Some("step")
+                ]
+            );
+            let stops: Vec<_> = requests
+                .iter()
+                .map(|request| request.stop_reason.as_deref())
+                .collect();
+            assert_eq!(
+                stops,
+                [
+                    Some("tool_use"),
+                    Some("end_turn"),
+                    Some("tool_use"),
+                    Some("end_turn")
+                ]
+            );
+        }
+
+        /// The Opus 5 line checks its own work; a reminder only buys a round.
+        #[tokio::test]
+        async fn opus_5_line_gets_no_verification_nudge() {
+            let chat = Replay::new(
+                "chat",
+                vec![calls(&["write_code"]), text("Edited src/lib.rs.")],
+            );
+            let mut agent = code_agent(chat.clone(), Arc::new(AllowApprover), ApprovalMode::Auto);
+            agent.model = "claude-opus-5-5".into();
+            agent.send("Fix bug", &mut |_| {}).await.unwrap();
+            assert_eq!(chat.requests().len(), 2);
+        }
+
+        /// Without a `/goal`, the checklist is the model's own business.
+        #[tokio::test]
+        async fn unfinished_todos_without_a_goal_do_not_hold_the_turn() {
+            let todo_store: crate::tools::todo::TodoStore = Arc::default();
+            todo_store
+                .lock()
+                .unwrap()
+                .push(crate::tools::todo::TodoItem {
+                    id: "1".into(),
+                    content: "Pass unit tests".into(),
+                    status: crate::tools::todo::TodoStatus::InProgress,
+                });
+            let chat = Replay::new("chat", vec![text("Step 1 done.")]);
+            let mut tools = ToolRegistry::new();
+            crate::tools::register_todo_tool(&mut tools, todo_store.clone());
+            let mut agent = Agent::new(chat.clone(), tools).with_todo_store(todo_store);
+            agent.send("Finish task", &mut |_| {}).await.unwrap();
+            assert_eq!(chat.requests().len(), 1);
+        }
+
+        /// One harness check per turn: a `/goal` round does not re-arm it.
+        #[tokio::test]
+        async fn goal_round_does_not_rearm_the_harness_check() {
+            let chat = Replay::new(
+                "chat",
+                vec![
+                    calls(&["write_code"]),
+                    text("Edited."),
+                    text("Still editing."),
+                    text("Done. [GOAL_MET]"),
+                ],
+            );
+            let mut agent = code_agent(chat.clone(), Arc::new(AllowApprover), ApprovalMode::Auto)
+                .with_goal(Some("The bug is fixed".into()));
+            agent.send("Fix bug", &mut |_| {}).await.unwrap();
+            assert!(agent.goal_satisfied());
+            let reqs = chat.requests();
+            assert_eq!(reqs.len(), 4);
+            assert!(last_text(&reqs[2]).contains("[Zest harness check:"));
+            assert!(last_text(&reqs[3]).contains("[Zest goal check:"));
+        }
+
+        /// Allows writes and refuses everything else, with nobody to ask.
+        struct UnattendedWritesOnly;
+
+        #[async_trait]
+        impl Approver for UnattendedWritesOnly {
+            async fn decide(&self, request: &ApprovalRequest) -> ApprovalDecision {
+                if request.risk == ToolRisk::Write {
+                    ApprovalDecision::AllowOnce
+                } else {
+                    ApprovalDecision::Deny
+                }
+            }
+            fn attended(&self) -> bool {
+                false
+            }
+        }
+
+        /// A refusal in an unattended run says so instead of blaming a user,
+        /// and still counts as a denied check, so no reminder follows it.
+        #[tokio::test]
+        async fn unattended_denial_names_the_run_and_suppresses_the_check_nudge() {
+            let chat = Replay::new(
+                "chat",
+                vec![
+                    calls(&["write_code"]),
+                    calls(&["bash"]),
+                    text("Could not run the checks."),
+                ],
+            );
+            let mut agent = code_agent(
+                chat.clone(),
+                Arc::new(UnattendedWritesOnly),
+                ApprovalMode::Manual,
+            );
+            agent.send("Fix bug", &mut |_| {}).await.unwrap();
+            let reqs = chat.requests();
+            assert_eq!(reqs.len(), 3);
+            let wire = serde_json::to_string(&reqs[2].messages).unwrap();
+            assert!(wire.contains("this run is unattended"), "{wire}");
+            assert!(!wire.contains("user denied permission"), "{wire}");
         }
     }
 }

@@ -4,6 +4,7 @@
 //! snapshot. A chat worktree is different: it starts at a committed HEAD and
 //! stays on disk until the user deliberately removes it.
 
+use crate::process_job::HideConsoleWindow;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -165,6 +166,7 @@ pub fn create_chat_worktree(source: &Path, storage: &Path) -> Result<ChatWorktre
     let path = storage.join(&id);
     let branch = format!("zest/{id}");
     let output = Command::new("git")
+        .hide_console_window()
         .args(["worktree", "add", "-b", &branch, "--"])
         .arg(&path)
         .arg(&head)

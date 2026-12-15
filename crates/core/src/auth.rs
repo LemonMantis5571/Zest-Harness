@@ -20,6 +20,8 @@
 //! still authenticate in their own tools; Zest never exchanges those tokens or
 //! presents a worker session as the parent.
 
+#[cfg(windows)]
+use crate::process_job::HideConsoleWindow;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
@@ -178,6 +180,7 @@ fn terminate_login_child(child: &mut Child) -> std::io::Result<()> {
     {
         let pid = child.id().to_string();
         let tree_status = Command::new("taskkill")
+            .hide_console_window()
             .args(["/PID", &pid, "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

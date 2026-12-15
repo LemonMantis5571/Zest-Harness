@@ -112,7 +112,8 @@ impl Board {
             while events.changed().await.is_ok() {
                 if this
                     .update(cx, |ws, cx| {
-                        if ws.panel == Panel::Delegation {
+                        ws.check_delegations(cx);
+                        if ws.shows(Panel::Delegation) {
                             ws.load_board(false, cx);
                         }
                     })
@@ -372,7 +373,7 @@ impl Workspace {
             body = body.child(crate::ui::hint("Another coordinator owns this project. Cards are read-only."));
         }
         if b.busy {
-            body = body.child(crate::ui::hint("Updating delegation…"));
+            body = body.child(crate::ui::loading_row("board-loading", "Updating delegation…"));
         }
         if !b.message.is_empty() {
             body = body.child(b.message.clone());

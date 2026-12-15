@@ -21,6 +21,7 @@ mod wv;
 mod web_content;
 mod web_window;
 mod artifact;
+mod visual;
 mod icons_generated;
 mod theme;
 mod ui;
@@ -97,23 +98,27 @@ fn parse_args() -> Args {
 }
 
 struct Msg {
-    artifacts: Vec<std::sync::Arc<zest_core::html::HtmlDocument>>,
+    artifacts: Vec<artifact::Artifact>,
     user: bool,
     doc: Rc<Doc>,
     attachments: usize,
     /// Set for reasoning and tool rows; `doc` is then the row's body.
     trace: Option<Trace>,
+    /// Folded away behind a "Worked for ..." row; rendered as nothing until it opens.
+    hidden: bool,
+    /// When a saved step started and finished (ms since the epoch), for its fold's duration.
+    span: Option<(u64, u64)>,
 }
 
 impl Msg {
     fn user(text: &str, attachments: usize) -> Self {
-        Msg { user: true, doc: Rc::new(Doc::plain(text)), attachments, trace: None, artifacts: Vec::new() }
+        Msg { user: true, doc: Rc::new(Doc::plain(text)), attachments, trace: None, artifacts: Vec::new(), hidden: false, span: None }
     }
     fn assistant(doc: Doc) -> Self {
-        Msg { user: false, doc: Rc::new(doc), attachments: 0, trace: None, artifacts: Vec::new() }
+        Msg { user: false, doc: Rc::new(doc), attachments: 0, trace: None, artifacts: Vec::new(), hidden: false, span: None }
     }
     fn trace(trace: Trace, doc: Doc) -> Self {
-        Msg { user: false, doc: Rc::new(doc), attachments: 0, trace: Some(trace), artifacts: Vec::new() }
+        Msg { user: false, doc: Rc::new(doc), attachments: 0, trace: Some(trace), artifacts: Vec::new(), hidden: false, span: None }
     }
 }
 
@@ -145,6 +150,7 @@ struct QueuedPrompt {
     text: String,
     images: usize,
     attachments: usize,
+    steer: bool,
 }
 
 struct Root {
@@ -171,6 +177,8 @@ struct Root {
     live_text: String,
     /// Reserve the turn before sending to Tokio, including the gap before Start arrives.
     turn_active: bool,
+    turn_started_at: Option<Instant>,
+    turn_clock_task: Option<Task<()>>,
     stop_requested: bool,
     pending: VecDeque<QueuedPrompt>,
     next_prompt_id: usize,
@@ -190,6 +198,17 @@ struct Root {
     checkout_branch: Option<String>,
     /// The counts the user dismissed the branch strip at; it returns when they change.
     strip_hidden: Option<zest_core::workspace_changes::GitDiffStats>,
+    /// Where the composer's model chip was last painted, so the model picker opens on it
+    /// wherever the window has moved it since.
+    pub model_chip: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    /// Cached project-relative `(path, is_dir)` entries for `@file` / `@folder` autocomplete.
+    mention_paths: std::sync::Arc<Vec<(String, bool)>>,
+    /// Highlighted index in the active `/slash` or `@mention` popup.
+    popup_selected: usize,
+    /// Composer text when the user pressed Esc to dismiss the popup (resets on next edit).
+    popup_dismissed_text: Option<String>,
+    /// Recently copied message index for brief checkmark feedback.
+    copied_msg: Option<usize>,
 }
 
 fn pct(v: &mut Vec<u64>, p: f64) -> f64 {
@@ -210,7 +229,7 @@ impl Root {
                 msgs.push(match i % 6 {
                     0 => Msg::user(&seed::user_text(i), 0),
                     1 => Msg::trace(
-                        Trace { kind: TraceKind::Thinking { live: false, secs: 2. + (i % 7) as f32 }, title: String::new(), open: false },
+                        Trace { kind: TraceKind::Thinking { live: false, secs: 2. + (i % 7) as f32 }, title: String::new(), open: false, user_toggled: false },
                         Doc::plain(&seed::think_text(i)),
                     ),
                     2..=4 => {
@@ -218,9 +237,10 @@ impl Root {
                         let status = if t.is_error { ToolStatus::Error } else { ToolStatus::Ok };
                         Msg::trace(
                             Trace {
-                                kind: TraceKind::Tool { name: t.name.to_string(), id: format!("h{i}"), status, secs: t.delay_ms as f32 / 40. },
-                                title: first_line(&t.summary),
+                                kind: TraceKind::Tool { name: t.name.to_string(), status, secs: t.delay_ms as f32 / 40. },
+                                title: crate::view::summary_title(&t.summary),
                                 open: false,
+                                user_toggled: false,
                             },
                             tool_body(&t.summary, t.diff.as_deref()),
                         )
@@ -240,7 +260,7 @@ impl Root {
         }
         println!("seed: {} messages parsed+highlighted in {:?}", msgs.len(), t.elapsed());
 
-        let list = ListState::new(msgs.len(), ListAlignment::Bottom, px(800.));
+        let list = ListState::new(msgs.len(), ListAlignment::Top, px(800.));
         list.set_follow_mode(FollowMode::Tail);
         let composer = cx.new(Composer::new);
         let decision_input = cx.new(Composer::new);
@@ -248,9 +268,9 @@ impl Root {
         queue_input.update(cx, |c, _| c.placeholder = "Edit queued message");
         cx.subscribe(&queue_input, |this, _, ev: &ComposerEvent, cx| {
             if let Some(id) = this.editing.take() {
-                if let ComposerEvent::Send { text, .. } = ev {
+                if let ComposerEvent::Send { text, .. } | ComposerEvent::Steer { text, .. } = ev {
                     if let Some(chat) = &this.native {
-                        match chat.edit(|t| t.update_input(&id, text).map_err(zest_core::HarnessError::Other)) {
+                        match chat.update_queued_input(&id, text) {
                             Ok(true) => { if let Some(p) = this.pending.iter_mut().find(|p| p.saved_id.as_ref() == Some(&id)) { p.text = text.clone(); } }
                             Ok(false) => {}
                             Err(e) => this.note = e.to_string(),
@@ -264,16 +284,25 @@ impl Root {
         let side_input = cx.new(Composer::new);
         side_input.update(cx, |c, _| c.placeholder = "Ask a side question");
         cx.subscribe(&side_input, |this, _, ev: &ComposerEvent, cx| match ev {
-            ComposerEvent::Send { text, .. } => this.ask_side(text, cx),
+            ComposerEvent::Send { text, .. } | ComposerEvent::Steer { text, .. } => this.ask_side(text, cx),
             ComposerEvent::Stop => this.side.cancel_current(),
+            ComposerEvent::Navigate(_)
+            | ComposerEvent::PasteFiles(_)
+            | ComposerEvent::PopupNav(_)
+            | ComposerEvent::PopupAccept
+            | ComposerEvent::PopupDismiss => {}
         }).detach();
         cx.subscribe(&decision_input, |this, _, ev: &ComposerEvent, cx| {
-            if let ComposerEvent::Send { text, .. } = ev {
+            if let ComposerEvent::Send { text, .. } | ComposerEvent::Steer { text, .. } = ev {
                 if !text.is_empty() && this.cards.front().is_some_and(|card| matches!(card.request, interaction::Request::Question { .. })) {
                     this.respond(interaction::Response::Answer(vec![text.clone()]), cx);
                 }
             }
         }).detach();
+        cx.observe(&composer, |this, _, cx| {
+            this.sync_popup_state(cx);
+        })
+        .detach();
         cx.subscribe(&composer, |this, _, ev: &ComposerEvent, cx| match ev {
             ComposerEvent::Send { text, images } => {
                 if this.native.is_some() {
@@ -282,7 +311,23 @@ impl Root {
                     this.send(text.clone(), images.len(), cx);
                 }
             }
+            ComposerEvent::Steer { text, images } => {
+                if this.native.is_some() {
+                    this.steer_native(text, images, cx);
+                } else {
+                    this.send(text.clone(), images.len(), cx);
+                }
+            }
+            ComposerEvent::PasteFiles(paths) => {
+                if this.native.is_some() {
+                    this.attach_paths(paths.clone(), cx);
+                }
+            }
+            ComposerEvent::PopupNav(delta) => this.step_popup_selection(*delta, cx),
+            ComposerEvent::PopupAccept => this.accept_active_popup(cx),
+            ComposerEvent::PopupDismiss => this.dismiss_active_popup(cx),
             ComposerEvent::Stop => this.stop(cx),
+            ComposerEvent::Navigate(_) => {}
         })
         .detach();
 
@@ -300,6 +345,8 @@ impl Root {
             }
             let _ = this.update(cx, |root, cx| {
                 root.turn_active = false;
+                root.turn_started_at = None;
+                root.turn_clock_task = None;
                 root.stop_requested = false;
                 cx.notify();
             });
@@ -329,6 +376,8 @@ impl Root {
             live: None,
             live_text: String::new(),
             turn_active: false,
+            turn_started_at: None,
+            turn_clock_task: None,
             stop_requested: false,
             pending: VecDeque::new(),
             next_prompt_id: 0,
@@ -343,6 +392,11 @@ impl Root {
             git_stats: None,
             checkout_branch: None,
             strip_hidden: None,
+            model_chip: Default::default(),
+            mention_paths: std::sync::Arc::new(Vec::new()),
+            popup_selected: 0,
+            popup_dismissed_text: None,
+            copied_msg: None,
         }
     }
 
@@ -357,7 +411,7 @@ impl Root {
         let start_now = !self.turn_active && self.pending.is_empty();
         let id = self.next_prompt_id;
         self.next_prompt_id += 1;
-        self.pending.push_back(QueuedPrompt { id, text, images, attachments: images, saved_id: None });
+        self.pending.push_back(QueuedPrompt { id, text, images, attachments: images, saved_id: None, steer: false });
         if start_now {
             self.start_next();
         }
@@ -380,6 +434,7 @@ impl Root {
         let prompt = self.pending.pop_front().unwrap();
         if self.editing == prompt.saved_id { self.editing = None; }
         self.turn_active = true;
+        self.turn_started_at = Some(Instant::now());
         self.native_start = native_start;
         self.push(Msg::user(&prompt.text, prompt.images));
         self.list.set_follow_mode(FollowMode::Tail);
@@ -421,9 +476,19 @@ impl Root {
                     self.update_activity(id, title, status);
                     dirty = true;
                 }
+                EvKind::SteerApplied { id, text } => {
+                    self.pending.retain(|p| p.saved_id.as_deref() != Some(id.as_str()));
+                    self.update_activity(
+                        format!("steer/{id}"),
+                        format!("Steered: {}", first_line(&text)),
+                        "done".into(),
+                    );
+                    dirty = true;
+                }
                 EvKind::Start => {
                     // The answer row is pushed on the first text token, after any reasoning and tool rows.
                     self.turn_active = true;
+                    self.turn_started_at.get_or_insert_with(Instant::now);
                     self.live = None;
                     self.think = None;
                     self.tools.clear();
@@ -439,7 +504,13 @@ impl Root {
                 }
                 EvKind::Thinking(t) => {
                     if self.think.is_none() {
-                        let row = Trace { kind: TraceKind::Thinking { live: true, secs: 0. }, title: String::new(), open: false };
+                        // Match pre-GPUI ThinkingReasoning: open while streaming, auto-fold when settled.
+                        let row = Trace {
+                            kind: TraceKind::Thinking { live: true, secs: 0. },
+                            title: String::new(),
+                            open: true,
+                            user_toggled: false,
+                        };
                         let ix = self.push(Msg::trace(row, Doc::default()));
                         self.think = Some((ix, String::new(), Instant::now()));
                     }
@@ -456,9 +527,10 @@ impl Root {
                 EvKind::ToolStart { id, name } => {
                     self.finish_think();
                     let row = Trace {
-                        kind: TraceKind::Tool { name, id: id.clone(), status: ToolStatus::Running, secs: 0. },
+                        kind: TraceKind::Tool { name, status: ToolStatus::Running, secs: 0. },
                         title: String::new(),
                         open: false,
+                        user_toggled: false,
                     };
                     let ix = self.push(Msg::trace(row, Doc::default()));
                     self.tools.push((id, ix, Instant::now()));
@@ -468,12 +540,12 @@ impl Root {
                     if let Some(pos) = self.tools.iter().position(|t| t.0 == id) {
                         let (_, ix, started) = self.tools.remove(pos);
                         let m = &mut self.msgs[ix];
-                        m.artifacts.extend(artifact);
+                        m.artifacts.extend(artifact.map(crate::artifact::Artifact::Html));
                         m.doc = Rc::new(tool_body(&summary, diff.as_deref()));
                         if let Some(Trace { kind: TraceKind::Tool { status, secs, .. }, title, .. }) = m.trace.as_mut() {
                             *status = if is_error { ToolStatus::Error } else { ToolStatus::Ok };
                             *secs = started.elapsed().as_secs_f32();
-                            *title = first_line(&summary);
+                            *title = crate::view::summary_title(&summary);
                         }
                         self.list.remeasure_items(ix..ix + 1);
                     }
@@ -494,6 +566,8 @@ impl Root {
                     self.refresh_git_stats(cx);
                     self.finish_think();
                     self.turn_active = false;
+                    self.turn_started_at = None;
+                    self.turn_clock_task = None;
                     self.turns_done += 1;
                     if let Some(ix) = self.live.take() {
                         self.reparse(ix);
@@ -530,7 +604,8 @@ impl Root {
         }
     }
 
-    /// Closes the running reasoning row: final text and duration, header relabelled "Thought".
+    /// Closes the running reasoning row: final text and duration, header relabelled "Thought",
+    /// and auto-folds unless the user explicitly toggled it.
     fn finish_think(&mut self) {
         if let Some((ix, buf, started)) = self.think.take() {
             let secs = started.elapsed().as_secs_f32();
@@ -538,6 +613,9 @@ impl Root {
             m.doc = Rc::new(Doc::plain(&buf));
             if let Some(tr) = m.trace.as_mut() {
                 tr.kind = TraceKind::Thinking { live: false, secs };
+                if !tr.user_toggled {
+                    tr.open = false;
+                }
             }
             self.list.remeasure_items(ix..ix + 1);
         }
@@ -546,9 +624,70 @@ impl Root {
     fn toggle_trace(&mut self, ix: usize, cx: &mut Context<Self>) {
         if let Some(tr) = self.msgs.get_mut(ix).and_then(|m| m.trace.as_mut()) {
             tr.open = !tr.open;
-            self.list.remeasure_items(ix..ix + 1);
+            tr.user_toggled = true;
+            // A fold's steps are the rows right after it: show or hide them with it.
+            let (open, steps) = match tr.kind {
+                TraceKind::Fold { steps, .. } => (tr.open, steps),
+                _ => (tr.open, 0),
+            };
+            let end = (ix + 1 + steps).min(self.msgs.len());
+            for m in &mut self.msgs[ix + 1..end] {
+                m.hidden = !open;
+            }
+            self.list.remeasure_items(ix..end.max(ix + 1));
             cx.notify();
         }
+    }
+
+    /// Ticks once per second while a native turn is running so `WorkingIndicator`
+    /// keeps its elapsed clock live, and drops immediately when the turn ends.
+    fn sync_turn_clock(&mut self, cx: &mut Context<Self>) {
+        if !(self.turn_active && self.native.is_some()) {
+            self.turn_clock_task = None;
+            return;
+        }
+        self.turn_started_at.get_or_insert_with(Instant::now);
+        if self.turn_clock_task.is_some() {
+            return;
+        }
+        self.turn_clock_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let keep_going = this
+                    .update(cx, |r, cx| {
+                        if !r.turn_active {
+                            r.turn_clock_task = None;
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Short description of what the running turn is doing right now, for `WorkingIndicator`.
+    fn current_working_action(&self) -> Option<String> {
+        if self.stop_requested {
+            return None;
+        }
+        if let Some((_, ix, _)) = self.tools.last()
+            && let Some(Trace { kind: TraceKind::Tool { name, .. }, .. }) =
+                self.msgs.get(*ix).and_then(|m| m.trace.as_ref())
+        {
+            return Some(name.replace('_', " "));
+        }
+        if self.think.is_some() {
+            return Some("Thinking".to_string());
+        }
+        if self.compacting {
+            return Some("Compacting context".to_string());
+        }
+        None
     }
 
     fn reparse(&mut self, ix: usize) {
@@ -664,15 +803,44 @@ impl Root {
         let pos = self.shared.borrow().exact_pos_at(p);
         let Some(pos) = pos else { return };
         let Some(unit) = self.msgs.get(pos.msg).and_then(|m| m.doc.units.get(pos.unit)) else { return };
+        let project_root = self.native.as_ref().map(|c| c.project.path.clone());
         for (r, k) in &unit.spans {
-            if let md::SpanKind::Link(url) = k {
-                if r.contains(&pos.off) && (url.starts_with("http://") || url.starts_with("https://")) {
-                    self.last_link = Some(url.clone());
-                    if !self.args.selftest {
-                        cx.open_url(url);
+            if !r.contains(&pos.off) {
+                continue;
+            }
+            match k {
+                md::SpanKind::Link(url) => {
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        self.last_link = Some(url.clone());
+                        if !self.args.selftest {
+                            cx.open_url(url);
+                        }
+                        return;
                     }
-                    return;
+                    if let Some(root) = &project_root
+                        && let Some((rel_path, line)) = native_view::parse_local_file_ref(url, root)
+                    {
+                        self.last_link = Some(url.clone());
+                        cx.emit(native_view::OpenLocalFile { rel_path, line });
+                        return;
+                    }
                 }
+                md::SpanKind::Code => {
+                    if let Some(root) = &project_root
+                        && r.end <= unit.text.len()
+                        && unit.text.is_char_boundary(r.start)
+                        && unit.text.is_char_boundary(r.end)
+                    {
+                        let token = &unit.text[r.clone()];
+                        if let Some((rel_path, line)) = native_view::parse_local_file_ref(token, root)
+                        {
+                            self.last_link = Some(token.to_string());
+                            cx.emit(native_view::OpenLocalFile { rel_path, line });
+                            return;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -753,7 +921,7 @@ impl Root {
     fn remove_queued(&mut self, id: usize, cx: &mut Context<Self>) {
         if let Some(chat) = &self.native {
             if let Some(saved_id) = self.pending.iter().find(|p| p.id == id).and_then(|p| p.saved_id.as_ref()) {
-                if let Err(e) = chat.edit(|t| Ok(t.remove_input(saved_id))) {
+                if let Err(e) = chat.remove_queued_input(saved_id) {
                     self.note = e.to_string();
                     cx.notify();
                     return;
@@ -783,6 +951,14 @@ impl Root {
             .flex()
             .justify_between()
             .child(format!("Queued ({})", self.pending.len()))
+            .when(self.turn_active && self.native.is_some(), |d| {
+                d.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(crate::theme::muted_foreground()))
+                        .child("Ctrl+Enter to steer mid-turn"),
+                )
+            })
             .when(!self.turn_active && !self.cmd_tx.is_closed(), |d| {
                 d.child(
                     div().id("resume-queue").tab_index(0).role(Role::Button)
@@ -795,8 +971,10 @@ impl Root {
                         })),
                 )
             });
+        let turn_active = self.turn_active;
         let rows = self.pending.iter().map(|prompt| {
             let id = prompt.id;
+            let is_steer = prompt.steer;
             let mut label = first_line(&prompt.text);
             if prompt.images > 0 {
                 if !label.is_empty() {
@@ -811,8 +989,28 @@ impl Root {
             }
             let remove_label = format!("Remove queued message: {label}");
             let saved_id = prompt.saved_id.clone();
+            let steer_key = saved_id.clone();
             div().flex().items_center().gap_2()
+                .when(is_steer, |d| {
+                    d.child(
+                        div()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(crate::theme::alpha(crate::theme::primary(), 0.18))
+                            .text_size(px(10.5))
+                            .text_color(rgb(crate::theme::primary_hover()))
+                            .child("Steer"),
+                    )
+                })
                 .child(div().flex_1().min_w_0().truncate().child(label))
+                .when(turn_active && !is_steer, |d| {
+                    d.when_some(steer_key, |d, key| {
+                        d.child(native_view::button(("steer-queued", id), "Steer", cx.listener(move |r, _, _, cx| {
+                            r.promote_queued_to_steer(&key, cx);
+                        })))
+                    })
+                })
                 .when_some(saved_id, |d, key| d.child(native_view::button(("edit-queued", id), "Edit", cx.listener(move |r, _, w, cx| {
                     r.edit_queued(&key, w, cx);
                 }))))
@@ -864,9 +1062,15 @@ impl Root {
 
     fn render_item(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(m) = self.msgs.get(ix) else { return div().into_any_element() };
+        if m.hidden {
+            return div().into_any_element();
+        }
         let el = if let Some(tr) = &m.trace {
-            let on_toggle = cx.listener(move |this, _: &ClickEvent, _w, cx| this.toggle_trace(ix, cx));
-            render_trace(ix, tr, &m.doc, &self.shared, on_toggle)
+            let root = cx.entity().downgrade();
+            let on_toggle: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_window, cx| {
+                let _ = root.update(cx, |this, cx| this.toggle_trace(ix, cx));
+            });
+            render_trace(ix, tr, &m.doc, &self.shared, self.native.as_ref().map(|c| c.project.path.as_path()), on_toggle)
         } else if m.user {
             render_user(&m.doc, ix, &self.shared, m.attachments)
         } else {
@@ -874,16 +1078,20 @@ impl Root {
         };
         let el = if m.artifacts.is_empty() { el } else {
             div().child(el).children(m.artifacts.iter().enumerate().map(|(index, doc)| {
-                artifact::card(ix, index, doc.clone(), self.artifact_source == Some((ix, index)), cx)
+                artifact::card(ix, index, doc, self.artifact_source == Some((ix, index)), cx)
             })).into_any_element()
         };
         // Lay the row out as a centered column, "Zest" above each
-        // assistant turn, and copy under a finished answer.
+        // assistant turn, and copy/download/retry/fork under a finished answer.
         let first_of_turn = !m.user && (ix == 0 || self.msgs.get(ix - 1).is_some_and(|p| p.user));
         let answer = !m.user && m.trace.is_none() && self.live != Some(ix);
-        let copy_text = answer.then(|| m.doc.units.iter().map(|u| u.text.as_ref()).collect::<Vec<_>>().join("
-
-"));
+        let is_last_answer = answer && ix + 1 == self.msgs.len();
+        let copy_text = answer.then(|| m.doc.units.iter().map(|u| u.text.as_ref()).collect::<Vec<_>>().join("\n\n"));
+        let user_copy_text = m.user.then(|| m.doc.units.iter().map(|u| u.text.as_ref()).collect::<Vec<_>>().join("\n\n"));
+        let can_retry = is_last_answer && self.native.is_some() && !self.turn_active;
+        let can_fork = answer && self.native.is_some() && !self.turn_active;
+        // A sent message can be taken back into the composer while no turn runs.
+        let editable = (m.user && self.native.is_some() && !self.turn_active).then(|| self.message_at(ix)).flatten();
         let el = div()
             .w_full()
             .flex()
@@ -894,7 +1102,7 @@ impl Root {
                     .max_w(px(theme::CHAT_MAX))
                     .pl_8()
                     .pr_4()
-                    .pt(px(if m.trace.is_some() && !first_of_turn { 4. } else { 12. }))
+                    .pt(px(if ix == 0 { 24. } else if m.trace.is_some() && !first_of_turn { 4. } else { 12. }))
                     .pb(px(if m.trace.is_some() { 4. } else { 12. }))
                     .flex()
                     .flex_col()
@@ -909,6 +1117,33 @@ impl Root {
                         )
                     })
                     .child(el)
+                    .when(user_copy_text.is_some() || editable.is_some(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(2.))
+                                .opacity(0.7)
+                                .when_some(user_copy_text, |row, text| {
+                                    row.child(ui::icon_button(
+                                        ("copy-user-message", ix),
+                                        theme::Icon::Copy,
+                                        "Copy message",
+                                        move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
+                                        },
+                                    ))
+                                })
+                                .when_some(editable, |row, id| {
+                                    row.child(ui::icon_button(
+                                        ("edit-message", ix),
+                                        theme::Icon::Pencil,
+                                        "Edit message",
+                                        cx.listener(move |root, _, _, cx| root.edit_message(&id, cx)),
+                                    ))
+                                }),
+                        )
+                    })
                     .when_some(copy_text, |d, text| {
                         let saved = text.clone();
                         d.child(
@@ -916,15 +1151,54 @@ impl Root {
                                 .flex()
                                 .gap(px(2.))
                                 .opacity(0.7)
-                                .child(ui::icon_button(("copy-message", ix), theme::Icon::Copy, "Copy message", move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
-                                }))
+                                .child({
+                                    let copied = self.copied_msg == Some(ix);
+                                    ui::icon_button(
+                                        ("copy-message", ix),
+                                        if copied { theme::Icon::Check } else { theme::Icon::Copy },
+                                        if copied { "Copied" } else { "Copy message" },
+                                        cx.listener(move |root, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                                            root.copied_msg = Some(ix);
+                                            cx.notify();
+                                            cx.spawn(async move |this, cx| {
+                                                cx.background_executor()
+                                                    .timer(std::time::Duration::from_millis(1500))
+                                                    .await;
+                                                let _ = this.update(cx, |r, cx| {
+                                                    if r.copied_msg == Some(ix) {
+                                                        r.copied_msg = None;
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            })
+                                            .detach();
+                                        }),
+                                    )
+                                    .when(copied, |d| d.text_color(rgb(theme::primary())))
+                                })
                                 .child(ui::icon_button(
                                     ("download-message", ix),
                                     theme::Icon::Download,
                                     "Download message",
                                     cx.listener(move |root, _, _, cx| root.save_message(saved.clone(), cx)),
-                                )),
+                                ))
+                                .when(can_retry, |row| {
+                                    row.child(ui::icon_button(
+                                        ("retry-message", ix),
+                                        theme::Icon::RotateCcw,
+                                        "Retry response",
+                                        cx.listener(move |root, _, _, cx| root.retry_turn(ix, cx)),
+                                    ))
+                                })
+                                .when(can_fork, |row| {
+                                    row.child(ui::icon_button(
+                                        ("fork-message", ix),
+                                        theme::Icon::GitFork,
+                                        "Fork conversation",
+                                        cx.listener(|_, _, _, cx| cx.emit(native_view::ForkFromChat)),
+                                    ))
+                                }),
                         )
                     }),
             )
@@ -951,7 +1225,12 @@ impl Render for Root {
             s.rows.clear();
         }
         let following = self.list.is_following_tail();
+        self.sync_turn_clock(cx);
         let busy = self.turn_active;
+        let working_elapsed = busy
+            .then(|| self.turn_started_at.map(|t| theme::elapsed_label(t.elapsed().as_secs())))
+            .flatten();
+        let working_action = busy.then(|| self.current_working_action()).flatten();
         let n = self.msgs.len();
         let list = self.list.clone();
         div()
@@ -968,35 +1247,45 @@ impl Render for Root {
             .font_family(sans())
             .text_size(px(14.))
             .child(
-                div().id("transcript").when(self.args.a11y, |d| d.role(Role::List).aria_label("Conversation")).flex_1().min_h_0().relative().child(
-                    gpui::list(self.list.clone(), cx.processor(|this, ix, _w, cx| this.render_item(ix, cx)))
-                        .size_full(),
-                )
-                .child(self.mouse_layer(cx))
-                .child(
-                    div().absolute().bottom_2().left_0().right_0().flex().justify_center().child(
-                        div()
-                            .id("jump")
-                            .role(Role::Button).aria_label("Jump to latest").tab_index(0)
-                            .cursor_pointer()
-                            .when(following, |d| d.invisible())
-                            .h(px(28.))
-                            .px_3()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(rgb(theme::border()))
-                            .bg(rgb(theme::popover()))
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .hover(|s| s.bg(rgb(theme::accent())))
-                            .child(theme::icon(theme::Icon::ArrowDown, 14.).text_color(rgb(theme::foreground())))
-                            .child("Jump to latest")
-                            .on_click(move |_, _, _| list.set_follow_mode(FollowMode::Tail)),
-                    ),
-                ),
+                div()
+                    .id("transcript")
+                    .when(self.args.a11y, |d| d.role(Role::List).aria_label("Conversation"))
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(
+                        gpui::list(self.list.clone(), cx.processor(|this, ix, _w, cx| this.render_item(ix, cx)))
+                            .size_full(),
+                    )
+                    .children(self.empty_welcome(cx).map(|w| {
+                        div().absolute().inset_0().child(w)
+                    }))
+                    .child(self.mouse_layer(cx))
+                    .when(!following, |d| {
+                        d.child(
+                            div().absolute().bottom_2().left_0().right_0().flex().justify_center().child(
+                                div()
+                                    .id("jump")
+                                    .role(Role::Button).aria_label("Jump to latest").tab_index(0)
+                                    .cursor_pointer()
+                                    .h(px(28.))
+                                    .px_3()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(rgb(theme::border()))
+                                    .bg(rgb(theme::popover()))
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .hover(|s| s.bg(rgb(theme::accent())))
+                                    .child(theme::icon(theme::Icon::ArrowDown, 14.).text_color(rgb(theme::foreground())))
+                                    .child("Jump to latest")
+                                    .on_click(move |_, _, _| list.set_follow_mode(FollowMode::Tail)),
+                            ),
+                        )
+                    }),
             )
             .when(self.native.is_none(), |d| d.child(
                 div()
@@ -1029,21 +1318,55 @@ impl Render for Root {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .when(self.native.is_some() && busy, |d| d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .px_1()
-                                .text_size(px(12.))
-                                .text_color(rgb(theme::muted_foreground()))
-                                .child(theme::icon(theme::Icon::LoaderCircle, 14.).text_color(rgb(theme::primary())))
-                                .child(if self.stop_requested { "Stopping…" } else { "Working…" }),
-                        ))
+                        .when(self.native.is_some() && busy, |d| {
+                            let label = if self.stop_requested { "Stopping" } else { "Working" };
+                            d.child(
+                                div()
+                                    .flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_1()
+                                    .min_h(px(24.))
+                                    .text_size(px(12.))
+                                    .child(theme::working_dots("turn-working-dots"))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(theme::shimmer_text(
+                                                "turn-working-shimmer",
+                                                label,
+                                                theme::muted_foreground(),
+                                                theme::foreground(),
+                                                1400,
+                                            )),
+                                    )
+                                    .when_some(working_elapsed.clone(), |d, secs| {
+                                        d.child(
+                                            div()
+                                                .flex_none()
+                                                .text_color(rgb(theme::muted_foreground()))
+                                                .child(secs),
+                                        )
+                                    })
+                                    .when_some(working_action.clone(), |d, act| {
+                                        d.child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(rgb(theme::muted_foreground()))
+                                                .child(act),
+                                        )
+                                    }),
+                            )
+                        })
                         .when(!self.pending.is_empty(), |d| d.child(self.render_queue(cx)))
                         .when(self.native.is_some(), |d| d.child(self.native_controls(cx)))
                         .when(self.side.open, |d| d.child(self.render_side(cx)))
                         .children(self.branch_strip(cx))
+                        .children(self.slash_popup(cx))
+                        .children(self.mention_popup(cx))
                         .child(
                             div()
                                 .rounded(px(14.4))
@@ -1060,7 +1383,7 @@ impl Render for Root {
                                 .child(self.composer.clone())
                                 .when(self.native.is_some(), |d| d.child(self.composer_toolbar(cx))),
                         )
-                        .when(self.native.is_some(), |d| d.child(self.status_row())),
+                        .when(self.native.is_some(), |d| d.child(self.status_row(cx))),
                 ),
             )
     }
@@ -1217,3 +1540,38 @@ fn main() {
 
 include!("selftest.rs");
 include!("selftest_trace.rs");
+
+#[cfg(test)]
+mod transcript_layout_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn short_chat_starts_at_top_while_keeping_tail_follow() {
+        let mut app = gpui::TestAppContext::single();
+        let window = app.open_window(size(px(800.), px(600.)), |w, cx| {
+            let (tx, _rx_cmd) = tokio::sync::mpsc::unbounded_channel();
+            let (_tx_ev, rx) = futures::channel::mpsc::unbounded();
+            let bridge = Bridge { tx, rx: Some(rx) };
+            let args = Args { history: 0, ..Default::default() };
+            let mut root = Root::new(args, bridge, w.window_handle(), cx);
+            root.push(Msg::user("hello", 0));
+            root.push(Msg::assistant(Doc::plain("hi there")));
+            root
+        });
+        let cx = gpui::VisualTestContext::from_window(window.into(), &mut app);
+        cx.run_until_parked();
+        let root = window.root(&mut app).unwrap();
+        let (following, scroll_top, first_top) = root.read_with(&app, |r, _| {
+            let top = r.shared.borrow().hits.get(&(0, 0)).map(|h| h.bounds.top());
+            (r.list.is_following_tail(), r.list.logical_scroll_top(), top)
+        });
+        assert!(following, "new chat should keep FollowMode::Tail enabled");
+        assert_eq!(scroll_top.item_ix, 0);
+        assert_eq!(scroll_top.offset_in_item, px(0.));
+        let top = first_top.expect("first message should be painted");
+        assert!(
+            top < px(120.),
+            "short chat should start near the top of the viewport, got top={top:?}"
+        );
+    }
+}

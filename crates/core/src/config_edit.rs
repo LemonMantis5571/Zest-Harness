@@ -101,15 +101,17 @@ pub fn external_agent_model_options(id: &str) -> &'static [&'static str] {
         "claude" => &[
             "claude-sonnet-5-5",
             "claude-opus-5-5",
+            "claude-fable-5-2",
             "claude-haiku-5-5",
+            "claude-mythos-5-2",
             "claude-fable-5-1",
         ],
         "gemini" => &[
             "auto",
-            "gemini-3-pro-preview",
-            "gemini-3-flash-preview",
-            "gemini-2.5-pro",
-            "gemini-2.5-flash",
+            "gemini-4-argon",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash",
+            "gemini-3.1-pro-preview",
         ],
         // A worker has no effort axis, so these are Cursor's flat ids with the
         // effort suffix already on them — what `--model` takes verbatim. It is
@@ -120,11 +122,13 @@ pub fn external_agent_model_options(id: &str) -> &'static [&'static str] {
             "composer-2.5",
             "grok-4.7-high",
             "claude-opus-5-5-high",
+            "claude-fable-5-2-high",
             "claude-sonnet-5-5-high",
             "claude-haiku-5-5-thinking-medium",
-            "claude-fable-5-1-high",
-            "gpt-5.6-sol-high",
-            "gemini-3.1-pro",
+            "gpt-6.2-sol-high",
+            "gpt-6.2-astra-high",
+            "gpt-6.1-sol-high",
+            "gemini-4-argon",
         ],
         _ => &[],
     }
@@ -898,6 +902,37 @@ pub fn set_advisor(path: &Path, input: Option<&AdvisorInput>) -> Result<(), Stri
         }
         advisor.validate_limits()?;
     }
+    atomic_write(path, rendered.as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// Sets `[default] provider = "<id>"`, keeping the default's model and effort only when the
+/// provider does not change.
+pub fn set_default_provider(path: &Path, id: &str) -> Result<(), String> {
+    let id = id.trim();
+    validate_id(id, "provider")?;
+    let original = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let mut doc: DocumentMut = original
+        .parse()
+        .map_err(|e| format!("cannot parse existing config: {e}"))?;
+    if !doc.contains_key("default") {
+        doc["default"] = Item::Table(Table::new());
+    }
+    let default = doc["default"]
+        .as_table_mut()
+        .ok_or_else(|| "[default] is not a table".to_string())?;
+    if default.get("provider").and_then(Item::as_str) != Some(id) {
+        // A model or effort chosen for another provider would not apply to this one.
+        default.remove("model");
+        default.remove("effort");
+    }
+    default["provider"] = toml_edit::value(id);
+    let rendered = doc.to_string();
+    Config::parse(&rendered).map_err(|e| e.to_string())?;
     atomic_write(path, rendered.as_bytes())
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }

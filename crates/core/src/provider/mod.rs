@@ -17,6 +17,7 @@ pub mod claude_code;
 pub(crate) mod claude_control;
 pub mod claude_stream;
 pub mod codex_app_server;
+pub mod codex_models;
 pub mod codex_oauth;
 pub mod codex_rig;
 pub mod cursor_acp;
@@ -102,10 +103,13 @@ pub fn descriptor_from_config(provider_id: &str, config: &ProviderConfig) -> Pro
 /// [`driver::driver_for`].
 pub fn descriptor_for_picker_id(provider_id: &str) -> ProviderDescriptor {
     let (default_model, builtin) = match provider_id {
-        "codex" | "codex-chatgpt" => ("gpt-5.6-sol".to_string(), CODEX_KNOWN_MODELS),
+        "codex" | "codex-chatgpt" => (
+            crate::config::DEFAULT_CODEX_MODEL.to_string(),
+            CODEX_KNOWN_MODELS,
+        ),
         "anthropic" => (DEFAULT_MODEL.to_string(), ANTHROPIC_KNOWN_MODELS),
         "claude" => (DEFAULT_MODEL.to_string(), &[][..]),
-        "antigravity" => ("gemini-3.1-pro-high".to_string(), &[][..]),
+        "antigravity" => ("gemini-4-argon".to_string(), &[][..]),
         "cursor" => (
             cursor_acp::DEFAULT_CURSOR_MODEL.to_string(),
             cursor_models::BUILTIN_MODELS,
@@ -179,6 +183,59 @@ const COMPOSER_WINDOW: u64 = 200_000;
 const GROK_WINDOW: u64 = 256_000;
 const OPEN_WEIGHT_LONG_WINDOW: u64 = 1_000_000;
 
+/// Models that check their own work without a reminder, so Zest sends them no
+/// pre-finish "run a check" note. Anthropic's migration guidance for the Opus 5
+/// line reports that added verification steps raise cost with no accuracy
+/// gain. Every other model keeps the note until it is measured.
+pub fn verifies_unprompted(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("claude-opus-5")
+}
+
+/// Models that take Anthropic's server-side refusal fallback,
+/// `fallbacks: "default"`. Anthropic recommends it for every caller of the
+/// Opus 5 line; other models are left as they were.
+pub fn takes_server_fallback(model: &str) -> bool {
+    model.to_ascii_lowercase().starts_with("claude-opus-5")
+}
+
+/// How long a CLI provider gets to answer its `initialize` handshake.
+///
+/// `timeout_secs` is a limit on silence during a turn, 900 s by default, and
+/// it also covered start-up: a CLI that hung while starting held the chat for
+/// fifteen minutes before anything said so. Starting takes seconds; a minute
+/// leaves room for a cold start through an npm shim.
+pub(crate) const CLI_STARTUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A CLI that did not finish its handshake in time, said so in plain words.
+pub(crate) fn cli_startup_error(
+    cli: &str,
+    limit: std::time::Duration,
+    error: crate::error::HarnessError,
+) -> crate::error::HarnessError {
+    match error {
+        crate::error::HarnessError::StreamIdleTimeout => crate::error::HarnessError::Stream {
+            kind: format!("{}startup_timeout", crate::error::PROVIDER_MESSAGE_PREFIX),
+            message: format!(
+                "{cli} did not finish starting within {} seconds.",
+                limit.as_secs()
+            ),
+        },
+        other => other,
+    }
+}
+
+/// The JSON-RPC `error` for a request a CLI sent that Zest does not handle.
+///
+/// A wrong-shaped `result` (Codex got `{"decision":"decline"}` for anything
+/// unknown, Cursor got `null`) leaves the CLI to fail on parsing it or to wait.
+/// "Method not found" is the answer both protocols define.
+pub(crate) fn method_not_found(method: &str) -> Value {
+    serde_json::json!({
+        "code": -32601,
+        "message": format!("Zest does not handle `{method}`."),
+    })
+}
+
 /// Conservative built-in capacities for the models Zest knows without model
 /// discovery. Explicit provider catalogues remain authoritative for model ids;
 /// these values only keep the UI honest when no capacity was configured.
@@ -206,7 +263,7 @@ fn heuristic_context_window(model: &str) -> u64 {
     if model.contains("haiku") {
         return CLAUDE_HAIKU_WINDOW;
     }
-    if model.contains("claude") || model == "sonnet" || model == "opus" {
+    if model.contains("claude") || matches!(model, "sonnet" | "opus" | "fable" | "mythos") {
         return CLAUDE_WINDOW;
     }
     if model.contains("gemini") {
@@ -257,10 +314,18 @@ fn model_spec(id: String, efforts: Vec<String>) -> ModelSpec {
 }
 
 pub(super) fn model_supports_vision(model_id: &str) -> bool {
-    matches!(
-        model_id.to_ascii_lowercase().as_str(),
-        "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6-sol" | "gpt-6-luna"
-    )
+    let lower = model_id.trim().to_ascii_lowercase();
+    let bare = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    bare.starts_with("claude-")
+        || matches!(bare, "opus" | "sonnet" | "haiku" | "fable" | "mythos")
+        || bare.starts_with("gpt-5")
+        || bare.starts_with("gpt-6")
+        || bare.starts_with("gpt-4o")
+        || bare.starts_with("gemini-")
+        || bare == "deepseek-flash"
+        || bare.starts_with("deepseek-v4")
+        || bare.starts_with("grok-4")
+        || bare.starts_with("composer-")
 }
 
 /// Static catalogue a provider exposes for pickers and session validation.
@@ -303,10 +368,35 @@ pub fn thread_provider_handoff(
     }
 }
 
+/// Longest CLI-written reason quoted in a turn error.
+const MAX_CLI_REASON_CHARS: usize = 400;
+
+/// A failure a CLI provider described itself, worded for the chat.
+///
+/// The CLI wrote the reason ("thread not found", "Authentication required", a
+/// model it cannot serve), so it is tagged as provider text rather than
+/// becoming "The provider could not complete the request. Try again." Clipped,
+/// because Codex answers an unknown method by listing every method it knows.
+pub(crate) fn cli_failure(kind: &str, message: &str) -> crate::error::HarnessError {
+    let message = message.trim();
+    let message = if message.chars().count() <= MAX_CLI_REASON_CHARS {
+        message.to_string()
+    } else {
+        let clipped: String = message.chars().take(MAX_CLI_REASON_CHARS - 1).collect();
+        format!("{clipped}…")
+    };
+    crate::error::HarnessError::Stream {
+        kind: format!("{}{kind}", crate::error::PROVIDER_MESSAGE_PREFIX),
+        message,
+    }
+}
+
 /// Normalize UI / env effort aliases to the wire form.
 pub fn normalize_effort(effort: &str) -> String {
     match effort.trim().to_ascii_lowercase().as_str() {
-        "none" | "low" | "medium" | "high" | "xhigh" | "max" => effort.trim().to_ascii_lowercase(),
+        "none" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" => {
+            effort.trim().to_ascii_lowercase()
+        }
         "extra" | "extra high" | "extra_high" => "xhigh".into(),
         "med" => "medium".into(),
         _ => "high".into(),
@@ -320,10 +410,12 @@ pub fn normalize_effort(effort: &str) -> String {
 /// its first request, so it is reachable only by naming it in `zest.toml`.
 pub const ANTHROPIC_KNOWN_MODELS: &[&str] = &[
     DEFAULT_MODEL,
-    "claude-opus-5-5",
-    "claude-fable-5-1",
+    "claude-fable-5-2",
     "claude-sonnet-5-5",
     "claude-haiku-5-5",
+    "claude-mythos-5-2",
+    "claude-fable-5-1",
+    "claude-opus-5",
     "claude-sonnet-5",
 ];
 
@@ -331,14 +423,16 @@ pub const ANTHROPIC_KNOWN_MODELS: &[&str] = &[
 ///
 /// Mirrors the desktop picker (`CODEX_MODELS` in the UI). Keep these in sync.
 pub const CODEX_KNOWN_MODELS: &[&str] = &[
-    "gpt-5.6-sol",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6.1-terra",
     "gpt-6.1-sol",
     "gpt-6-astra",
     "gpt-6-sol",
     "gpt-6-luna",
+    "gpt-5.6-sol",
     "gpt-5.6-terra",
     "gpt-5.6-luna",
-    "gpt-5.5",
 ];
 
 /// Whether a provider exposes a reasoning-effort selector, and which levels.
@@ -365,16 +459,27 @@ impl EffortPolicy<'_> {
     }
 }
 
-/// Standard reasoning levels, including `none` only for models that publish it.
+/// Standard reasoning levels, including `none` or `ultra` only for models that publish them.
 pub(super) fn default_efforts_for_model(model_id: &str) -> Vec<String> {
-    let mut levels = Vec::with_capacity(STANDARD_EFFORTS.len() + 1);
-    if matches!(
-        model_id.to_ascii_lowercase().as_str(),
-        "gpt-6-sol" | "gpt-6-luna"
-    ) {
+    let lower = model_id.to_ascii_lowercase();
+    let mut levels = Vec::with_capacity(STANDARD_EFFORTS.len() + 2);
+    if matches!(lower.as_str(), "gpt-6-sol" | "gpt-6-luna") {
         levels.push("none".to_string());
     }
     levels.extend(STANDARD_EFFORTS.iter().map(|level| (*level).to_string()));
+    if matches!(
+        lower.as_str(),
+        "gpt-6.2-sol"
+            | "gpt-6.2-astra"
+            | "gpt-6-astra"
+            | "gpt-6.1-sol"
+            | "gpt-6.1-terra"
+            | "gpt-6-sol"
+            | "gpt-5.6-sol"
+            | "gpt-5.6-terra"
+    ) {
+        levels.push("ultra".to_string());
+    }
     levels
 }
 
@@ -540,6 +645,17 @@ pub struct TurnRequest {
     /// When set, the provider races the HTTP/SSE work against this token and
     /// aborts the body on cancel (drop).
     pub cancel: Option<crate::cancel::CancelToken>,
+}
+
+impl TurnRequest {
+    /// The approval mode the chat is in, as the turn's approval host reports it.
+    /// `None` for a hostless turn (delegated workers, maintenance), which keeps a
+    /// provider's own configured mode.
+    pub fn approval_mode(&self) -> Option<crate::tools::approval::ApprovalMode> {
+        let policy = self.interaction.as_ref()?.approval_policy()?;
+        let mode = policy.lock().ok()?.mode();
+        Some(mode)
+    }
 }
 
 /// Non-secret provider session reference persisted with a thread.
@@ -1004,6 +1120,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_opus_5_line_skips_the_verification_reminder_and_takes_fallbacks() {
+        for model in ["claude-opus-5-5", "claude-opus-5", "CLAUDE-OPUS-5-5"] {
+            assert!(verifies_unprompted(model), "{model}");
+            assert!(takes_server_fallback(model), "{model}");
+        }
+        for model in [
+            "claude-sonnet-5-5",
+            "claude-opus-4-8",
+            "gpt-5.6-sol",
+            "chat",
+        ] {
+            assert!(!verifies_unprompted(model), "{model}");
+            assert!(!takes_server_fallback(model), "{model}");
+        }
+    }
+
+    #[test]
     fn empty_models_list_accepts_only_default() {
         let cat = catalogue("gpt-5.6-sol", &[], &[], EffortPolicy::Standard(&[]));
         assert_eq!(cat.len(), 1);
@@ -1275,7 +1408,7 @@ model = "deepseek-v4-flash"
     #[test]
     fn the_codex_catalogue_carries_the_long_windows() {
         let cat = catalogue(
-            "gpt-5.6-sol",
+            "gpt-6.1-sol",
             &[],
             CODEX_KNOWN_MODELS,
             EffortPolicy::Standard(&[]),
@@ -1286,12 +1419,13 @@ model = "deepseek-v4-flash"
                 .map(|model| model.context_window)
                 .expect(id)
         };
+        assert_eq!(window("gpt-6.1-sol"), GPT_LONG_WINDOW);
+        assert_eq!(window("gpt-6.2-astra"), GPT_LONG_WINDOW);
+        assert_eq!(window("gpt-6-astra"), GPT_LONG_WINDOW);
+        assert_eq!(window("gpt-6.1-terra"), GPT_LONG_WINDOW);
         assert_eq!(window("gpt-5.6-sol"), GPT_LONG_WINDOW);
         assert_eq!(window("gpt-5.6-terra"), GPT_LONG_WINDOW);
         assert_eq!(window("gpt-5.6-luna"), GPT_LONG_WINDOW);
-        assert_eq!(window("gpt-5.5"), GPT_LONG_WINDOW);
-        assert_eq!(window("gpt-6.1-sol"), GPT_LONG_WINDOW);
-        assert_eq!(window("gpt-6-astra"), GPT_LONG_WINDOW);
     }
 
     #[test]
@@ -1301,9 +1435,19 @@ model = "deepseek-v4-flash"
                 crate::config::Config::parse(&format!("[providers.openai]\nkind = \"{kind}\"\n"))
                     .unwrap();
             let descriptor = descriptor_from_config("openai", &config.providers["openai"]);
-            for id in ["gpt-6.1-sol", "gpt-6-astra"] {
+            for id in [
+                "gpt-6.2-sol",
+                "gpt-6.2-astra",
+                "gpt-6.1-terra",
+                "gpt-6.1-sol",
+                "gpt-6-astra",
+            ] {
                 assert_eq!(
                     validate_against(&descriptor.models, "openai", id, "high"),
+                    Ok(())
+                );
+                assert_eq!(
+                    validate_against(&descriptor.models, "openai", id, "ultra"),
                     Ok(())
                 );
                 assert!(validate_against(&descriptor.models, "openai", id, "none").is_err());
@@ -1320,6 +1464,28 @@ model = "deepseek-v4-flash"
                 Ok(())
             );
             assert!(validate_against(&descriptor.models, "openai", "gpt-5.4", "high").is_err());
+            assert!(validate_against(&descriptor.models, "openai", "gpt-5.5", "high").is_err());
         }
+    }
+
+    #[test]
+    fn claude_gpt5_gpt6_and_gemini_models_report_vision_support() {
+        for vision_model in [
+            "claude-sonnet-5-5",
+            "claude-opus-5-5",
+            "claude-fable-5-2",
+            "claude-haiku-5-5",
+            "gpt-5.6-sol",
+            "gpt-6.1-sol",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gemini-4-argon",
+            "deepseek-flash",
+            "deepseek-v4.1-flash",
+            "grok-4.7",
+        ] {
+            assert!(model_supports_vision(vision_model), "{vision_model}");
+        }
+        assert!(!model_supports_vision("deepseek-reasoner"));
     }
 }

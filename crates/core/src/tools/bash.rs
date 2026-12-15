@@ -7,9 +7,10 @@
 //!
 //! ## Why the allowlist is written the way it is
 //!
-//! Repository builds and tests execute code from the active checkout, so they
-//! stay behind the approval card even in Auto mode. Only inspection commands
-//! and toolchain metadata checks run unattended.
+//! Inspection and verification commands (typechecks, linters, unit tests) run
+//! unattended in Auto mode so the agent can verify its edits before finishing;
+//! arbitrary builds, package installs, deploys, and scripts stay behind the
+//! approval card.
 //!
 //! The dangerous part of any allowlist is not the list — it is the shell.
 //! `cargo check && rm -rf /` starts with an allowlisted token. So a command is
@@ -32,17 +33,18 @@ use super::prepared::PreparedToolCall;
 use super::Tool;
 use crate::jobs::JobRegistry;
 
-/// Combined stdout+stderr kept from a command. Build logs are enormous and the
-/// interesting part is at both ends, so the middle is what gets dropped.
-const MAX_OUTPUT_BYTES: usize = 30 * 1024;
+/// Combined stdout+stderr kept inline by `bash` before dispatch-level
+/// [`super::spill::SpillPolicy`] stores oversized output to `.zest/spill/`.
+/// Set well above `[tools] max_result_bytes` (default 32 KiB) so large test
+/// and build logs spill their full body to a retrievable file instead of
+/// silently losing their middle inside `bash`.
+const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// Ceiling on what one stream may cost in memory, however much it writes.
 ///
-/// The output is clipped to both ends anyway, so reading all of a runaway
-/// command into a `Vec` first buys nothing and risks everything: `yes`, a build
-/// loop, or a binary accidentally written to stdout will produce gigabytes, and
-/// the only reason it was survivable before is that nothing had tried it yet.
-/// Generous enough that the clip below still has more than it needs.
+/// Reading all of a runaway command into a `Vec` first risks gigabytes on `yes`
+/// or a build loop; bounding each pipe keeps memory predictable while leaving
+/// enough room for `MAX_OUTPUT_BYTES` and `SpillPolicy`.
 const MAX_STREAM_BYTES: usize = 2 * MAX_OUTPUT_BYTES;
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const DEFAULT_BACKGROUND_TIMEOUT_MS: u64 = 30_000;
@@ -61,13 +63,16 @@ const SHELL_METACHARACTERS: &[char] = &[
 
 const BROWSE_X_HOST: &str = "x.pcstyle.dev";
 
-/// Commands that only report. Commands that compile or execute repository code
-/// are intentionally absent: Auto mode must not turn a source change into an
-/// implicit execution grant. The fixed-host `curl` path is handled separately
-/// so a skill can read public X data without turning arbitrary networking into
-/// an unattended shell capability.
+/// Inspection and verification commands eligible to run unattended in Auto
+/// mode (and as delegation acceptance checks). Arbitrary execution (`cargo run`,
+/// `npm install`, scripts, deploys, mutations) remains gated. The fixed-host
+/// `curl` path is handled separately so a skill can read public X data without
+/// turning arbitrary networking into an unattended shell capability.
 const READ_ONLY_PREFIXES: &[&[&str]] = &[
     &["cargo", "fmt"],
+    &["cargo", "check"],
+    &["cargo", "clippy"],
+    &["cargo", "test"],
     &["cargo", "tree"],
     &["cargo", "metadata"],
     &["cargo", "--version"],
@@ -77,28 +82,45 @@ const READ_ONLY_PREFIXES: &[&[&str]] = &[
     &["git", "show"],
     &["git", "branch"],
     &["git", "rev-parse"],
+    &["npm", "test"],
     &["npm", "run", "lint"],
+    &["npm", "run", "test"],
+    &["npm", "run", "check"],
+    &["npm", "run", "typecheck"],
+    &["npx", "tsc"],
+    &["pytest"],
+    &["python", "-m", "pytest"],
+    &["go", "test"],
+    &["go", "vet"],
     &["rustc", "--version"],
     &["node", "--version"],
     &["node", "-v"],
 ];
 
-/// Tokens that turn an otherwise read-only command into a writing one.
+/// Tokens that turn an allowlisted inspection or verification command into a
+/// mutating or arbitrary-execution one.
 ///
-/// `cargo fmt` rewrites files; only `cargo fmt --check` is a report. `git diff`
-/// is safe, but git accepts `-c core.pager=...` style overrides that run
-/// programs, so any leading `-c` disqualifies.
+/// `cargo fmt` rewrites files unless `--check` is passed; `cargo clippy --fix`
+/// rewrites files; `npx tsc` emits `.js` outputs unless `--noEmit` is passed;
+/// `git` accepts `-c core.pager=...` and `--exec-path` overrides that run
+/// arbitrary programs.
 fn subverts_read_only(tokens: &[&str]) -> bool {
     let is_cargo_fmt = tokens.first() == Some(&"cargo") && tokens.get(1) == Some(&"fmt");
     if is_cargo_fmt && !tokens.contains(&"--check") {
+        return true;
+    }
+    let is_cargo_clippy = tokens.first() == Some(&"cargo") && tokens.get(1) == Some(&"clippy");
+    if is_cargo_clippy && tokens.contains(&"--fix") {
+        return true;
+    }
+    let is_npx_tsc = tokens.first() == Some(&"npx") && tokens.get(1) == Some(&"tsc");
+    if is_npx_tsc && !tokens.contains(&"--noEmit") {
         return true;
     }
     if tokens.first() == Some(&"git") && (tokens.contains(&"-c") || tokens.contains(&"--exec-path"))
     {
         return true;
     }
-    // Repository-executing commands are deliberately not auto-eligible; this
-    // helper remains for write-capable variants of the inspection prefixes.
     false
 }
 
@@ -260,8 +282,136 @@ fn browse_x_argv(command: &str) -> Option<Vec<String>> {
 /// providers execute the command in their own shell after we answer their
 /// permission request, so the fixed-host quoted HTTP exception is deliberately
 /// not carried across that boundary.
+///
+/// Codex asks about the shell invocation it will run, such as
+/// `powershell.exe -NoProfile -Command 'cargo test'`, so one plain shell wrapper
+/// is taken off first and the command inside has to pass the same check.
 pub(crate) fn auto_eligible_for_external_provider(command: &str) -> bool {
-    !command.contains(SHELL_METACHARACTERS) && classify(command, &[], &[]) == Clearance::AutoRun
+    let eligible = |command: &str| {
+        !command.contains(SHELL_METACHARACTERS) && classify(command, &[], &[]) == Clearance::AutoRun
+    };
+    eligible(command) || unwrap_shell(command).is_some_and(|inner| eligible(&inner))
+}
+
+/// The command to show for `command`: the script inside a plain shell wrapper
+/// (`"C:\...\powershell.exe" -Command 'cargo test'` shows `cargo test`),
+/// else the command as given.
+pub fn display_command(command: &str) -> String {
+    unwrap_shell(command)
+        .or_else(|| loose_shell_script(command))
+        .unwrap_or_else(|| command.to_string())
+}
+
+/// For display only, never for a safety decision: the script after a shell's
+/// `-Command` / `-c` / `/c` when the line was cut short and its quote never
+/// closes, as older saved rows were (`... -Command 'Get-Location; Get`).
+fn loose_shell_script(command: &str) -> Option<String> {
+    let lower = command.to_ascii_lowercase();
+    let shells = [
+        "powershell.exe",
+        "powershell",
+        "pwsh.exe",
+        "pwsh",
+        "cmd.exe",
+        "bash",
+        "sh",
+    ];
+    let after_shell = shells.iter().find_map(|shell| {
+        let at = lower.find(shell)?;
+        let end = at + shell.len();
+        lower[end..].starts_with(['"', ' ']).then_some(end)
+    })?;
+    let (at, flag) = [" -command ", " -c ", " /c ", " -lc "]
+        .iter()
+        .filter_map(|flag| {
+            lower[after_shell..]
+                .find(flag)
+                .map(|at| (after_shell + at, flag.len()))
+        })
+        .min()?;
+    let script = command[at + flag..].trim();
+    let script = match script.strip_prefix(['\'', '"']) {
+        Some(inner) => inner.strip_suffix(['\'', '"']).unwrap_or(inner),
+        None => script,
+    };
+    (!script.is_empty()).then(|| script.to_string())
+}
+
+/// The command a plain shell wrapper runs: `pwsh -NoProfile -Command 'cargo test'`,
+/// `bash -lc 'cargo test'` or `cmd /c cargo test` give `cargo test`. Only flags that
+/// change nothing about what runs may come before the command; anything else, such
+/// as `-EncodedCommand` or an execution policy, keeps the wrapper.
+fn unwrap_shell(command: &str) -> Option<String> {
+    let tokens = split_quoted(command)?;
+    let (program, rest) = tokens.split_first()?;
+    let name = program.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    let (benign, runs, joins): (&[&str], &[&str], bool) = match name {
+        "powershell" | "pwsh" => (
+            &["-noprofile", "-nop", "-nologo", "-noninteractive"],
+            &["-command", "-c"],
+            true,
+        ),
+        "bash" | "sh" | "zsh" => (
+            &["-l", "--login", "--noprofile", "--norc"],
+            &["-c", "-lc"],
+            false,
+        ),
+        "cmd" => (&["/d", "/s", "/q"], &["/c"], true),
+        _ => return None,
+    };
+    let lower: Vec<String> = rest.iter().map(|t| t.to_ascii_lowercase()).collect();
+    let at = lower.iter().position(|t| runs.contains(&t.as_str()))?;
+    if !lower[..at].iter().all(|t| benign.contains(&t.as_str())) {
+        return None;
+    }
+    match &rest[at + 1..] {
+        [] => None,
+        [one] => Some(one.clone()),
+        // A POSIX shell treats words after the script as its arguments, not as more script.
+        many if joins => Some(many.join(" ")),
+        _ => None,
+    }
+}
+
+/// Splits a command line into words, honouring double quotes and single quotes
+/// (PowerShell's `''` is a literal quote). `None` when a quote is left open.
+fn split_quoted(command: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' | '\'' => {
+                started = true;
+                loop {
+                    match chars.next()? {
+                        c if c == ch && ch == '\'' && chars.peek() == Some(&'\'') => {
+                            chars.next();
+                            word.push('\'');
+                        }
+                        c if c == ch => break,
+                        c => word.push(c),
+                    }
+                }
+            }
+            c if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            c => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    Some(words)
 }
 
 /// How a command may be executed.
@@ -417,16 +567,19 @@ impl Bash {
             return Err("`command` must not be empty".into());
         }
 
-        let raw_cwd = input
-            .get("cwd")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                "missing required field `cwd`; use `.` for the active project or an absolute path for another project".to_string()
-            })?
-            .trim();
-        if raw_cwd.is_empty() {
-            return Err("`cwd` must not be empty; use `.` for the active project".into());
-        }
+        let raw_cwd = match input.get("cwd") {
+            None | Some(Value::Null) => ".",
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Err(
+                        "`cwd` must not be empty; omit it or use `.` for the active project".into(),
+                    );
+                }
+                trimmed
+            }
+            Some(_) => return Err("`cwd` must be a string".into()),
+        };
         let raw_cwd_path = Path::new(raw_cwd);
         let cwd_candidate = if raw_cwd_path.is_absolute() {
             raw_cwd_path.to_path_buf()
@@ -506,24 +659,25 @@ impl Tool for Bash {
     }
 
     fn description(&self) -> &str {
-        "Run a command in an explicit working directory and return its combined output. \
-         Use this to verify your work — build, lint, run tests, inspect git \
-         state — rather than assuming a change compiles. Read-only commands \
-         (cargo fmt --check, git status/diff/log, toolchain version checks, and \
-         fixed-host browse-x GET requests) \
-         run immediately; commands that compile or execute repository code \
-         still ask the user first, showing the \
-         exact command. Every call must set `cwd`: use `.` for the active project \
-         or an absolute path for another project. External directories are shown \
-         in the approval preview and are never auto-run. For a long-running local \
-         dev server, set `background` to \
-         true and provide a loopback `ready_url`; the tool returns once the \
-         endpoint accepts connections and keeps the process scoped to this \
-         session. Do not run a dev server in the foreground. Output is truncated \
-         in the middle if very long. Not for \
-         reading or editing files — use read_file and edit_file, which are far \
-         cheaper. For source inspection, use grep/read_file; in particular avoid \
-         Windows `findstr` and `Select-String`."
+        "Run a command in a working directory and return its combined output. \
+         Use it to build, lint, run tests, and inspect git state. Shell-free \
+         inspection and check commands (`cargo check`, `cargo clippy`, `cargo test`, \
+         `cargo fmt --check`, `npm test`, `npm run lint|test|check|typecheck`, \
+         `npx tsc --noEmit`, `pytest`, `go test|vet`, `git status|diff|log`, \
+         toolchain version checks, and fixed-host browse-x GET requests) run \
+         immediately in Auto mode; arbitrary execution or shell operators ask \
+         the user first, showing the exact command. `cwd` defaults to `.` (the \
+         active project); pass a relative subdirectory or an absolute path for \
+         another project. External directories are shown in the approval preview \
+         and are never auto-run. For a long-running local dev server, set \
+         `background` to true and provide a loopback `ready_url`; the tool \
+         returns once the endpoint accepts connections and keeps the process \
+         scoped to this session. Do not run a dev server in the foreground. \
+         Oversized output is spilled to `.zest/spill/` when available or \
+         clipped in the middle. Not for reading or editing files — use \
+         read_file, edit_file, and apply_patch, which are far cheaper. For \
+         source inspection, use grep/read_file; in particular avoid Windows \
+         `findstr` and `Select-String`."
     }
 
     /// The declared risk is the ceiling. [`Self::prepare`] downgrades a command
@@ -543,7 +697,7 @@ impl Tool for Bash {
                 },
                 "cwd": {
                     "type": "string",
-                    "description": "Required working directory. Use `.` for the active project or an absolute path for another project."
+                    "description": "Working directory. Defaults to `.` (the active project); pass a relative subdirectory or an absolute path for another project."
                 },
                 "timeout_ms": {
                     "type": "integer",
@@ -559,7 +713,7 @@ impl Tool for Bash {
                     "description": "Loopback HTTP URL to probe before returning from a background process, e.g. http://localhost:1420"
                 }
             },
-            "required": ["command", "cwd"],
+            "required": ["command"],
             "additionalProperties": false
         })
     }
@@ -952,9 +1106,24 @@ mod tests {
     }
 
     #[test]
-    fn inspection_commands_auto_run_but_repository_execution_does_not() {
+    fn inspection_and_verification_commands_auto_run_but_arbitrary_execution_does_not() {
         for command in [
             "cargo fmt --check",
+            "cargo check",
+            "cargo check --all-targets",
+            "cargo clippy --workspace --all-targets -- -D warnings",
+            "cargo test",
+            "cargo test -p zest-core --lib",
+            "npm test",
+            "npm run test",
+            "npm run lint",
+            "npm run check",
+            "npm run typecheck",
+            "npx tsc --noEmit",
+            "pytest",
+            "python -m pytest tests/unit",
+            "go test ./...",
+            "go vet ./...",
             "git status",
             "git diff --stat HEAD",
             "git log -n 5",
@@ -964,13 +1133,13 @@ mod tests {
             assert_eq!(clear(command), Clearance::AutoRun, "{command}");
         }
         for command in [
-            "cargo check",
-            "cargo check --all-targets",
-            "cargo clippy --workspace",
-            "cargo test",
-            "npm test",
+            "cargo clippy --fix",
+            "npx tsc",
+            "cargo run",
+            "cargo build --release",
             "npm run ui:test",
             "npm run ui:build",
+            "python script.py",
         ] {
             assert_eq!(clear(command), Clearance::NeedsApproval, "{command}");
         }
@@ -1069,15 +1238,16 @@ mod tests {
 
     #[test]
     fn denylist_overrides_the_built_in_allowlist() {
-        let deny = vec!["cargo test".to_string()];
+        let deny = vec!["cargo test".to_string(), "git log".to_string()];
         assert_eq!(
             classify("cargo test --workspace", &[], &deny),
             Clearance::NeedsApproval
         );
         assert_eq!(
-            classify("cargo check", &[], &deny),
+            classify("git log -n 5", &[], &deny),
             Clearance::NeedsApproval
         );
+        assert_eq!(classify("cargo check", &[], &deny), Clearance::AutoRun);
     }
 
     #[test]
@@ -1127,14 +1297,23 @@ mod tests {
     }
 
     #[test]
-    fn cwd_is_required_and_relative_paths_cannot_escape() {
-        let dir = scratch("cwd-required");
+    fn omitted_cwd_defaults_to_project_root_and_relative_paths_cannot_escape() {
+        let dir = scratch("cwd-default");
         let tool = Bash::new(&dir).unwrap();
 
-        let missing = tool
-            .parse(&json!({ "command": "npm run dev" }))
+        let defaulted = tool.parse(&json!({ "command": "cargo check" })).unwrap();
+        assert_eq!(defaulted.cwd, std::fs::canonicalize(&dir).unwrap());
+        assert!(!defaulted.external_cwd);
+
+        let null_cwd = tool
+            .parse(&json!({ "command": "cargo check", "cwd": null }))
+            .unwrap();
+        assert_eq!(null_cwd.cwd, std::fs::canonicalize(&dir).unwrap());
+
+        let empty = tool
+            .parse(&json!({ "command": "npm run dev", "cwd": "   " }))
             .unwrap_err();
-        assert!(missing.contains("cwd"), "{missing}");
+        assert!(empty.contains("cwd"), "{empty}");
 
         let escaping = tool
             .parse(&json!({ "command": "npm run dev", "cwd": ".." }))
@@ -1142,7 +1321,7 @@ mod tests {
         assert!(escaping.contains("escapes"), "{escaping}");
 
         let required = tool.input_schema()["required"].clone();
-        assert_eq!(required, json!(["command", "cwd"]));
+        assert_eq!(required, json!(["command"]));
     }
 
     #[test]
@@ -1184,6 +1363,42 @@ mod tests {
         assert!(output.contains(&visible_cwd), "{output}");
         assert!(external.join("marker.txt").is_file());
         assert!(!root.join("marker.txt").exists());
+    }
+
+    #[test]
+    fn a_cut_off_wrapper_still_displays_its_script_but_is_never_auto_run() {
+        let cut = r#""C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'Get-Location; Get"#;
+        assert_eq!(display_command(cut), "Get-Location; Get");
+        assert_eq!(unwrap_shell(cut), None);
+        assert_eq!(display_command("cargo test"), "cargo test");
+    }
+
+    #[test]
+    fn a_plain_shell_wrapper_is_unwrapped_before_the_auto_run_check() {
+        for wrapped in [
+            r#""C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command 'cargo test'"#,
+            "pwsh -NoLogo -NonInteractive -Command cargo test",
+            "/bin/bash -lc 'cargo test'",
+            "cmd /d /c cargo test",
+        ] {
+            assert!(auto_eligible_for_external_provider(wrapped), "{wrapped}");
+        }
+        for unsafe_command in [
+            "powershell -NoProfile -Command 'cargo test; Remove-Item -Recurse src'",
+            "powershell -EncodedCommand Y2FyZ28gdGVzdA== -Command 'cargo test'",
+            "powershell -ExecutionPolicy Bypass -Command 'cargo test'",
+            "bash -c 'cargo test' && rm -rf src",
+            "bash -c 'rm -rf src'",
+            "bash -lc 'cargo test' extra",
+            "powershell -Command 'cargo test",
+            "python -c 'cargo test'",
+        ] {
+            assert!(
+                !auto_eligible_for_external_provider(unsafe_command),
+                "{unsafe_command}"
+            );
+        }
+        assert_eq!(unwrap_shell("pwsh -c 'it''s'").as_deref(), Some("it's"));
     }
 
     #[tokio::test]

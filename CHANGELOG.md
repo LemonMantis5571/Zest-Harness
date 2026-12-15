@@ -7,6 +7,61 @@ a replacement for the commit history.
 
 ### Changed
 
+- Fewer extra rounds per turn. The system prompt no longer orders the model to
+  verify every edit, and on the Claude Opus 5 line Zest no longer sends its
+  "run a check" reminder before a turn ends; other models still get it, once
+  per turn, and a `/goal` round no longer re-arms it. Unfinished `todo_write`
+  items hold a turn open only while a `/goal` is active.
+- The advisor's "Consult on its own" (`[advisor] auto_review`) is now off unless
+  you turn it on. The model is no longer told to consult before declaring a
+  task done.
+- The model is told its real limits: the step limit in the system prompt, and
+  a delegated worker's or reviewer's time limits in its prompt.
+- Delegated reviewers are told the acceptance checks already ran, and an
+  unattended worker whose command was refused is told the run is unattended,
+  not that a user said no.
+
+### Added
+
+- Requests for the Claude Opus 5 line opt in to Anthropic's server-side
+  refusal fallback (`fallbacks: "default"`): a request the safety classifiers
+  decline is re-run on Anthropic's recommended fallback model.
+- Task traces record why each agent-loop round ran (`trigger`) and how it
+  ended (`stopReason`).
+
+## 0.4.0 stable - 2026-12-09
+
+### Added
+
+- The Workbench opens beside the chat. Review the Changes diff one hunk at a
+  time, then commit, push and open a pull request with text the chat's model
+  drafts. Activity, Outline, Checkpoints and Jobs live there too.
+- Project actions: Cargo, npm, pytest and Go checks are detected, more can be
+  declared in `.zest/actions.toml`, and each runs as a job with a live log and
+  Stop.
+- Persistent worktree chats, rewinding a chat to a checkpoint in place,
+  editing sent messages, deleting chats and marking them unread.
+- Steering a running turn with Ctrl+Enter, `@file` autocomplete, file paste,
+  prompt history and a command palette on Ctrl+K.
+- Markdown images, Mermaid diagrams and math in the transcript.
+- Provider setup, per-chat provider switching, a searchable model picker, MCP
+  server management and the advisor choice in the desktop app.
+- Toasts for finished jobs and for delegations that need you.
+- `apply_patch` for atomic multi-file edits, `todo_write` checklists, and
+  `/goal`, which keeps a turn working toward acceptance criteria, in the
+  desktop and the CLI.
+- Delegated native workers can run allowlisted verification commands.
+
+### Changed
+
+- Desktop project chats start in Auto: writes and allowlisted inspection and
+  verification commands run without asking, other commands and secret files
+  still ask. The mode is chosen under Customize > Models and saved per
+  project.
+- Claude Code and Cursor follow the chat's approval mode and secret guard, as
+  Codex does. Codex in Auto uses its own workspace-write sandbox and no longer
+  opens a console window per command on Windows.
+- Provider model lists are updated and the Codex catalog is discovered.
 - A turn survives provider hiccups instead of ending and losing its history.
   A request or stream that fails before any text reached you is retried with
   backoff (2 s doubling to 30 s, up to 10 tries, 15 when the provider is
@@ -25,6 +80,13 @@ a replacement for the commit history.
   with identical input three rounds in a row asks whether to keep going.
 - The conversation is compacted inside a turn when it nears the context window,
   and when the provider rejects a request as too long, including in the CLI.
+
+### Fixed
+
+- A stopped or failed turn in the desktop app keeps its completed work in the
+  model's history, so the next message knows which tools already ran. The
+  agent recorded it, but the desktop saved the history only after a turn that
+  succeeded.
 
 ### Removed
 
