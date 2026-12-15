@@ -186,15 +186,74 @@ impl Workspace {
             let mut action_row = div().flex().flex_wrap().gap_2();
             for (index, action) in self.project_actions.iter().enumerate() {
                 let action_clone = action.clone();
-                action_row = action_row.child(ui::button(
-                    SharedString::from(format!("activity-action-{index}")),
-                    Variant::Outline,
-                    Some(Icon::Play),
-                    action.name.clone(),
-                    cx.listener(move |ws, _, _, cx| ws.run_project_action(action_clone.clone(), cx)),
-                ));
+                let name = action.name.clone();
+                action_row = action_row.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .child(ui::button(
+                            SharedString::from(format!("activity-action-{index}")),
+                            Variant::Outline,
+                            Some(Icon::Play),
+                            action.name.clone(),
+                            cx.listener(move |ws, _, _, cx| ws.run_project_action(action_clone.clone(), cx)),
+                        ))
+                        .child(ui::icon_button_xs(
+                            SharedString::from(format!("activity-action-remove-{index}")),
+                            Icon::X,
+                            format!("Remove {}", action.name),
+                            cx.listener(move |ws, _, _, cx| {
+                                ws.remove_action_confirm = Some(name.clone());
+                                cx.notify();
+                            }),
+                        )),
+                );
             }
             body = body.child(action_row);
+            if let Some(action) = self
+                .remove_action_confirm
+                .as_ref()
+                .and_then(|name| self.project_actions.iter().find(|a| &a.name == name))
+            {
+                let written = action.source == zest_core::jobs::ACTIONS_FILE;
+                let name = action.name.clone();
+                body = body.child(
+                    ui::card()
+                        .p_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(format!("Remove {}?", action.name)))
+                        .child(ui::hint(if written {
+                            "It is deleted from .zest/actions.toml."
+                        } else {
+                            "Zest detected it from the project's files, so it is hidden instead: its name goes in the hidden list in .zest/actions.toml."
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(ui::button(
+                                    "remove-action-yes",
+                                    Variant::Destructive,
+                                    None,
+                                    "Remove",
+                                    cx.listener(move |ws, _, _, cx| ws.remove_project_action(&name, cx)),
+                                ))
+                                .child(ui::button(
+                                    "remove-action-no",
+                                    Variant::Outline,
+                                    None,
+                                    "Cancel",
+                                    cx.listener(|ws, _, _, cx| {
+                                        ws.remove_action_confirm = None;
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                );
+            }
         }
         body = body
             .child(ui::hint("Quick whitespace & conflict-marker check (git diff --check HEAD):"))

@@ -62,7 +62,9 @@ verify:
   refreshed live via `JobEvent` in `watch_jobs`), Copy logs, and a **Stop**
   button (`JobRegistry::kill`) for running jobs, plus quick-run buttons for
   auto-detected and `.zest/actions.toml` project actions
-  (`discover_project_actions`). A job that ends shows a toast (failures stay
+  (`discover_project_actions`, which leaves out detected actions named in the
+  file's `hidden` list; `remove_project_action` deletes written entries with
+  `toml_edit`, keeping the comments on other entries, and hides detected ones). A job that ends shows a toast (failures stay
   until dismissed). The desktop does not inject a notice into the owning chat;
   the agent sees the ending only through `job_list` or `job_output`.
 - `[tools.bash] enabled = false` removes `bash` but keeps the job tools.

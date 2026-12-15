@@ -12,6 +12,9 @@ a replacement for the commit history.
 
 ### Added
 
+- Workbench > Activity can remove a project action. One written in
+  `.zest/actions.toml` is deleted from it; a detected one (Cargo, npm, pytest,
+  go) is hidden through a new `hidden` list in that file.
 - Saved split views in the sidebar have a **Remove split view** button. Their
   chats stay in the list.
 
