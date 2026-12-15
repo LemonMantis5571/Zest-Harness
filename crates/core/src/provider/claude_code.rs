@@ -1834,6 +1834,21 @@ mod tests {
     /// new chat.
     #[tokio::test]
     async fn a_missing_session_starts_a_fresh_one_with_the_transcript() {
+        fresh_session_after_a_missing_one("new question".into()).await;
+    }
+
+    /// The CLI refuses `--resume` and exits without reading its prompt, so
+    /// writing the prompt can fail with a broken pipe. On CI that happened now
+    /// and then; a prompt larger than a pipe holds makes it happen every time.
+    /// The CLI's own answer must still decide the turn.
+    #[tokio::test]
+    async fn a_missing_session_is_recognised_when_the_cli_exits_before_reading_the_prompt() {
+        // A resumed run sends only the newest message.
+        let question = format!("new question {}", "x".repeat(1 << 20));
+        fresh_session_after_a_missing_one(question).await;
+    }
+
+    async fn fresh_session_after_a_missing_one(question: String) {
         let temp = tempfile::tempdir().unwrap();
         let provider = ClaudeCodeProvider::new(
             "claude",
@@ -1853,7 +1868,7 @@ mod tests {
             messages: vec![
                 Message::user_text("earlier question"),
                 Message::assistant(vec![json!({"type": "text", "text": "earlier answer"})]),
-                Message::user_text("new question"),
+                Message::user_text(question),
             ],
             tools: Vec::new(),
             allow_tool_use: false,

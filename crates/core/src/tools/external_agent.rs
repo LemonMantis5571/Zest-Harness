@@ -640,12 +640,18 @@ async fn spawn_headless_with_session(
                 .map(str::to_string)
                 .unwrap_or_else(|| error.to_string())
         })?;
+    // A CLI that refuses its arguments (`--resume` to a session it no longer
+    // has) exits without reading its prompt, so the write can fail with a
+    // broken pipe. What the CLI printed says why; read it before reporting
+    // the write.
+    let mut unsent = None;
     if let Some(responder) = &control {
         for message in responder.prelude(prompt) {
-            process
-                .send(&message)
-                .await
-                .map_err(|error| error.to_string())?;
+            if let Err(error) = process.send(&message).await {
+                unsent = Some(error.to_string());
+                process.close_stdin();
+                break;
+            }
         }
     }
     let silence = Duration::from_secs(config.timeout_secs.min(MAX_TIMEOUT_SECS));
@@ -677,6 +683,9 @@ async fn spawn_headless_with_session(
     let stderr = process.stderr_text().await;
     if !status.success() {
         return Err(failed_process_detail(&run, status, &stderr));
+    }
+    if let Some(error) = unsent {
+        return Err(with_stderr(error, stderr));
     }
     if !stderr.is_empty() {
         run.events.push(ExternalAgentEvent::Error(clip(&stderr)));
