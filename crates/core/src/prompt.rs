@@ -69,8 +69,8 @@ before you finish.
 Keep responses focused. State what you verified and what you did not — \
 \"it compiles\" and \"it works\" are different claims.";
 
-/// Provider-neutral parent prompt for non-Claude CLI providers (such as Codex
-/// CLI and Cursor ACP) that own their own model and tool loop.
+/// Provider-neutral parent prompt for non-Claude CLI providers (such as the
+/// Codex CLI) that own their own model and tool loop.
 pub const PROVIDER_OWNED_PARENT_SYSTEM: &str = "\
 You are the parent coding agent running inside Zest.
 

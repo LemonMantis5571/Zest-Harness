@@ -29,8 +29,8 @@ use crate::tools::external_agent::ExternalAgentEvent;
 /// Turns one provider's stream records into Zest events.
 ///
 /// The trait exists so the runner can stay ignorant of which CLI it is reading.
-/// `cursor_acp` and `codex_app_server` have no implementation yet and still go
-/// through the schema-agnostic path; writing one is how they stop needing it.
+/// `codex_app_server` has no implementation yet and still goes through the
+/// schema-agnostic path; writing one is how it stops needing it.
 pub trait StreamNormalizer: Send {
     /// Events for one parsed record. An empty result is normal: most records
     /// carry state rather than something to show.
@@ -134,9 +134,9 @@ pub const CLAUDE_CODE_CONTRACT: ContractSpec = ContractSpec {
     ],
 };
 
-// Contracts for `cursor_acp` and `codex_app_server` belong here too, but are
-// deliberately absent: neither has a normalizer yet, and a spec with nothing
-// counting against it would assert a shape nobody has checked.
+// A contract for `codex_app_server` belongs here too, but is deliberately
+// absent: it has no normalizer yet, and a spec with nothing counting against
+// it would assert a shape nobody has checked.
 
 /// A discriminant the spec required and the stream never produced.
 #[derive(Debug, Clone, PartialEq, Eq)]

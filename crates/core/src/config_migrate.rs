@@ -1,12 +1,14 @@
-//! In-memory migration of `kind = "gateway"` provider entries.
+//! In-memory migration of provider kinds Zest no longer has.
 //!
 //! Zest used to bundle and supervise a CLIProxyAPI sidecar, and a subscription
 //! was reached by pointing a `gateway` provider at it. The sidecar is gone and
 //! both subscriptions are now driven through the vendor runtimes, so the
-//! `gateway` kind no longer exists.
+//! `gateway` kind no longer exists. Cursor (`kind = "cursor_acp"`) was removed
+//! too; its entries are dropped, and a default that named one is cleared.
 //!
-//! Existing `zest.toml` files still say `gateway`. Rather than refuse to start,
-//! [`migrate`] rewrites the document in memory so the strict parser accepts it.
+//! Existing `zest.toml` files still say `gateway` or `cursor_acp`. Rather than
+//! refuse to start, [`migrate`] rewrites the document in memory so the strict
+//! parser accepts it.
 //! **Nothing on disk changes** — this is deliberately not `config_edit.rs`. A
 //! user who never opens Settings keeps a working config, and a user who does
 //! gets the new shape written by the normal editing path.
@@ -44,7 +46,11 @@ fn destination_for(id: &str) -> Option<Destination> {
     }
 }
 
-/// Rewrite every `gateway` provider in `raw`, or return `None` if there are none.
+/// The `kind` the removed Cursor provider used.
+const CURSOR_KIND: &str = "cursor_acp";
+
+/// Rewrite every `gateway` provider in `raw` and drop every `cursor_acp` one, or
+/// return `None` if there are none.
 ///
 /// `None` means "this document has nothing I can fix", which the caller must
 /// treat as "report the original parse error" rather than as success.
@@ -52,12 +58,9 @@ pub fn migrate(raw: &str) -> Option<(String, MigrationReport)> {
     let mut doc = raw.parse::<DocumentMut>().ok()?;
     let providers = doc.get_mut("providers")?.as_table_mut()?;
 
-    let gateway_ids: Vec<String> = providers
-        .iter()
-        .filter(|(_, item)| is_gateway(item))
-        .map(|(id, _)| id.to_string())
-        .collect();
-    if gateway_ids.is_empty() {
+    let gateway_ids = ids_of_kind(providers, "gateway");
+    let cursor_ids = ids_of_kind(providers, CURSOR_KIND);
+    if gateway_ids.is_empty() && cursor_ids.is_empty() {
         return None;
     }
 
@@ -104,15 +107,37 @@ pub fn migrate(raw: &str) -> Option<(String, MigrationReport)> {
         }
     }
 
+    for id in &cursor_ids {
+        providers.remove(id);
+        report.migrations.push(format!(
+            "provider `{id}` used `kind = \"cursor_acp\"`, and Cursor support was removed from \
+             Zest, so it was dropped, along with any `[default]` that named it. Chats saved on \
+             it still open and can be moved to another provider. zest.toml was not changed."
+        ));
+        report.unsupported.push((
+            id.clone(),
+            "Cursor support was removed from Zest. Use Claude Code (`claude_code`), the Codex \
+             CLI (`codex_cli`), ChatGPT sign-in (`codex_oauth`), or an API key instead."
+                .to_string(),
+        ));
+    }
+
     strip_lost_default_models(&mut doc, &lost_models);
+    clear_defaults_naming(&mut doc, &cursor_ids);
     Some((doc.to_string(), report))
 }
 
-fn is_gateway(item: &Item) -> bool {
-    item.as_table_like()
-        .and_then(|table| table.get("kind"))
-        .and_then(Item::as_str)
-        == Some("gateway")
+fn ids_of_kind(providers: &Table, kind: &str) -> Vec<String> {
+    providers
+        .iter()
+        .filter(|(_, item)| {
+            item.as_table_like()
+                .and_then(|table| table.get("kind"))
+                .and_then(Item::as_str)
+                == Some(kind)
+        })
+        .map(|(id, _)| id.to_string())
+        .collect()
 }
 
 /// `codex` keeps its model and its effort allow-list; the transport fields go.
@@ -157,6 +182,33 @@ fn strip_lost_default_models(doc: &mut DocumentMut, lost: &[String]) {
             .is_some_and(|provider| lost.iter().any(|id| id == provider));
         if names_lost {
             target.remove("model");
+        }
+    }
+}
+
+/// Remove a `[default]` or `[routing.default]` target that names a dropped
+/// provider.
+///
+/// Keeping it would point every new chat at a provider that no longer exists.
+/// Its model and effort described that provider, so the whole target goes, and
+/// `Config::default_target` falls back exactly as it does when none was set.
+fn clear_defaults_naming(doc: &mut DocumentMut, dropped: &[String]) {
+    if dropped.is_empty() {
+        return;
+    }
+    let names_dropped = |target: Option<&Item>| {
+        target
+            .and_then(Item::as_table_like)
+            .and_then(|table| table.get("provider"))
+            .and_then(Item::as_str)
+            .is_some_and(|provider| dropped.iter().any(|id| id == provider))
+    };
+    if names_dropped(doc.get("default")) {
+        doc.remove("default");
+    }
+    if let Some(routing) = doc.get_mut("routing").and_then(Item::as_table_like_mut) {
+        if names_dropped(routing.get("default")) {
+            routing.remove("default");
         }
     }
 }
@@ -321,6 +373,85 @@ model = "gpt-5.6-sol"
         assert!(
             out.matches("gpt-5.6-sol").count() >= 2,
             "the pin is still selectable, so it stays: {out}"
+        );
+    }
+
+    #[test]
+    fn a_cursor_entry_is_dropped_with_a_notice_and_the_defaults_naming_it_go_too() {
+        let (out, report) = migrate(
+            r#"
+[providers.cursor]
+kind = "cursor_acp"
+command = "cursor-agent"
+mode = "plan"
+
+[providers.claude]
+kind = "claude_code"
+
+[default]
+provider = "cursor"
+model = "composer-2.5"
+effort = "high"
+
+[routing]
+delegation = false
+
+[routing.default]
+provider = "cursor"
+"#,
+        )
+        .expect("a document with a cursor_acp provider migrates");
+
+        assert!(!out.contains("cursor"), "every trace of Cursor goes: {out}");
+        assert!(
+            !out.contains("composer"),
+            "its default model goes too: {out}"
+        );
+        assert!(
+            out.contains(r#"kind = "claude_code""#),
+            "the other provider stays: {out}"
+        );
+        assert!(
+            out.contains("[routing]") && out.contains("delegation = false"),
+            "only the routing default goes: {out}"
+        );
+        assert_eq!(report.migrations.len(), 1);
+        assert!(
+            report.migrations[0].contains("Cursor support was removed")
+                && report.migrations[0].contains("zest.toml was not changed"),
+            "{}",
+            report.migrations[0]
+        );
+        assert_eq!(report.unsupported.len(), 1);
+        assert_eq!(report.unsupported[0].0, "cursor");
+        assert!(
+            report.unsupported[0].1.contains("claude_code"),
+            "the reason names what to use instead: {}",
+            report.unsupported[0].1
+        );
+    }
+
+    #[test]
+    fn a_default_naming_another_provider_survives_a_cursor_drop() {
+        let (out, _) = migrate(
+            r#"
+[providers.work]
+kind = "cursor_acp"
+
+[providers.claude]
+kind = "claude_code"
+
+[default]
+provider = "claude"
+model = "claude-opus-5-5"
+"#,
+        )
+        .expect("a document with a cursor_acp provider migrates");
+
+        assert!(!out.contains("cursor_acp"), "{out}");
+        assert!(
+            out.contains(r#"provider = "claude""#) && out.contains("claude-opus-5-5"),
+            "a default that never named Cursor is untouched: {out}"
         );
     }
 

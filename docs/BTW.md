@@ -28,7 +28,6 @@ chat's context meter, checkpoints, pending inputs, or provider cursor.
 | Native API / compatible endpoint | Sends the frozen transcript with tool execution disabled; any prompt caching follows the endpoint's rules. |
 | Codex CLI | Requests an ephemeral `thread/fork` from the idle parent and resumes the resulting child. If the fork cannot be restored, starts an ephemeral thread with the frozen transcript. Uses a read-only sandbox without approval grants. |
 | Claude Code | Uses `--resume` with `--fork-session`, then resumes the child for follow-ups. Built-in tools, MCP servers, and slash-command execution are disabled for the side request. |
-| Cursor ACP | Uses a separate process and session in Ask mode with the frozen transcript, preserving the parent's live connection. |
 
 Claude's fork and tool flags follow its [CLI reference](https://code.claude.com/docs/en/cli-reference).
 

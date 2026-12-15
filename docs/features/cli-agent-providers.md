@@ -1,6 +1,6 @@
 ---
 title: CLI agent providers
-summary: Use Claude Code, the Codex CLI, or Cursor as the main chat provider, with their own sign-in and agent loop and Zest's approval cards.
+summary: Use Claude Code or the Codex CLI as the main chat provider, with their own sign-in and agent loop and Zest's approval cards.
 paths:
   - crates/core/src/provider/claude_aliases.rs
   - crates/core/src/provider/claude_cli_version.rs
@@ -9,14 +9,10 @@ paths:
   - crates/core/src/provider/claude_stream.rs
   - crates/core/src/provider/codex_app_server.rs
   - crates/core/src/provider/codex_models.rs
-  - crates/core/src/provider/cursor_acp.rs
-  - crates/core/src/provider/cursor_models.rs
   - crates/core/src/provider/session.rs
   - crates/core/src/provider/stream_contract.rs
   - crates/core/src/provider/turn_spec.rs
   - crates/core/src/secret_guard.rs
-  - scripts/acp-probe.mjs
-  - scripts/acp-timing-report.mjs
   - scripts/record-cli-traffic.mjs
 verify:
   - cargo test -p zest-core --lib provider::claude_aliases
@@ -26,8 +22,6 @@ verify:
   - cargo test -p zest-core --lib provider::claude_stream
   - cargo test -p zest-core --lib provider::codex_app_server
   - cargo test -p zest-core --lib provider::codex_models
-  - cargo test -p zest-core --lib provider::cursor_acp
-  - cargo test -p zest-core --lib provider::cursor_models
   - cargo test -p zest-core --lib provider::stream_contract
   - cargo test -p zest-core --lib provider::turn_spec
   - cargo test -p zest-core --lib secret_guard
@@ -53,8 +47,8 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   "method not found", and recorded response ids are mapped to Zest's.
   `a_recorded_codex_turn_replays_into_an_answer_usage_and_a_thread` runs
   `crates/core/tests/fixtures/replay/codex-turn.jsonl` (codex-cli 0.172.0). Re-record
-  after a Codex update. Cursor traffic is not recorded in this format yet.
-- All three return `owns_agent_loop() = true`: the vendor CLI owns the session,
+  after a Codex update.
+- Both return `owns_agent_loop() = true`: the vendor CLI owns the session,
   model and tool loop, so Zest registers no local tools for them and never offers
   them as native delegated workers. Zest never reads their credentials.
 - Claude Code (`claude_code`): runs `claude --print --output-format stream-json
@@ -123,7 +117,7 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   (`error_result_reason` in `claude_stream.rs`). A `--resume` of a session the
   CLI no longer has arrives this way, as "No conversation found with session
   ID: …".
-- `timeout_secs` (default 900) is a limit on silence for all three CLIs: the
+- `timeout_secs` (default 900) is a limit on silence for both CLIs: the
   turn is stopped when the CLI prints nothing for that long, and a turn that
   keeps reporting has no overall limit. For Claude Code it used to be a clock
   on the whole turn, which stopped long turns still at work; the reader
@@ -139,10 +133,8 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   - `item/tool/call` fails with `success: false`;
   - anything else gets JSON-RPC error -32601 (`method_not_found`).
 
-  Cursor answers -32601 for anything other than `session/request_permission`,
-  `cursor/ask_question` and `cursor/create_plan`. Claude Code answers a
-  `control_request` subtype other than `initialize` and `can_use_tool` with an
-  error `control_response` (`unhandled_request_response`).
+  Claude Code answers a `control_request` subtype other than `initialize` and
+  `can_use_tool` with an error `control_response` (`unhandled_request_response`).
 - A Codex `item/tool/requestUserInput` can hold several questions. Each one is
   asked on its own card, titled "(1/3) …" when there is more than one, and
   answered under its own id (`parse_question_requests`). A dismissed card
@@ -156,7 +148,7 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   (`answer_unattended`). Then it closes stdin and gives the CLI 5 s to exit
   before killing it. A CLI that does not answer the interrupt is killed after
   the 10 s.
-- After a user Stop, the agent keeps the CLI provider's session (`keeps_session_after` in `agent.rs`), and the next turn resumes the same Codex thread, Claude Code session or Cursor session. Any other failure still starts a fresh one.
+- After a user Stop, the agent keeps the CLI provider's session (`keeps_session_after` in `agent.rs`), and the next turn resumes the same Codex thread or Claude Code session. Any other failure still starts a fresh one.
 - When Claude Code no longer has the saved session, `--resume` fails with "No conversation found with session ID: …" before the model runs (2.1.302 exits 1). `stream_turn` then runs once more without `--resume`, with the transcript in the prompt (`is_missing_session`), and shows a "restarted" row: "Started a new Claude Code session: the saved one was not found". The new session id is carried forward.
 - Claude permission requests (`can_use_tool`) become Zest approval cards; every
   path that cannot reach a human answers deny. A file the user allows on a card
@@ -214,10 +206,9 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   (`risk_for` in `claude_control.rs`, the `item/fileChange` handler in
   `codex_app_server.rs`).
 - Secret guard (`secret_guard.rs`): an agent that writes without asking Zest
-  can write `.env`: Codex in its writable sandbox, Claude Code when its own
-  classifier (`auto`, `acceptEdits`) approves the edit, and Cursor, which never
-  asks before an edit. Before such a turn (any mode but Bypass; for Cursor only
-  in `agent`) Zest snapshots the project's likely secret files
+  can write `.env`: Codex in its writable sandbox, and Claude Code when its own
+  classifier (`auto`, `acceptEdits`) approves the edit. Before such a turn (any
+  mode but Bypass) Zest snapshots the project's likely secret files
   (`is_sensitive_path`, at most 6 levels deep, 1 MiB each, build and dependency
   folders skipped). After the turn each changed, created or deleted secret is
   put to the session policy: allowed on a card during the turn or by the policy
@@ -225,59 +216,26 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   restoring the file. A cancelled or failed turn undoes every change. Each
   outcome shows as a `secret-guard-N` activity row ("Kept: Claude Code changed
   .env" or "Undone: ...").
-- Cursor (`cursor_acp`): `cursor-agent acp` over JSON-RPC. A chat in Plan runs
-  Cursor's `plan` (`mode_for`, sent with `session/set_mode` whenever the warm
-  session's mode differs); other chat modes keep the configured mode, because
-  Cursor has no mode that asks before an edit. A decided command card is closed
-  with a `ToolCallResult` (`settle_card`). Cursor asks permission
-  only for shell commands; file edits are never gated, so `mode = "plan"` or
-  `ask` is the only way to stop edits. Answers are always `allow-once` /
-  `reject-once`, never `allow-always`. No host means deny.
-- Codex's and Cursor's `initialize` handshake waits at most
-  `CLI_STARTUP_LIMIT` (60 s, or `timeout_secs` if shorter) instead of the full
-  `timeout_secs`, so a CLI that hangs while starting fails in a minute with
-  "Codex did not finish starting within 60 seconds." (`cli_startup_error`).
-  Everything after the handshake keeps `timeout_secs`.
-  `ask` is the only way to stop edits. Answers pick the offered option whose ACP
-  `kind` is `allow_once` / `reject_once` (`pick_option`), or, for an option
-  with no `kind`, the id `allow-once` / `reject-once`. An `*_always` option is
-  never picked, and with no match the request is answered `cancelled`, so no
-  id Cursor did not offer is ever sent. No host means deny.
-- Cursor models are discovered from `cursor-agent models`, cached 24 h in
-  `<data dir>/zest/cursor-models.json`, falling back to the cache then
-  `BUILTIN_MODELS`. Effort suffixes are split off into Zest's effort axis and
-  rejoined by `wire_model`; `-fast` stays part of the model id. A configured
-  `models` list is taken literally with no effort ladder.
-- Cursor's fallback shortlist includes Composer 2.5, Opus 5.5, Fable 5.2,
-  Sonnet 5.5, Haiku 5.5 Thinking, Mythos 5.2, Grok 4.7, GPT-6.1 Sol, GPT-6.2
-  Astra, Gemini 4 Argon, Gemini 3.8 Flash, and Gemini 3.1 Pro. `none` is
-  discovered as an effort, not a separate GPT model, and round-trips through
-  fast variants. Composer and Gemini fallback choices have no invented effort
-  control.
-- A stored Cursor session that the warm process does not hold (after a restart, a model change, a Stop or another chat's turn) is loaded with `session/load` when `initialize` advertises `agentCapabilities.loadSession`. While it loads, the history Cursor replays is dropped (`TurnState::replaying`). The mode is then always set, and the prompt carries only the newest message. If the load fails, Zest opens `session/new` and replays the transcript as before, with a "restarted" row.
-- Cursor reuses one warm process per provider while the wire model is unchanged;
-  an error discards it. A Stop sends `session/cancel` (`cancel_prompt`) and
-  waits up to 10 s (`CANCEL_GRACE`) for the prompt's own response,
-  answering a permission request meanwhile with `cancelled`. If the prompt
-  ends in time, the process and its session are kept; otherwise they are
-  dropped. Side conversations get a separate `Ask`-mode
-  instance so they do not evict the parent session.
-- A CLI that stops mid-turn is named with its cause. When Codex's or Cursor's
-  stdout ends before the protocol finished, `JsonlProcess::exited_error` waits
+- Codex's `initialize` handshake waits at most `CLI_STARTUP_LIMIT` (60 s, or
+  `timeout_secs` if shorter) instead of the full `timeout_secs`, so a CLI that
+  hangs while starting fails in a minute with "Codex did not finish starting
+  within 60 seconds." (`cli_startup_error`). Everything after the handshake
+  keeps `timeout_secs`.
+- A CLI that stops mid-turn is named with its cause. When Codex's stdout ends
+  before the protocol finished, `JsonlProcess::exited_error` waits
   up to 500 ms for the exit code and reports it with the last line of stderr
   that reads as an error (ANSI colour removed; stack frames, Node's version
   banner and Rust's backtrace hint skipped; at most 400 characters):
   "`codex` exited with code 3 before the turn finished: Error: ...". The error is
   tagged as provider text, so the chat shows it instead of a generic sentence,
   and Codex still treats it as a dead warm connection and respawns. A program
-  that cannot be started at all (any of the three CLIs) says it is not
-  installed or not on PATH and how to fix that.
-- A request Codex or Cursor rejects is reported in the CLI's own words,
-  tagged as provider text (`cli_failure` in `provider/mod.rs`): "Codex
-  rejected `turn/start`: ..." or "Cursor rejected `session/new`: ...",
-  clipped to 400 characters because Codex answers an unknown method with its
-  whole method list. Cursor's sign-in hint and an empty Codex or Cursor answer
-  are tagged the same way, so none of them turns into "Try again."
+  that cannot be started at all (either CLI) says it is not installed or not
+  on PATH and how to fix that.
+- A request Codex rejects is reported in the CLI's own words, tagged as
+  provider text (`cli_failure` in `provider/mod.rs`): "Codex rejected
+  `turn/start`: ...", clipped to 400 characters because Codex answers an
+  unknown method with its whole method list. An empty Codex answer is tagged
+  the same way, so neither turns into "Try again."
 - Codex answers a method, field or value it does not know with -32600
   "Invalid request: unknown variant …" or "missing field …". That means Zest
   and the installed Codex are out of step, so the message leads with the
@@ -285,22 +243,21 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   updating the Codex CLI (or Zest) usually fixes it: "Codex 0.140.0 did not
   understand `turn/start` as Zest sent it, …". Zest refuses no version up
   front; no floor has been verified.
-- How a Cursor turn ends is decided by `turn_ending` in `cursor_acp.rs`:
-  - An answer that is only Cursor's lost-connection lines (`Error: ConnectError: [`, `Error: RetriableError:`, "Something went wrong communicating with the server") fails the turn with that text and is not saved as the reply.
-  - `refusal` and `max_tokens` go to the agent loop, with or without text.
-  - `max_turn_requests`, `cancelled` and any other stop end the turn with what Cursor wrote and a "stopped" row, instead of the loop asking for more on its own. With no text they fail with the same reason.
 - Sign-in comes from the CLI, not only from Zest's start-up look at its files:
-  - A fresh Codex app-server is asked `account/read` after `initialize`. `account: null` with `requiresOpenaiAuth: true` fails the turn before any thread starts: "Codex is not signed in. Run `codex login`, …" (`is_signed_out`). Only those two fields are read. An older Codex without the method goes on as before.
-  - Any Cursor request answered with ACP's -32000 or "Authentication required" gives "Cursor is not signed in. Run `cursor-agent login`, …", on `session/prompt` and `session/load` too.
-- Claude Code and Codex report token usage into `Completion.usage`; Cursor ACP
-  carries none (`usage_available: false`). Claude Code rate-limit events become
-  `Completion.limits`.
+  a fresh Codex app-server is asked `account/read` after `initialize`. `account: null` with `requiresOpenaiAuth: true` fails the turn before any thread starts: "Codex is not signed in. Run `codex login`, …" (`is_signed_out`). Only those two fields are read. An older Codex without the method goes on as before.
+- Claude Code and Codex report token usage into `Completion.usage`. Claude Code
+  rate-limit events become `Completion.limits`.
+- Cursor (`kind = "cursor_acp"`) was removed. A config entry of that kind is
+  dropped with a notice when the config loads, together with a `[default]` or
+  `[routing.default]` that named it (`config_migrate.rs`), and a saved chat's
+  Cursor session reference loads as no session
+  (`deserialize_saved_session` in `provider/mod.rs`), so the chat still opens.
 
 ## How it works
 
-1. `driver_for` builds `ClaudeCodeProvider`, `CodexAppServerProvider` or
-   `CursorAcpProvider`; `auth_status` comes from `detect_claude_code`,
-   `detect_codex_cli`, `detect_cursor_cli` (`auth.rs`).
+1. `driver_for` builds `ClaudeCodeProvider` or `CodexAppServerProvider`;
+   `auth_status` comes from `detect_claude_code` and `detect_codex_cli`
+   (`auth.rs`).
 2. Claude Code: `stream_turn` → `turn_spec::compose` (instructions, tool scope,
    delivery; transcript sent once, then carried by `--resume`) → `args` →
    `tools::external_agent::run_headless_command_streaming` with
@@ -309,7 +266,7 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
 3. `stream_contract.rs` checks each stream against `CLAUDE_CODE_CONTRACT` and
    reports Ok / Degraded / Violated (`report_stream_health`); drift is a report,
    not a failure.
-4. Codex and Cursor spawn through `session::JsonlProcess` (piped stdio, bounded
+4. Codex spawns through `session::JsonlProcess` (piped stdio, bounded
    stderr, Windows job object, kill on drop) and pump `rpc_request`, answering
    every server-initiated request through `ProviderInteractionHost`.
    `JsonlProcess::next` skips stdout lines that are not JSON objects (a shim's
@@ -320,10 +277,6 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
    cancelled loses no bytes, and the next read carries on from the same place.
    A line still growing past 64 MiB (`MAX_LINE_BYTES`) is a `line_too_long`
    error. A last line with no newline is still read.
-5. Cursor timing: `ZEST_ACP_TIMING_FILE` makes `AcpTiming` append one JSON row
-   per turn (no prompts or output); summarize with
-   `node scripts/acp-timing-report.mjs <file>`. See
-   [LATENCY_BENCHMARK.md](../LATENCY_BENCHMARK.md).
 
 ## Verify
 
@@ -337,11 +290,8 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   `ZEST_TEST_CLAUDE_VERSION`. It reads that file's actual resources without
   executing it; this separate host check is not CI coverage of every installer.
 - Live (spends account usage): `live_claude_code_session_survives_a_second_turn`
-  and `live_cursor_latency` are ignored tests, e.g.
-  `cargo test -p zest-core live_cursor_latency --lib -- --ignored --nocapture`.
-- `npm run acp:probe` records Cursor ACP wire frames to
-  `outputs/acp-probe/<stamp>.jsonl`; permissions are refused unless
-  `ZEST_ACP_ALLOW=1`.
+  is an ignored test, e.g.
+  `cargo test -p zest-core live_claude_code_session_survives_a_second_turn --lib -- --ignored --nocapture`.
 
 ## Pitfalls
 
@@ -353,7 +303,6 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   `tool_use` records.
 - Codex `thread/start.sandbox` is kebab-case, `turn/start.sandboxPolicy.type` is
   camelCase.
-- Cursor's `toolCallId` contains a newline; approval ids are Zest-minted instead.
 - `CodexAppServerProvider::discover_models` has no caller today.
 - Some explicit Claude ids need a newer Claude Code client, and the API says
   so in the turn's error. Checked on 2026-10-17 with 2.1.220: Sonnet 5.5 and
@@ -373,6 +322,3 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   returned subblock ranges and lengths are checked before reading them. Metadata
   is an advisory label, not executable authentication, and an unrecognized
   installation stays unknown.
-- Cursor choices stay account-specific. Zest does not add API-only GPT ids to
-  Cursor when `cursor-agent models` does not offer them. See Cursor's
-  [model discovery command](https://cursor.com/docs/cli/reference/parameters).

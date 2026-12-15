@@ -169,7 +169,7 @@ impl ToolPart {
     }
 }
 
-/// One step a provider-owned loop (Claude Code, Codex, Cursor) reported.
+/// One step a provider-owned loop (Claude Code, Codex) reported.
 ///
 /// These never run through Zest's tool executor; they are what the provider
 /// said it did. Kept so a reopened chat still shows a subagent the provider
@@ -727,7 +727,12 @@ pub struct Thread {
     pub provider_kind: Option<String>,
     /// Provider-owned continuation cursor. It is non-secret and optional so
     /// gateway, Anthropic, Claude Code, and legacy v2 threads remain unchanged.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// A reference from a removed provider (Cursor) loads as `None`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::provider::deserialize_saved_session"
+    )]
     pub provider_session: Option<crate::provider::ProviderSessionRef>,
     /// Git checkout and optional pull request associated with this chat.
     ///
@@ -3269,6 +3274,60 @@ document.getElementById('counter').onclick = event => {
         assert_eq!(loaded.thread.version, THREAD_FORMAT_VERSION);
         assert_eq!(loaded.thread.wire_format, WIRE_FORMAT_ANTHROPIC_MESSAGES);
         assert!(loaded.warning.is_some());
+    }
+
+    /// Cursor support was removed. A chat saved on it still holds Cursor's
+    /// session reference, and it must open with its history rather than be set
+    /// aside as corrupt; the reference itself is dropped, since nothing can
+    /// resume it.
+    #[test]
+    fn a_chat_saved_on_the_removed_cursor_provider_still_opens() {
+        let root = scratch("cursor-chat");
+        let store = ThreadStore::open(&root).unwrap();
+        let id = "thread-cursor1";
+        let path = store.dir().join(format!("{id}.json"));
+        fs::write(
+            &path,
+            r#"{
+  "version": 5,
+  "id": "thread-cursor1",
+  "createdAt": 1,
+  "updatedAt": 2,
+  "providerId": "cursor",
+  "providerKind": "cursor_acp",
+  "providerSession": {"kind": "cursor_acp", "session_id": "cursor-session-1"},
+  "wireFormat": "anthropic_messages",
+  "messages": [{"role":"user","id":"u1","text":"hi"}],
+  "agentMessages": []
+}"#,
+        )
+        .unwrap();
+
+        let loaded = store.load_with_recovery(id).unwrap();
+        assert_eq!(loaded.thread.messages.len(), 1);
+        assert_eq!(loaded.thread.provider_id.as_deref(), Some("cursor"));
+        assert_eq!(loaded.thread.provider_session, None);
+        assert!(path.exists(), "the chat is not set aside as corrupt");
+    }
+
+    /// Only retired kinds are dropped. A damaged reference for a provider Zest
+    /// still has fails as before instead of quietly losing the session.
+    #[test]
+    fn a_damaged_session_of_a_current_provider_is_still_an_error() {
+        let parsed = serde_json::from_str::<Thread>(
+            r#"{"id":"t","createdAt":1,"updatedAt":2,"providerSession":{"kind":"codex_app_server"}}"#,
+        );
+        assert!(parsed.is_err(), "{parsed:?}");
+        let parsed = serde_json::from_str::<Thread>(
+            r#"{"id":"t","createdAt":1,"updatedAt":2,"providerSession":{"kind":"codex_app_server","thread_id":"x"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.provider_session,
+            Some(crate::provider::ProviderSessionRef::CodexAppServer {
+                thread_id: "x".into()
+            })
+        );
     }
 
     #[test]

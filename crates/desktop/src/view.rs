@@ -809,7 +809,7 @@ pub(crate) fn describe_step(name: &str, title: &str, running: bool, root: Option
     let title = title.trim();
     let lower = name.to_ascii_lowercase();
     if lower == "provider" {
-        // Provider-owned activity (Codex, Cursor, the secret guard): the title
+        // Provider-owned activity (Codex, the secret guard): the title
         // is all there is, written by `describe_started_item` and friends.
         if title.starts_with("$ ") {
             return command(title);

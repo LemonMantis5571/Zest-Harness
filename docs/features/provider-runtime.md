@@ -31,7 +31,7 @@ verify:
 
 # Provider runtime and native API providers
 
-CLI-owned providers (Claude Code, Codex app-server, Cursor ACP) and their shared
+CLI-owned providers (Claude Code, Codex app-server) and their shared
 transport are in [cli-agent-providers](cli-agent-providers.md). Sign-in and key
 storage are in [providers-and-sign-in](providers-and-sign-in.md).
 

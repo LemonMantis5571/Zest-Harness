@@ -134,7 +134,8 @@ The advisor itself can be any provider Zest drives, in any direction.
    delegated workers get the advisor too, with the same limits.
 4. **CLI providers.** Pass `--advisor <model>` to Claude Code when the advisor
    is an Anthropic model. Offer `consult_advisor` to Codex and Cursor through
-   the MCP server planned in `zest-mcp-runtime.md`.
+   the MCP server planned in `zest-mcp-runtime.md`. (Cursor support was
+   removed since; only Codex remains for this step.)
 5. **Desktop picker.** Choose the advisor in Settings, with the consent copy,
    instead of editing `zest.toml`.
 6. **Anthropic fast path.** When both models are Anthropic, attach the

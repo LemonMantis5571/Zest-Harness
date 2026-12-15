@@ -3226,7 +3226,6 @@ pub(super) fn provider_display_name(id: &str, cfg: &zest_core::ProviderConfig) -
         zest_core::ProviderConfig::ClaudeCode { .. } => "Claude Code".into(),
         zest_core::ProviderConfig::CodexCli { .. } => "Codex CLI".into(),
         zest_core::ProviderConfig::CodexOAuth { .. } => "ChatGPT".into(),
-        zest_core::ProviderConfig::CursorAcp { .. } => "Cursor".into(),
         zest_core::ProviderConfig::Anthropic { .. } => "Anthropic".into(),
         zest_core::ProviderConfig::OpenaiCompatible { .. } => id.into(),
     }

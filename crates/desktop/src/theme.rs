@@ -504,13 +504,9 @@ pub fn provider_mark_path(
     if id.starts_with("gemini") || id == "antigravity" {
         return Some("brand/gemini.svg");
     }
-    if id == "cursor" || id.starts_with("cursor-") {
-        return Some("brand/cursor.svg");
-    }
     match choice {
         Some(ProviderChoice::ClaudeCode | ProviderChoice::Anthropic) => Some("brand/claude.svg"),
         Some(ProviderChoice::CodexCli | ProviderChoice::ChatGpt) => Some("brand/codex.svg"),
-        Some(ProviderChoice::Cursor) => Some("brand/cursor.svg"),
         _ => None,
     }
 }
@@ -523,7 +519,6 @@ pub fn provider_icon_for(id: &str, config: Option<&zest_core::ProviderConfig>, s
         Some(_) if provider_mark_path(id, None).is_some() => id,
         Some(zest_core::ProviderConfig::Anthropic { .. } | zest_core::ProviderConfig::ClaudeCode { .. }) => "claude",
         Some(zest_core::ProviderConfig::CodexCli { .. } | zest_core::ProviderConfig::CodexOAuth { .. }) => "codex",
-        Some(zest_core::ProviderConfig::CursorAcp { .. }) => "cursor",
         _ => id,
     };
     provider_icon(brand, None, size)
@@ -548,7 +543,6 @@ static BRAND_FILES: &[(&str, &[u8])] = &[
     ("brand/claude.svg", include_bytes!("../assets/brand/claude.svg")),
     ("brand/deepseek.svg", include_bytes!("../assets/brand/deepseek.svg")),
     ("brand/gemini.svg", include_bytes!("../assets/brand/gemini.svg")),
-    ("brand/cursor.svg", include_bytes!("../assets/brand/cursor.svg")),
 ];
 
 pub struct Assets;
@@ -641,7 +635,6 @@ mod tests {
             ("anthropic", "brand/claude.svg"),
             ("deepseek-chat", "brand/deepseek.svg"),
             ("gemini", "brand/gemini.svg"),
-            ("cursor", "brand/cursor.svg"),
         ] {
             let path = super::provider_mark_path(id, None).expect("known brand mark");
             assert_eq!(path, expected);
