@@ -6,7 +6,7 @@
 // a Codex update and run the tests to see whether its traffic still parses.
 //
 // The recorder sends the requests Zest sends for a fresh turn, in Zest's order
-// (initialize, initialized, thread/start, turn/start), and writes:
+// (initialize, initialized, account/read, thread/start, turn/start), and writes:
 //   {"expect":"<method>","id":<n>}   for each request or notification it sent
 //   {"send":<message>}               for each message Codex wrote
 //
@@ -17,8 +17,9 @@
 // directory and the user name become `<project>`, `<home>` and `<user>`, email
 // addresses and `userId`/`email` fields become placeholders, and `account/*`,
 // `mcpServer/*` and `remoteControl/*` notifications (plan details, the user's
-// own MCP servers, the machine's name) are left out. Read the file before
-// committing it all the same.
+// own MCP servers, the machine's name) are left out. In the `account/read`
+// answer every string but the account's `type` becomes a placeholder. Read the
+// file before committing it all the same.
 //
 //   node ./scripts/record-cli-traffic.mjs codex --out crates/core/tests/fixtures/replay/codex-turn.jsonl
 //   node ./scripts/record-cli-traffic.mjs codex --out FILE --model gpt-5.6-terra
@@ -80,6 +81,28 @@ function scrub(value, key) {
   return value;
 }
 
+// The `account/read` answer describes the signed-in account, and Codex adds
+// fields to it (0.172 sends `workspaceRouting.chatgptAccountId`). Zest reads
+// only `account` (null or not) and `requiresOpenaiAuth`, so every string in the
+// answer except `account.type` becomes a placeholder, whatever its field. The
+// shape, booleans and nulls stay.
+const ACCOUNT_PLACEHOLDERS = { email: "user@example.com", planType: "plus", userId: "user-1" };
+
+function scrubAccountRead(value, key, path = "") {
+  if (typeof value === "string") {
+    return path === "account.type" ? value : (ACCOUNT_PLACEHOLDERS[key] ?? `<${key}>`);
+  }
+  if (Array.isArray(value)) return value.map((item) => scrubAccountRead(item, key, path));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value).map(([k, v]) => [k, scrubAccountRead(v, k, path ? `${path}.${k}` : k)]),
+    );
+  }
+  return value;
+}
+
+const accountReadIds = new Set();
+
 const steps = [];
 const child =
   process.platform === "win32"
@@ -114,6 +137,9 @@ const LEFT_OUT = ["account/", "mcpServer/", "remoteControl/"];
 function record(message) {
   if (typeof message.method === "string" && LEFT_OUT.some((prefix) => message.method.startsWith(prefix))) {
     return;
+  }
+  if (message.method === undefined && accountReadIds.has(message.id) && message.result) {
+    message = { ...message, result: scrubAccountRead(message.result) };
   }
   // A response's id goes first, where the replay looks for it.
   const ordered =
@@ -170,6 +196,9 @@ try {
     capabilities: { experimentalApi: false },
   });
   notify("initialized");
+  // Zest asks whether Codex is signed in before it starts a thread.
+  accountReadIds.add(nextId);
+  await request("account/read", {});
   const thread = await request("thread/start", {
     ...(options.model ? { model: options.model } : {}),
     cwd: project,

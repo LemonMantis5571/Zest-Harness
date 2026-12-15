@@ -44,10 +44,11 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
 
 - Recorded CLI traffic is replayed in tests. `npm run cli:record -- codex --model <id> --out <file>`
   (`scripts/record-cli-traffic.mjs`) runs one short read-only, `ephemeral` Codex
-  turn, sending Zest's requests in Zest's order, and writes `{"expect":…}` /
-  `{"send":…}` steps. Project, home and user names, emails and ids are
-  scrubbed, and `account/*`, `mcpServer/*` and `remoteControl/*`
-  notifications are left out. The fixture CLI replays a `zest-replay.jsonl` it
+  turn, sending Zest's requests in Zest's order (including the `account/read`
+  sign-in check), and writes `{"expect":…}` / `{"send":…}` steps. Project,
+  home and user names, emails and ids are scrubbed, every string in the
+  `account/read` answer except the account's `type` becomes a placeholder, and
+  `account/*`, `mcpServer/*` and `remoteControl/*` notifications are left out. The fixture CLI replays a `zest-replay.jsonl` it
   finds in its working directory. Requests outside the recording are answered
   "method not found", and recorded response ids are mapped to Zest's.
   `a_recorded_codex_turn_replays_into_an_answer_usage_and_a_thread` runs

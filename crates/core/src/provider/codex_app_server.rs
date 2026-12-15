@@ -3445,11 +3445,11 @@ mod tests {
         assert_eq!(
             completion.provider_session,
             Some(ProviderSessionRef::CodexAppServer {
-                thread_id: "01a275f1-6d4f-7393-8238-0c95941eb9c9".into()
+                thread_id: "01a2773e-05ba-74e1-a9f2-a2dffebf5046".into()
             })
         );
         assert!(completion.usage_available);
         assert_eq!(completion.usage.output_tokens, 5);
-        assert_eq!(completion.usage.prompt_tokens(), 23_187);
+        assert_eq!(completion.usage.prompt_tokens(), 23_199);
     }
 }
