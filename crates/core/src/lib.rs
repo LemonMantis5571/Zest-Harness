@@ -144,7 +144,7 @@ pub use provider::driver::{
     credentials_for, driver_for, CredentialPolicy, CredentialRequest, DriverContext, DriverKind,
     ProviderDriver, BUILT_IN_DRIVERS,
 };
-pub use provider::registry::{ProviderRegistry, Skipped};
+pub use provider::registry::{ProviderPool, ProviderRegistry, Skipped};
 pub use provider::{
     catalogue, context_window_for_model, descriptor_for_picker_id, descriptor_from_config,
     normalize_effort, probe, thread_provider_handoff, CliRequirement, Completion, EffortPolicy,

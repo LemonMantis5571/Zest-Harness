@@ -167,6 +167,15 @@ struct CodexConnection {
     request_id: u64,
     /// The version `initialize` reported, for the turns that reuse it.
     cli_version: Option<String>,
+    /// The threads this process has open, each with the `thread/start` settings it was opened
+    /// with. The next turn on one goes straight to `turn/start`: `thread/resume` on an open
+    /// thread makes Codex begin a new model session, which answers about 1.5 s later.
+    open_threads: HashMap<String, Value>,
+}
+
+/// Codex no longer has the thread open, as `turn/start` reports it.
+fn is_thread_not_found(error: &HarnessError) -> bool {
+    error.to_string().contains("thread not found")
 }
 
 /// Shared catalogue builder for both [`super::driver`] and [`CodexAppServerProvider`],
@@ -475,15 +484,15 @@ impl CodexAppServerProvider {
                 .take()
                 .and_then(|mut conn| conn.process.is_running().then_some(conn))
         };
-        let (mut process, mut request_id, mut reused_process) = match warm {
+        let (mut process, mut request_id, mut reused_process, mut open_threads) = match warm {
             Some(conn) => {
                 state.cli_version = conn.cli_version;
-                (conn.process, conn.request_id, true)
+                (conn.process, conn.request_id, true, conn.open_threads)
             }
             None => {
                 let (process, request_id) =
                     self.spawn_initialized(req, &mut state, on_event).await?;
-                (process, request_id, false)
+                (process, request_id, false, HashMap::new())
             }
         };
 
@@ -500,7 +509,16 @@ impl CodexAppServerProvider {
         );
         let mut resumed = false;
         let mut resume_failed = false;
+        // Set when the thread was still open on this process and its resume was skipped.
+        let mut kept_open = false;
         let requested_thread = match req.provider_session.as_ref() {
+            Some(ProviderSessionRef::CodexAppServer { thread_id })
+                if open_threads.get(thread_id) == Some(&thread_params) =>
+            {
+                kept_open = true;
+                resumed = true;
+                thread_id.clone()
+            }
             Some(ProviderSessionRef::CodexAppServer { thread_id })
             | Some(ProviderSessionRef::CodexAppServerFork { thread_id }) => {
                 let forking = matches!(
@@ -532,6 +550,7 @@ impl CodexAppServerProvider {
                     process = fresh;
                     request_id = fresh_id;
                     reused_process = false;
+                    open_threads.clear();
                     response = rpc_request(
                         &mut process,
                         &mut request_id,
@@ -586,11 +605,12 @@ impl CodexAppServerProvider {
                 let (fresh, fresh_id) = self.spawn_initialized(req, &mut state, on_event).await?;
                 process = fresh;
                 request_id = fresh_id;
+                open_threads.clear();
                 response = rpc_request(
                     &mut process,
                     &mut request_id,
                     "thread/start",
-                    thread_params,
+                    thread_params.clone(),
                     self.timeout(),
                     req.cancel.as_ref(),
                     req.interaction.clone(),
@@ -608,6 +628,7 @@ impl CodexAppServerProvider {
             requested_thread
         };
         state.scope.thread_id = Some(thread_id.clone());
+        open_threads.insert(thread_id.clone(), thread_params.clone());
 
         if resume_failed {
             on_event(StreamEvent::ProviderActivity {
@@ -622,26 +643,55 @@ impl CodexAppServerProvider {
         } else {
             None
         };
-        let turn_response = rpc_request(
+        let turn_params = json!({
+            "threadId": thread_id,
+            "input": [{"type": "text", "text": prompt}],
+            "model": &req.model,
+            "effort": req.effort.as_deref().map(normalize_effort),
+            "approvalPolicy": policy.approval_policy,
+            "cwd": self.root.to_string_lossy(),
+            "sandboxPolicy": turn_sandbox_policy(policy.turn_sandbox, &self.root),
+        });
+        let mut turn_response = rpc_request(
             &mut process,
             &mut request_id,
             "turn/start",
-            json!({
-                "threadId": thread_id,
-                "input": [{"type": "text", "text": prompt}],
-                "model": &req.model,
-                "effort": req.effort.as_deref().map(normalize_effort),
-                "approvalPolicy": policy.approval_policy,
-                "cwd": self.root.to_string_lossy(),
-                "sandboxPolicy": turn_sandbox_policy(policy.turn_sandbox, &self.root),
-            }),
+            turn_params.clone(),
             self.timeout(),
             req.cancel.as_ref(),
             req.interaction.clone(),
             &mut state,
             on_event,
         )
-        .await?;
+        .await;
+        if kept_open && turn_response.as_ref().is_err_and(is_thread_not_found) {
+            // Codex let go of the thread since the last turn: open it again and send once more.
+            rpc_request(
+                &mut process,
+                &mut request_id,
+                "thread/resume",
+                add_thread_id(thread_params.clone(), &thread_id, false),
+                self.timeout(),
+                req.cancel.as_ref(),
+                req.interaction.clone(),
+                &mut state,
+                on_event,
+            )
+            .await?;
+            turn_response = rpc_request(
+                &mut process,
+                &mut request_id,
+                "turn/start",
+                turn_params,
+                self.timeout(),
+                req.cancel.as_ref(),
+                req.interaction.clone(),
+                &mut state,
+                on_event,
+            )
+            .await;
+        }
+        let turn_response = turn_response?;
         let mut turn_id = parse_turn_id(&turn_response);
         state.scope.turn_id = turn_id.clone();
         // Set when a Stop ended the turn the way Codex expects, so the process
@@ -713,7 +763,7 @@ impl CodexAppServerProvider {
         }
         if let Err(error) = outcome {
             if stopped_cleanly {
-                self.keep_warm(process, request_id, state.cli_version.clone())
+                self.keep_warm(process, request_id, state.cli_version.clone(), open_threads)
                     .await;
             }
             return Err(error);
@@ -735,7 +785,7 @@ impl CodexAppServerProvider {
             provider_session: Some(ProviderSessionRef::CodexAppServer { thread_id }),
         };
         let _ = turn_id;
-        self.keep_warm(process, request_id, state.cli_version.clone())
+        self.keep_warm(process, request_id, state.cli_version.clone(), open_threads)
             .await;
         Ok(completion)
     }
@@ -747,6 +797,7 @@ impl CodexAppServerProvider {
         mut process: JsonlProcess,
         request_id: u64,
         cli_version: Option<String>,
+        open_threads: HashMap<String, Value>,
     ) {
         if process.is_running() {
             let mut slot = self.connection.lock().await;
@@ -755,6 +806,7 @@ impl CodexAppServerProvider {
                     process,
                     request_id,
                     cli_version,
+                    open_threads,
                 });
                 return;
             }
@@ -801,6 +853,10 @@ impl Provider for CodexAppServerProvider {
     }
 
     fn owns_agent_loop(&self) -> bool {
+        true
+    }
+
+    fn keeps_warm_process(&self) -> bool {
         true
     }
 
@@ -3451,5 +3507,114 @@ mod tests {
         assert!(completion.usage_available);
         assert_eq!(completion.usage.output_tokens, 5);
         assert_eq!(completion.usage.prompt_tokens(), 23_199);
+    }
+
+    /// The start of a scripted app-server's first turn: thread `t-main` answers "first answer".
+    const FIRST_TURN: &str = r#"{"expect":"initialize","id":1}
+{"send":{"id":1,"result":{"userAgent":"fixture/0.172.0"}}}
+{"expect":"initialized"}
+{"expect":"account/read","id":2}
+{"send":{"id":2,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}}
+{"expect":"thread/start","id":3}
+{"send":{"id":3,"result":{"thread":{"id":"t-main"}}}}
+{"expect":"turn/start","id":4}
+{"send":{"id":4,"result":{"turn":{"id":"turn-1"}}}}
+{"send":{"method":"item/agentMessage/delta","params":{"threadId":"t-main","turnId":"turn-1","itemId":"m1","delta":"first answer"}}}
+{"send":{"method":"turn/completed","params":{"threadId":"t-main","turn":{"id":"turn-1","status":"completed"}}}}
+"#;
+
+    /// The scripted app-server's answer to the turn/start with recorded id `id`: "second answer".
+    fn second_answer(id: u32) -> String {
+        format!(
+            r#"{{"expect":"turn/start","id":{id}}}
+{{"send":{{"id":{id},"result":{{"turn":{{"id":"turn-2"}}}}}}}}
+{{"send":{{"method":"item/agentMessage/delta","params":{{"threadId":"t-main","turnId":"turn-2","itemId":"m2","delta":"second answer"}}}}}}
+{{"send":{{"method":"turn/completed","params":{{"threadId":"t-main","turn":{{"id":"turn-2","status":"completed"}}}}}}}}
+"#
+        )
+    }
+
+    /// Runs two turns of one chat the way the desktop does: a provider is built for each turn
+    /// and handed to the project's [`super::super::registry::ProviderPool`], against a scripted
+    /// app-server. Returns the second turn's answer.
+    async fn two_turns(script: &str, second_system: Option<&str>) -> Result<String> {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("zest-replay.jsonl"), script).unwrap();
+        let config = crate::config::Config::parse(&format!(
+            "[providers.codex]\nkind = \"codex_cli\"\ncommand = '{}'\n",
+            crate::tools::external_agent::fixture_binary().display()
+        ))
+        .unwrap();
+        let pool = super::super::registry::ProviderPool::default();
+        let provider = || {
+            let built: Arc<dyn Provider> = Arc::new(fixture_provider(root.path()));
+            pool.reuse("codex", &config.providers["codex"], built)
+        };
+        let request = |system: Option<&str>, session: Option<ProviderSessionRef>| TurnRequest {
+            model: "gpt-6-luna".into(),
+            system: system.map(SystemPrompt::new),
+            messages: vec![Message::user_text("question")],
+            tools: Vec::new(),
+            allow_tool_use: true,
+            max_tokens: 64,
+            effort: None,
+            thinking: false,
+            provider_session: session,
+            interaction: None,
+            cancel: None,
+        };
+        let first = tokio::time::timeout(
+            Duration::from_secs(60),
+            provider().stream_turn(&request(Some("rules"), None), &mut |_| {}),
+        )
+        .await
+        .expect("the first turn finishes")?;
+        assert_eq!(first.content[0]["text"], "first answer");
+        let second = tokio::time::timeout(
+            Duration::from_secs(60),
+            provider().stream_turn(&request(second_system, first.provider_session), &mut |_| {}),
+        )
+        .await
+        .expect("the second turn finishes")?;
+        Ok(second.content[0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned())
+    }
+
+    /// The reported slowness: every message started Codex again and resumed its thread, so a
+    /// reply took about 7 s where Codex itself answers in under 2. The script has no second
+    /// `initialize` or any `thread/resume`; either would leave the second turn unanswered.
+    #[tokio::test]
+    async fn a_chats_next_turn_reuses_the_running_codex_and_its_open_thread() {
+        let script = format!("{FIRST_TURN}{}", second_answer(5));
+        let answer = two_turns(&script, Some("rules")).await.unwrap();
+        assert_eq!(answer, "second answer");
+    }
+
+    #[tokio::test]
+    async fn new_instructions_open_the_thread_again_before_the_turn() {
+        let script = format!(
+            r#"{FIRST_TURN}{{"expect":"thread/resume","id":5}}
+{{"send":{{"id":5,"result":{{"thread":{{"id":"t-main"}}}}}}}}
+{}"#,
+            second_answer(6)
+        );
+        let answer = two_turns(&script, Some("new rules")).await.unwrap();
+        assert_eq!(answer, "second answer");
+    }
+
+    #[tokio::test]
+    async fn a_thread_codex_let_go_of_is_opened_again_and_the_turn_sent_once_more() {
+        let script = format!(
+            r#"{FIRST_TURN}{{"expect":"turn/start","id":5}}
+{{"send":{{"id":5,"error":{{"code":-32600,"message":"thread not found: t-main"}}}}}}
+{{"expect":"thread/resume","id":6}}
+{{"send":{{"id":6,"result":{{"thread":{{"id":"t-main"}}}}}}}}
+{}"#,
+            second_answer(7)
+        );
+        let answer = two_turns(&script, Some("rules")).await.unwrap();
+        assert_eq!(answer, "second answer");
     }
 }

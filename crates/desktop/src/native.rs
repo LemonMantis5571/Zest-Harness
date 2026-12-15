@@ -32,6 +32,9 @@ pub struct Project {
     pub skills: Arc<SkillSet>,
     pub mcp: Vec<zest_core::McpSlash>,
     pub demo: bool,
+    /// Providers that keep a process warm between turns (Codex's app-server), shared by the
+    /// project's chats and stopped when the project closes.
+    pub providers: Arc<zest_core::ProviderPool>,
 }
 
 impl Project {
@@ -105,6 +108,7 @@ impl Project {
             jobs: Arc::new(JobRegistry::new()),
             skills: Arc::new(skills),
             demo,
+            providers: Arc::default(),
         })
     }
 
@@ -423,7 +427,8 @@ impl Chat {
                 .with_html_artifacts(true)
                 .with_policy(self.policy.clone())
                 .with_job_owner(&thread_id)
-                .with_parent_thread_id(&thread_id);
+                .with_parent_thread_id(&thread_id)
+                .with_provider_pool(self.project.providers.clone());
             // Remembered, not explicit: the choice is usually restored from
             // disk, and the picker only offers what the catalogue lists. A
             // model Codex or Claude stopped listing moves to its successor (or

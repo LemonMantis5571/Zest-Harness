@@ -87,6 +87,47 @@ impl ProviderRegistry {
     }
 }
 
+/// Providers kept from one runtime to the next because they hold a warm process
+/// ([`Provider::keeps_warm_process`]). The desktop builds a runtime for every turn; without
+/// this, every Codex message started `codex app-server` again and took about 7 s to answer
+/// instead of about 2. Dropping the pool drops its providers, which stops their processes.
+#[derive(Default)]
+pub struct ProviderPool {
+    kept: std::sync::Mutex<BTreeMap<String, Kept>>,
+}
+
+/// A kept provider with the configuration entry it was built from.
+type Kept = (String, Arc<dyn Provider>);
+
+impl ProviderPool {
+    /// The provider kept for `id` when its configuration has not changed; otherwise `built`,
+    /// kept for next time if it holds a warm process.
+    pub fn reuse(
+        &self,
+        id: &str,
+        entry: &ProviderConfig,
+        built: Arc<dyn Provider>,
+    ) -> Arc<dyn Provider> {
+        // The entry names environment variables and credential ids, never secrets.
+        let fingerprint = format!("{entry:?}");
+        let mut kept = self
+            .kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match kept.get(id) {
+            Some((seen, provider)) if *seen == fingerprint => provider.clone(),
+            _ if built.keeps_warm_process() => {
+                kept.insert(id.to_owned(), (fingerprint, built.clone()));
+                built
+            }
+            _ => {
+                kept.remove(id);
+                built
+            }
+        }
+    }
+}
+
 /// Build one provider from its config entry.
 ///
 /// Every kind-specific decision — where the key lives, whether it is required,
@@ -186,5 +227,41 @@ model = "llama"
         let (registry, skipped) = ProviderRegistry::from_config(&config);
         assert_eq!(registry.len(), 1, "no key declared means no key required");
         assert!(skipped.is_empty());
+    }
+
+    #[test]
+    fn a_pool_keeps_only_a_provider_with_a_warm_process_and_rebuilds_it_on_new_settings() {
+        let config = |model: &str| {
+            Config::parse(&format!(
+                "[providers.local]\nkind = \"openai_compatible\"\nbase_url = \"http://127.0.0.1:11434/v1\"\nmodel = \"llama\"\n\n\
+                 [providers.codex]\nkind = \"codex_cli\"\ncommand = '{}'\nmodel = \"{model}\"\nmodels = [\"{model}\"]\n",
+                crate::tools::external_agent::fixture_binary().display()
+            ))
+            .unwrap()
+        };
+        let pool = ProviderPool::default();
+        let reuse = |config: &Config, id: &str| {
+            let built = ProviderRegistry::from_config(config)
+                .0
+                .get(id)
+                .expect("built");
+            pool.reuse(id, &config.providers[id], built)
+        };
+        let settings = config("gpt-6-luna");
+
+        let local = reuse(&settings, "local");
+        assert!(
+            !Arc::ptr_eq(&local, &reuse(&settings, "local")),
+            "a provider with no process is built afresh, so a new key or sign-in counts"
+        );
+        let codex = reuse(&settings, "codex");
+        assert!(
+            Arc::ptr_eq(&codex, &reuse(&settings, "codex")),
+            "the Codex provider and its warm app-server are kept"
+        );
+        assert!(
+            !Arc::ptr_eq(&codex, &reuse(&config("gpt-6.3-astra"), "codex")),
+            "changed settings build it again"
+        );
     }
 }

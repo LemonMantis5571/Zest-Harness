@@ -7,6 +7,9 @@ a replacement for the commit history.
 
 ### Fixed
 
+- Codex CLI replies start about 2 s after you send instead of about 7. Zest
+  started Codex again for every message and reopened the chat's thread; it now
+  keeps Codex running for the project and goes straight to the next turn.
 - A Claude Code chat whose saved session is gone could still fail with
   "provider stdin failed: Broken pipe" instead of starting a new session, when
   the CLI exited before Zest sent the message.

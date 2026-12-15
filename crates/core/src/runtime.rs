@@ -18,7 +18,7 @@ use crate::prompt::{
     LOCAL_BROWSER_SYSTEM,
 };
 use crate::provider::normalize_effort;
-use crate::provider::registry::{ProviderRegistry, Skipped};
+use crate::provider::registry::{ProviderPool, ProviderRegistry, Skipped};
 use crate::provider::SystemPrompt;
 use crate::skills::SkillSet;
 use crate::tools::approval::{ApprovalMode, ApprovalPolicy, Approver, DenyApprover};
@@ -112,6 +112,7 @@ pub struct RuntimeBuilder {
     mcp_catalog: Option<crate::mcp::McpCatalog>,
     usage_correlation_id: Option<String>,
     role: RuntimeRole,
+    pool: Option<Arc<ProviderPool>>,
 }
 
 impl RuntimeBuilder {
@@ -139,11 +140,19 @@ impl RuntimeBuilder {
             mcp_catalog: None,
             usage_correlation_id: None,
             role: RuntimeRole::Parent,
+            pool: None,
         }
     }
 
     pub fn with_config(mut self, config: Config) -> Self {
         self.config = Some(config);
+        self
+    }
+
+    /// Reuse a provider that keeps a warm process from the last runtime built with this pool,
+    /// instead of starting its process again.
+    pub fn with_provider_pool(mut self, pool: Arc<ProviderPool>) -> Self {
+        self.pool = Some(pool);
         self
     }
 
@@ -283,7 +292,7 @@ impl RuntimeBuilder {
             None => Config::find(&root)?,
         };
 
-        let (registry, skipped) = ProviderRegistry::from_config_at(&config, &root);
+        let (mut registry, skipped) = ProviderRegistry::from_config_at(&config, &root);
 
         let provider_id = self
             .provider_id
@@ -295,7 +304,14 @@ impl RuntimeBuilder {
             })?;
 
         let provider = match registry.get(&provider_id) {
-            Some(provider) => provider,
+            Some(provider) => match (&self.pool, config.providers.get(&provider_id)) {
+                (Some(pool), Some(entry)) => {
+                    let provider = pool.reuse(&provider_id, entry, provider);
+                    registry.insert(provider.clone());
+                    provider
+                }
+                _ => provider,
+            },
             // Two very different failures used to share one message. Telling
             // them apart is the difference between "set a key" and "this folder
             // has no config", and the registry already worked out which.

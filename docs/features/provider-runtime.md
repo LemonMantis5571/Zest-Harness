@@ -50,6 +50,12 @@ storage are in [providers-and-sign-in](providers-and-sign-in.md).
   `turn_message` shows it instead of a generic sentence.
 - A provider that cannot be built is skipped with a user-facing reason
   (`registry::Skipped`); one missing key never stops the others loading.
+- Providers are built for every runtime, which the desktop builds for every
+  turn. A provider that keeps a process warm between turns
+  (`Provider::keeps_warm_process`, the Codex app-server) is kept instead in a
+  `registry::ProviderPool` passed with `RuntimeBuilder::with_provider_pool`,
+  and the same one comes back while its configuration entry is unchanged.
+  The desktop's pool belongs to the project, so closing it stops the process.
 - Credentials: the OS credential manager account is checked first, then the
   environment variable; a keyring error still falls back to the env var. A blank
   `credential` falls through to env. OpenAI-compatible `deepseek`, `openai`,

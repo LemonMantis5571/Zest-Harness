@@ -161,15 +161,22 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   usage, errors and `turn/completed` are ignored. Anything from another thread
   or an earlier turn is ignored. Server requests (approvals, questions) are
   answered whatever thread sends them.
-- Codex CLI (`codex_app_server`): JSON-RPC over `codex app-server --listen
-  stdio://` (`initialize`, `thread/start|resume|fork`, `turn/start`), keeping a
 - Codex CLI (`codex_app_server`): JSON-RPC over `codex app-server` on stdio,
   the default transport, started the same way for turns and model discovery
   (`APP_SERVER_ARGS`, no `--listen`) (`initialize`, `thread/start|resume|fork`, `turn/start`), keeping a
-  warm app-server connection across turns and discarding/respawning on cancel or
-  transport EOF. Zest supplies project guidance via `developerInstructions`
   warm app-server connection across turns and respawning after transport EOF.
-  A Stop sends `turn/interrupt` (`interrupt_turn`) and waits up to 10 s
+  The desktop builds a runtime for every turn, so it keeps a provider that
+  holds a warm process (`Provider::keeps_warm_process`) in the project's
+  `ProviderPool` (`RuntimeBuilder::with_provider_pool`) and gets the same one
+  back while its settings are unchanged; before that, every message started
+  Codex again and took about 7 s instead of about 2. Every other provider is
+  still built afresh, so a new key or sign-in counts at once. Closing the
+  project drops the pool, which stops the process. The connection remembers which
+  threads it has open and with which `thread/start` settings (`open_threads`).
+  A chat's next turn on an open thread with the same settings goes straight to
+  `turn/start`: `thread/resume` on an open thread made Codex begin a new model
+  session, about 1.5 s slower to answer. If Codex answers that turn "thread not
+  found", the thread is resumed and the turn sent once more. A Stop sends `turn/interrupt` (`interrupt_turn`) and waits up to 10 s
   (`INTERRUPT_GRACE`) for that turn's `turn/completed`. Meanwhile every
   request is answered as if nobody is there, so approvals are declined without
   a card. If the turn ends in time, the process is kept warm; otherwise it is
