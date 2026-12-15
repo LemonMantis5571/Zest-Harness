@@ -600,6 +600,9 @@ struct ActionsFile {
     actions: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     action: Vec<ExplicitActionEntry>,
+    /// Detected actions the user removed, by name in any case.
+    #[serde(default)]
+    hidden: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -608,16 +611,32 @@ struct ExplicitActionEntry {
     command: String,
 }
 
+/// The `source` of actions written in the project's actions file.
+pub const ACTIONS_FILE: &str = ".zest/actions.toml";
+
 /// Discovers configurable (`.zest/actions.toml`) and auto-detected (`Cargo.toml`,
 /// `package.json`, `pyproject.toml`, `go.mod`) check/run actions for `root`.
+/// A detected action named in the file's `hidden` list is left out.
 pub fn discover_project_actions(root: &Path) -> Vec<ProjectAction> {
     let mut actions: Vec<ProjectAction> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let explicit = std::fs::read_to_string(root.join(ACTIONS_FILE))
+        .ok()
+        .and_then(|raw| toml::from_str::<ActionsFile>(&raw).ok())
+        .unwrap_or_default();
+    let hidden: std::collections::HashSet<String> = explicit
+        .hidden
+        .iter()
+        .map(|name| name.trim().to_ascii_lowercase())
+        .collect();
 
     let mut push_unique = |name: String, command: String, source: &str| {
         let name = name.trim().to_string();
         let command = command.trim().to_string();
         if name.is_empty() || command.is_empty() {
+            return;
+        }
+        if source != ACTIONS_FILE && hidden.contains(&name.to_ascii_lowercase()) {
             return;
         }
         if seen.insert(name.to_ascii_lowercase()) {
@@ -630,16 +649,11 @@ pub fn discover_project_actions(root: &Path) -> Vec<ProjectAction> {
     };
 
     // 1. Explicit `.zest/actions.toml` entries win and stay first.
-    let toml_path = root.join(".zest").join("actions.toml");
-    if let Ok(raw) = std::fs::read_to_string(&toml_path) {
-        if let Ok(parsed) = toml::from_str::<ActionsFile>(&raw) {
-            for entry in parsed.action {
-                push_unique(entry.name, entry.command, ".zest/actions.toml");
-            }
-            for (name, command) in parsed.actions {
-                push_unique(name, command, ".zest/actions.toml");
-            }
-        }
+    for entry in explicit.action {
+        push_unique(entry.name, entry.command, ACTIONS_FILE);
+    }
+    for (name, command) in explicit.actions {
+        push_unique(name, command, ACTIONS_FILE);
     }
 
     // 2. Rust / Cargo project detection.
@@ -685,6 +699,117 @@ pub fn discover_project_actions(root: &Path) -> Vec<ProjectAction> {
     }
 
     actions
+}
+
+/// What [`remove_project_action`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemovedAction {
+    /// Its entries were deleted from `.zest/actions.toml`.
+    Deleted,
+    /// It is detected from the project's files, so its name was added to `hidden` in
+    /// `.zest/actions.toml`. Taking it out of that list brings it back.
+    Hidden,
+}
+
+/// Removes the project action `name` (any case) from the list for `root`: deletes its
+/// entries from `.zest/actions.toml`, and when Zest still detects an action of that name,
+/// adds it to the file's `hidden` list. The rest of the file, comments included, is kept.
+pub fn remove_project_action(root: &Path, name: &str) -> Result<RemovedAction, String> {
+    let key = name.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return Err("The action has no name.".into());
+    }
+    let matches = |candidate: &str| candidate.trim().to_ascii_lowercase() == key;
+    let path = root.join(ACTIONS_FILE);
+    let original = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(format!("Could not read {ACTIONS_FILE}: {error}")),
+    };
+    let mut doc: toml_edit::DocumentMut = original
+        .parse()
+        .map_err(|error| format!("{ACTIONS_FILE} is not valid TOML: {error}"))?;
+
+    let mut deleted = false;
+    if let Some(table) = doc
+        .get_mut("actions")
+        .and_then(|item| item.as_table_like_mut())
+    {
+        let keys: Vec<String> = table
+            .iter()
+            .map(|(k, _)| k.to_string())
+            .filter(|k| matches(k))
+            .collect();
+        for k in keys {
+            table.remove(&k);
+            deleted = true;
+        }
+    }
+    let named = |name: Option<&toml_edit::Item>| name.and_then(|v| v.as_str()).is_some_and(matches);
+    match doc.get_mut("action") {
+        Some(toml_edit::Item::ArrayOfTables(list)) => {
+            let before = list.len();
+            list.retain(|table| !named(table.get("name")));
+            deleted |= list.len() != before;
+        }
+        Some(toml_edit::Item::Value(toml_edit::Value::Array(list))) => {
+            let before = list.len();
+            list.retain(|value| {
+                !value
+                    .as_inline_table()
+                    .and_then(|table| table.get("name"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(matches)
+            });
+            deleted |= list.len() != before;
+        }
+        _ => {}
+    }
+    let write = |doc: &toml_edit::DocumentMut| {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|error| format!("Could not create {}: {error}", dir.display()))?;
+        }
+        std::fs::write(&path, doc.to_string())
+            .map_err(|error| format!("Could not write {ACTIONS_FILE}: {error}"))
+    };
+    if deleted {
+        write(&doc)?;
+    }
+
+    // An entry in the file may have shadowed a detected action of the same name.
+    if !discover_project_actions(root)
+        .iter()
+        .any(|a| matches(&a.name))
+    {
+        return if deleted {
+            Ok(RemovedAction::Deleted)
+        } else {
+            Err(format!(
+                "There is no project action named \"{}\".",
+                name.trim()
+            ))
+        };
+    }
+    let list = doc
+        .entry("hidden")
+        .or_insert(toml_edit::value(toml_edit::Array::new()))
+        .as_array_mut()
+        .ok_or_else(|| format!("`hidden` in {ACTIONS_FILE} is not a list."))?;
+    if !list.iter().any(|v| v.as_str().is_some_and(matches)) {
+        list.push(name.trim());
+    }
+    write(&doc)?;
+    if discover_project_actions(root)
+        .iter()
+        .any(|a| matches(&a.name))
+    {
+        return Err(format!(
+            "Could not remove \"{}\". Edit {ACTIONS_FILE} by hand.",
+            name.trim()
+        ));
+    }
+    Ok(RemovedAction::Hidden)
 }
 
 #[cfg(test)]
@@ -808,5 +933,82 @@ command = "cargo check --workspace"
             .iter()
             .any(|a| a.name == "npm build" && a.command == "npm run build"));
         assert!(!actions.iter().any(|a| a.name.contains("unused")));
+    }
+
+    fn names(root: &Path) -> Vec<String> {
+        discover_project_actions(root)
+            .into_iter()
+            .map(|a| a.name)
+            .collect()
+    }
+
+    #[test]
+    fn removing_a_written_action_deletes_it_and_keeps_the_rest_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".zest")).unwrap();
+        std::fs::write(
+            root.join(ACTIONS_FILE),
+            "[[action]]\nname = \"Lint\"\ncommand = \"lint\"\n\n# serve the app\n[[action]]\nname = \"Serve\"\ncommand = \"serve\"\n\n[actions]\n\"Smoke\" = \"echo ok\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            remove_project_action(root, "lint"),
+            Ok(RemovedAction::Deleted)
+        );
+        assert_eq!(
+            remove_project_action(root, "Smoke"),
+            Ok(RemovedAction::Deleted)
+        );
+
+        assert_eq!(names(root), ["Serve"]);
+        let file = std::fs::read_to_string(root.join(ACTIONS_FILE)).unwrap();
+        assert!(file.contains("# serve the app"), "{file}");
+        assert!(!file.contains("hidden"), "{file}");
+    }
+
+    #[test]
+    fn removing_a_detected_action_hides_it_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"build":"vite build"}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            remove_project_action(root, "npm build"),
+            Ok(RemovedAction::Hidden)
+        );
+        assert_eq!(names(root), ["Cargo check", "Cargo test"]);
+        let file = std::fs::read_to_string(root.join(ACTIONS_FILE)).unwrap();
+        assert!(file.contains("hidden = [\"npm build\"]"), "{file}");
+
+        // Once hidden it is gone from the list, so removing it again is refused, as is an
+        // unknown name.
+        assert!(remove_project_action(root, "npm build").is_err());
+        assert!(remove_project_action(root, "Nothing").is_err());
+    }
+
+    #[test]
+    fn removing_a_written_override_of_a_detected_action_removes_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".zest")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(
+            root.join(ACTIONS_FILE),
+            "[[action]]\nname = \"Cargo check\"\ncommand = \"cargo check --workspace\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            remove_project_action(root, "Cargo check"),
+            Ok(RemovedAction::Hidden)
+        );
+        assert_eq!(names(root), ["Cargo test"]);
     }
 }

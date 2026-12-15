@@ -75,7 +75,10 @@ verify:
   line of the summary, status), configurable/auto-detected **Project actions**
   (`.zest/actions.toml`, `Cargo.toml`, `package.json`, `pyproject.toml`,
   `go.mod` — launching straight into Jobs with live logs and Stop), and
-  **Run git whitespace check** (`git diff --check HEAD`).
+  **Run git whitespace check** (`git diff --check HEAD`). Each action has a
+  **Remove <name>** button that asks first: an action written in
+  `.zest/actions.toml` is deleted from it, and a detected one is hidden by adding
+  its name to the file's `hidden` list (`jobs::remove_project_action`).
 - Outline lists your prompts and the first line of each reply ("N tool calls" for a
   reply that only used tools). A row in Activity or Outline opens the chat at that
   message.

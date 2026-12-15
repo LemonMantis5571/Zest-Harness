@@ -16,6 +16,12 @@ a replacement for the commit history.
   only in the header strip and the thin margins. With no wallpaper, nothing
   changes.
 
+### Added
+
+- Workbench > Activity can remove a project action. One written in
+  `.zest/actions.toml` is deleted from it; a detected one (Cargo, npm, pytest,
+  go) is hidden through a new `hidden` list in that file.
+
 ## 0.5.0 stable - 2026-12-15
 
 ### Changed
