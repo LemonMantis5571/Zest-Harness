@@ -386,7 +386,7 @@ impl Workspace {
                 .items_center()
                 .gap(px(2.))
                 .py(px(6.))
-                .bg(self.surfaces().sidebar)
+                .bg(rgb(theme::sidebar()))
                 .border_r_1()
                 .border_color(rgb(theme::sidebar_line()))
                 .child(ui::icon_button("expand-sidebar", Icon::PanelLeft, "Show sidebar", cx.listener(|ws, _, _, cx| {
@@ -728,7 +728,7 @@ impl Workspace {
             .flex_none()
             .flex()
             .flex_col()
-            .bg(self.surfaces().sidebar)
+            .bg(rgb(theme::sidebar()))
             .border_r_1()
             .border_color(rgb(theme::sidebar_line()))
             .child(top)
