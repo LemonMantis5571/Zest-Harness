@@ -88,7 +88,7 @@ verify:
    denies, and the end of a turn clears the queue, which denies every card left.
    `ApprovalNeeded` is recorded in the saved thread with
    `apply_approval_needed`; the live transcript shows no waiting line.
-5. CLI-owned providers (claude_control.rs, codex_app_server.rs, cursor_acp.rs in
+5. CLI-owned providers (claude_control.rs, codex_app_server.rs in
    crates/core/src/provider/) map their permission requests onto the same
    `ApprovalPolicy` and `ApprovalNeeded` event. On the desktop their command and
    file-change requests arrive as "Allow command?" and "Allow file change?"

@@ -1622,8 +1622,8 @@ mod tests {
     fn another_providers_session_is_never_resumed_here() {
         let provider = provider(ClaudeCodePermissionMode::Auto);
         let mut req = request("sonnet");
-        req.provider_session = Some(ProviderSessionRef::CursorAcp {
-            session_id: "session-a".into(),
+        req.provider_session = Some(ProviderSessionRef::CodexAppServer {
+            thread_id: "session-a".into(),
         });
 
         assert_eq!(provider.resumable_session(&req), None);

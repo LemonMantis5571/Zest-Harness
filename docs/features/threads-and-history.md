@@ -76,4 +76,5 @@ verify:
 - Forks drop `pending_inputs` and start unpinned.
 - A fork from a checkpoint works only while that checkpoint survives the 24 / 64 MiB cap.
 - Rewind/edit in core clear the provider session cursor on purpose; the next turn replays history.
+- A chat saved on the removed Cursor provider still holds `{"kind":"cursor_acp",…}` as its provider session. `Thread` reads it through `provider::deserialize_saved_session`, which turns a retired kind into no session, so the chat opens instead of being set aside as corrupt. A damaged reference of a current kind is still a parse error.
 - Route by thread id. Each open chat owns its own `Root` view and command channel, keyed by thread id in `Workspace::chats`.

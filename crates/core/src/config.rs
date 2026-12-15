@@ -255,7 +255,7 @@ pub enum ProviderConfig {
         disallowed_tools: Vec<String>,
         /// How long Claude Code may print nothing before the turn is stopped,
         /// capped at the same bound as delegated workers. A turn that keeps
-        /// reporting progress has no overall limit, as with Codex and Cursor.
+        /// reporting progress has no overall limit, as with Codex.
         #[serde(default = "default_external_timeout_secs")]
         timeout_secs: u64,
     },
@@ -299,32 +299,6 @@ pub enum ProviderConfig {
         #[serde(default)]
         credential: Option<String>,
     },
-    /// Cursor CLI over ACP. Cursor owns the authenticated subscription
-    /// (`cursor-agent login`) and its own tool loop; zest.toml holds no key.
-    #[serde(rename = "cursor_acp")]
-    CursorAcp {
-        /// Executable name or absolute path. No shell is involved.
-        #[serde(default = "default_cursor_command")]
-        command: String,
-        /// Model passed to `--model`. Short names are resolved by Cursor into
-        /// its own parameterized ids.
-        #[serde(default)]
-        model: Option<String>,
-        /// Optional allow-list for the model picker.
-        #[serde(default)]
-        models: Vec<String>,
-        /// Cursor reads `.cursor/mcp.json` itself. This records the choice; it
-        /// cannot enforce it, because the CLI has no flag that narrows them.
-        #[serde(default)]
-        allow_mcp: bool,
-        /// Session mode. This is the only thing that stops Cursor editing:
-        /// it never asks permission for a file change, only for shell commands
-        /// outside its own allowlist.
-        #[serde(default)]
-        mode: CursorMode,
-        #[serde(default = "default_external_timeout_secs")]
-        timeout_secs: u64,
-    },
     OpenaiCompatible {
         /// API root, for example `https://api.openai.com/v1` or
         /// `https://api.deepseek.com`. The client appends `/chat/completions`.
@@ -347,34 +321,6 @@ pub enum ProviderConfig {
         #[serde(default)]
         api_key_env: Option<String>,
     },
-}
-
-/// Which Cursor session mode a chat runs in.
-///
-/// Not a convenience: Cursor never sends `session/request_permission` for a
-/// file edit, so `Plan` and `Ask` are the only mechanism that prevents one.
-/// `Agent` is full access, and on the real checkout that means unreviewed edits.
-#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum CursorMode {
-    /// Full tool access, including edits Zest is never asked about.
-    #[default]
-    Agent,
-    /// Read-only planning.
-    Plan,
-    /// Q&A. Cursor still runs allowlisted shell commands in this mode.
-    Ask,
-}
-
-impl CursorMode {
-    /// The `modeId` accepted by `session/set_mode`.
-    pub fn wire_value(self) -> &'static str {
-        match self {
-            Self::Agent => "agent",
-            Self::Plan => "plan",
-            Self::Ask => "ask",
-        }
-    }
 }
 
 /// Who decides whether a Claude Code tool call may run.
@@ -697,8 +643,7 @@ impl ProviderConfig {
             ProviderConfig::Anthropic { api_key_env, .. } => Some(api_key_env),
             ProviderConfig::ClaudeCode { .. }
             | ProviderConfig::CodexCli { .. }
-            | ProviderConfig::CodexOAuth { .. }
-            | ProviderConfig::CursorAcp { .. } => None,
+            | ProviderConfig::CodexOAuth { .. } => None,
             ProviderConfig::OpenaiCompatible { api_key_env, .. } => api_key_env.as_deref(),
         }
     }
@@ -711,7 +656,6 @@ impl ProviderConfig {
             ProviderConfig::ClaudeCode { .. } => "claude_code",
             ProviderConfig::CodexCli { .. } => "codex_cli",
             ProviderConfig::CodexOAuth { .. } => "codex_oauth",
-            ProviderConfig::CursorAcp { .. } => "cursor_acp",
             ProviderConfig::OpenaiCompatible { .. } => "openai_compatible",
         }
     }
@@ -719,10 +663,7 @@ impl ProviderConfig {
     /// Whether this kind runs its own agent loop. ChatGPT sign-in and API
     /// keys use Zest's loop; vendor CLIs do not.
     pub fn owns_agent_loop(&self) -> bool {
-        matches!(
-            self,
-            Self::CodexCli { .. } | Self::ClaudeCode { .. } | Self::CursorAcp { .. }
-        )
+        matches!(self, Self::CodexCli { .. } | Self::ClaudeCode { .. })
     }
 }
 
@@ -825,10 +766,6 @@ fn default_claude_code_command() -> String {
 
 fn default_codex_command() -> String {
     "codex".to_string()
-}
-
-fn default_cursor_command() -> String {
-    "cursor-agent".to_string()
 }
 
 fn default_codex_model() -> String {
@@ -986,8 +923,8 @@ impl Config {
         names
     }
 
-    /// Parse `zest.toml`, migrating a legacy `gateway` provider if that is what
-    /// made it unparseable.
+    /// Parse `zest.toml`, migrating a legacy `gateway` provider or dropping a
+    /// removed `cursor_acp` one if that is what made it unparseable.
     ///
     /// Strict first, deliberately. A two-stage parse for everyone would lose
     /// serde's span information, so an ordinary typo would degrade into a vague
@@ -1772,6 +1709,65 @@ model = "claude-opus-5"
         assert!(
             issues.iter().any(|i| i.contains("Claude Code")),
             "{issues:?}"
+        );
+    }
+
+    /// Cursor support was removed. A config that still has a `cursor_acp` entry,
+    /// even as the default, loads: the entry is dropped with a notice, and the
+    /// default falls back as if none had been set.
+    #[test]
+    fn a_removed_cursor_provider_loads_through_parse_with_a_notice() {
+        let config = Config::parse(
+            r#"
+[providers.cursor]
+kind = "cursor_acp"
+command = "cursor-agent"
+model = "composer-2.5"
+mode = "agent"
+timeout_secs = 900
+
+[providers.claude]
+kind = "claude_code"
+
+[default]
+provider = "cursor"
+model = "composer-2.5"
+"#,
+        )
+        .expect("a config naming the removed Cursor provider must still load");
+
+        assert!(!config.providers.contains_key("cursor"));
+        assert!(config.providers.contains_key("claude"));
+        let target = config
+            .default_target()
+            .expect("the only remaining provider is the default");
+        assert_eq!(target.provider, "claude");
+        assert_eq!(target.model, None, "Cursor's model is not carried over");
+
+        assert_eq!(config.unsupported().len(), 1);
+        assert_eq!(config.unsupported()[0].0, "cursor");
+        let issues = config.lint();
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.contains("Cursor support was removed")),
+            "{issues:?}"
+        );
+        assert!(
+            !issues.iter().any(|i| i.contains("unknown provider")),
+            "the default no longer dangles: {issues:?}"
+        );
+
+        let (registry, skipped) = crate::provider::registry::ProviderRegistry::from_config_at(
+            &config,
+            std::path::Path::new("."),
+        );
+        assert!(registry.get("cursor").is_none());
+        assert!(
+            skipped
+                .iter()
+                .any(|s| s.id == "cursor" && s.reason.contains("Cursor support was removed")),
+            "the registry explains the absence: {skipped:?}"
         );
     }
 

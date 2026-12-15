@@ -29,6 +29,17 @@ a replacement for the commit history.
 - Task traces record why each agent-loop round ran (`trigger`) and how it
   ended (`stopReason`).
 
+### Removed
+
+- Cursor is no longer a provider: the `cursor_acp` kind, the Cursor row in
+  Customize > Providers and `zest auth`, the Cursor model catalogue, the
+  built-in Cursor delegation worker preset, and the `npm run acp:probe`
+  script are gone. A `zest.toml` that still has a `kind = "cursor_acp"` entry
+  loads with a notice that Cursor support was removed; the entry is skipped,
+  and a `[default]` that named it falls back as if none were set. Chats saved
+  on Cursor still open with their history, and can continue on another
+  provider.
+
 ## 0.4.0 stable - 2026-12-09
 
 ### Added

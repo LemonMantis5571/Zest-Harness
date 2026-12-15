@@ -16,6 +16,8 @@ Anthropic por API apenas se usa: el camino real hacia Claude es el puente CLI `c
 
 Tres puentes CLI quedan **congelados, no borrados**: `claude_code`, `codex_cli`, `cursor_acp`. Siguen compilando y funcionando tal como están. No se migran porque `owns_agent_loop() == true` y corren su propio bucle sobre stdio, así que Rig no aporta nada ahí. Se marcan como ruta congelada en `driver.rs` y en `zest.toml.example`, sin retirar código ni romper configuraciones existentes.
 
+> Nota posterior: `cursor_acp` y `cursor_models` se eliminaron después de este plan (ver `CHANGELOG.md`, Removed); quedan `claude_code` y `codex_cli`.
+
 El default de `zest.toml.example` se queda en `kind = "codex_cli"`. Cambiarlo a `codex_oauth` es un cambio visible para cualquiera que copie el ejemplo y no hace falta para migrar: `codex_oauth` se configura igual que hoy y la migración es interna al provider. Queda fuera de este stage junto con el resto de `codex_cli`.
 
 `openai_compatible` conserva su carácter genérico. `rig::client::Client` guarda `base_url` como campo propio y su documentación contempla explícitamente base URLs vacías para que el usuario ponga la suya, así que DeepSeek y cualquier otro endpoint siguen funcionando con la misma entrada de config que hoy.

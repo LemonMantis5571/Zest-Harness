@@ -114,7 +114,7 @@ impl Workspace {
                 .child(ui::empty_state(
                     Icon::Sparkles,
                     "Offline demo provider active",
-                    "Open a project window to connect Claude Code, Codex CLI, ChatGPT, Cursor, or API-key providers.",
+                    "Open a project window to connect Claude Code, Codex CLI, ChatGPT, or API-key providers.",
                 ))
                 .into_any_element();
         }
@@ -142,7 +142,7 @@ impl Workspace {
             body = body.child(ui::empty_state(
                 Icon::Sparkles,
                 "No providers connected yet",
-                "Add a provider below to start chatting. If you already use Claude Code, Codex, or Cursor, Zest reuses that sign-in.",
+                "Add a provider below to start chatting. If you already use Claude Code or Codex, Zest reuses that sign-in.",
             ));
         } else {
             let mut list = div().flex().flex_col().gap_2();

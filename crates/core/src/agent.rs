@@ -1150,8 +1150,8 @@ impl Agent {
     /// Whether the provider's own session survives this failed turn.
     ///
     /// A CLI provider that owns the loop records a user Stop in its own
-    /// session (Codex marks the turn interrupted, Claude Code and Cursor end
-    /// it), and its next prompt carries only the new message. Dropping the
+    /// session (Codex marks the turn interrupted, Claude Code ends it), and
+    /// its next prompt carries only the new message. Dropping the
     /// session there opened a fresh native thread and replayed the whole
     /// transcript as text. Any other failure, and any API provider, still
     /// starts over.
@@ -3270,8 +3270,8 @@ mod tests {
         seen[2].clone()
     }
 
-    /// The reported failure: after a Stop, the next Codex, Claude Code or
-    /// Cursor turn opened a fresh native thread and replayed the transcript.
+    /// The reported failure: after a Stop, the next Codex or Claude Code turn
+    /// opened a fresh native thread and replayed the transcript.
     #[tokio::test]
     async fn a_cli_session_survives_a_user_stop() {
         assert_eq!(

@@ -707,10 +707,10 @@ mod tests {
 
     #[test]
     fn an_exit_without_stderr_still_says_what_happened() {
-        let error = exit_failure("cursor-agent", Exit::Exited(Some(1)), "");
+        let error = exit_failure("codex", Exit::Exited(Some(1)), "");
         assert_eq!(
             error.turn_message(),
-            "`cursor-agent` exited with code 1 before the turn finished, without saying why."
+            "`codex` exited with code 1 before the turn finished, without saying why."
         );
         let error = exit_failure("codex", Exit::StillRunning, "");
         assert!(error

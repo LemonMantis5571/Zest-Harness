@@ -24,8 +24,7 @@
 //   node ./scripts/record-cli-traffic.mjs codex --out crates/core/tests/fixtures/replay/codex-turn.jsonl
 //   node ./scripts/record-cli-traffic.mjs codex --out FILE --model gpt-5.6-terra
 //
-// Only Codex is supported. Cursor's ACP traffic can be captured with
-// `npm run acp:probe`, but not yet written in this format.
+// Only Codex is supported.
 
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";

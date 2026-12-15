@@ -22,8 +22,6 @@ pub enum ProviderChoice {
     CodexCli,
     /// ChatGPT sign-in, with Zest's own agent loop.
     ChatGpt,
-    /// The `cursor-agent` CLI.
-    Cursor,
     /// An Anthropic API key.
     Anthropic,
     /// Any OpenAI-compatible endpoint with an API key.
@@ -31,11 +29,10 @@ pub enum ProviderChoice {
 }
 
 impl ProviderChoice {
-    pub const ALL: [ProviderChoice; 6] = [
+    pub const ALL: [ProviderChoice; 5] = [
         ProviderChoice::ClaudeCode,
         ProviderChoice::CodexCli,
         ProviderChoice::ChatGpt,
-        ProviderChoice::Cursor,
         ProviderChoice::Anthropic,
         ProviderChoice::OpenAiCompatible,
     ];
@@ -46,7 +43,6 @@ impl ProviderChoice {
             ProviderChoice::ClaudeCode => "claude",
             ProviderChoice::CodexCli => "codex",
             ProviderChoice::ChatGpt => "codex-chatgpt",
-            ProviderChoice::Cursor => "cursor",
             ProviderChoice::Anthropic => "anthropic",
             ProviderChoice::OpenAiCompatible => "openai",
         }
@@ -57,7 +53,6 @@ impl ProviderChoice {
             ProviderChoice::ClaudeCode => "Claude Code",
             ProviderChoice::CodexCli => "Codex CLI",
             ProviderChoice::ChatGpt => "ChatGPT",
-            ProviderChoice::Cursor => "Cursor",
             ProviderChoice::Anthropic => "Anthropic API",
             ProviderChoice::OpenAiCompatible => "OpenAI-compatible API",
         }
@@ -68,7 +63,6 @@ impl ProviderChoice {
             ProviderChoice::ClaudeCode => "Claude subscription through the claude CLI",
             ProviderChoice::CodexCli => "OpenAI account through the codex CLI",
             ProviderChoice::ChatGpt => "ChatGPT sign-in",
-            ProviderChoice::Cursor => "Cursor subscription through cursor-agent",
             ProviderChoice::Anthropic => "API key",
             ProviderChoice::OpenAiCompatible => "API key and endpoint URL",
         }
@@ -87,7 +81,6 @@ impl ProviderChoice {
             ProviderConfig::ClaudeCode { .. } => ProviderChoice::ClaudeCode,
             ProviderConfig::CodexCli { .. } => ProviderChoice::CodexCli,
             ProviderConfig::CodexOAuth { .. } => ProviderChoice::ChatGpt,
-            ProviderConfig::CursorAcp { .. } => ProviderChoice::Cursor,
             ProviderConfig::Anthropic { .. } => ProviderChoice::Anthropic,
             ProviderConfig::OpenaiCompatible { .. } => ProviderChoice::OpenAiCompatible,
         }
@@ -181,7 +174,6 @@ fn offer_detail(choice: ProviderChoice) -> String {
         ProviderChoice::ClaudeCode => auth::detect_claude_code(),
         ProviderChoice::CodexCli => auth::detect_codex_cli(),
         ProviderChoice::ChatGpt => auth::detect_codex_oauth(choice.default_id()),
-        ProviderChoice::Cursor => auth::detect_cursor_cli(),
         ProviderChoice::Anthropic | ProviderChoice::OpenAiCompatible => AuthStatus::Unconfigured,
     };
     match signed_in {
@@ -199,7 +191,6 @@ fn configured_row(id: &str, provider: &ProviderConfig, is_default: bool) -> Prov
     let (state, detail) = match provider {
         ProviderConfig::ClaudeCode { .. } => from_auth(auth::detect_claude_code()),
         ProviderConfig::CodexCli { .. } => from_auth(auth::detect_codex_cli()),
-        ProviderConfig::CursorAcp { .. } => from_auth(auth::detect_cursor_cli()),
         ProviderConfig::CodexOAuth { credential, .. } => from_auth(auth::detect_codex_oauth(
             credential
                 .as_deref()
@@ -345,22 +336,6 @@ pub fn add(
                 credential: id.clone(),
             },
         )?,
-        ProviderChoice::Cursor => config_edit::add_cursor_provider(
-            &path,
-            &config_edit::CursorProviderInput {
-                id: id.clone(),
-                command: "cursor-agent".into(),
-                model,
-                // Empty on purpose: a written list is an allow-list that hides the account's
-                // other models.
-                models: Vec::new(),
-                allow_mcp: false,
-                // Cursor never asks before editing a file; set `mode = "plan"` in zest.toml for
-                // a read-only Cursor.
-                mode: crate::CursorMode::Agent,
-                timeout_secs: 900,
-            },
-        )?,
         ProviderChoice::Anthropic => {
             config_edit::add_anthropic_provider(
                 &path,
@@ -475,7 +450,7 @@ mod tests {
         assert!(rows[0].is_default);
         assert_eq!(rows[1].id, "claude");
         assert_eq!(rows[1].choice, Some(ProviderChoice::ClaudeCode));
-        // Claude Code and Codex CLI are configured, so only the other four are offered.
+        // Claude Code and Codex CLI are configured, so only the other three are offered.
         let offered: Vec<_> = rows
             .iter()
             .filter(|r| r.state == ProviderState::NotAdded)
@@ -485,7 +460,6 @@ mod tests {
             offered,
             [
                 ProviderChoice::ChatGpt,
-                ProviderChoice::Cursor,
                 ProviderChoice::Anthropic,
                 ProviderChoice::OpenAiCompatible
             ]

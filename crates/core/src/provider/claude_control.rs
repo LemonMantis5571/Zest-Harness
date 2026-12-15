@@ -160,7 +160,7 @@ pub(crate) fn preview_permission(
 }
 
 /// Close the card an approval drew. A bridge that mints its own approval id
-/// (Codex, Cursor, the secret guard) gets no later item under that id, so
+/// (Codex, the secret guard) gets no later item under that id, so
 /// without this the card stayed `awaiting_approval` after the user decided.
 pub(crate) fn settle_card(
     on_event: &mut (dyn for<'a> FnMut(super::StreamEvent<'a>) + Send),

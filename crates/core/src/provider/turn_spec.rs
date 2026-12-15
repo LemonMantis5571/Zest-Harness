@@ -4,8 +4,8 @@
 //! things decided before it can build a command: what the agent is, which
 //! instructions it carries, which tools it may reach, and which channel those
 //! instructions travel on. Each provider used to answer all four inline, so
-//! `claude_code`, `cursor_acp`, and `codex_app_server` grew three unrelated
-//! conversation renderers and no shared vocabulary at all.
+//! `claude_code`, `codex_app_server`, and the since-removed Cursor provider
+//! grew three unrelated conversation renderers and no shared vocabulary at all.
 //!
 //! This module is that vocabulary. It is ported from `anyagentcli-mcp`'s
 //! `prompt-composition/` layer, which solved the same problem for five CLIs.
@@ -434,11 +434,11 @@ user request. Report the result clearly when the work is finished.";
 
 /// Render a conversation as plain text, for a CLI that takes one prompt.
 ///
-/// This is the single implementation. `claude_code`, `cursor_acp`, and
-/// `codex_app_server` each grew their own, and they disagreed about the two
-/// cases that matter: `cursor_acp` dropped tool calls and results entirely, and
-/// `claude_code` rendered a tool call as a bare `[Zest tool call: name]` with
-/// no input. A resumed conversation rendered by either loses the reasoning
+/// This is the single implementation. `claude_code`, `codex_app_server`, and
+/// the since-removed Cursor provider each grew their own, and they disagreed
+/// about the two cases that matter: Cursor's dropped tool calls and results
+/// entirely, and `claude_code` rendered a tool call as a bare
+/// `[Zest tool call: name]` with no input. A resumed conversation rendered by either loses the reasoning
 /// behind its own prior edits.
 pub fn render_conversation(messages: &[Message]) -> String {
     let mut output = String::new();

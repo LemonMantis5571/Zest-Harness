@@ -694,7 +694,7 @@ async fn read_headless_with_session(
     let mut run = ExternalAgentRun::default();
     // `silence` bounds the wait for each line, not the turn. A whole-turn
     // clock stopped Claude Code fifteen minutes into work it was still
-    // reporting, which Codex and Cursor, timed on silence, never did. Time
+    // reporting, which Codex, timed on silence, never did. Time
     // spent waiting on a human approval is between reads, so it never counts.
     loop {
         let line = process
@@ -843,9 +843,9 @@ fn validate_config(config: &ExternalAgentConfig) -> Result<(), String> {
     // An ACP agent is trusted inside its worktree and asked nothing on the way,
     // because `respond_acp_permission` answers allow so the worker never blocks
     // on a queue with nobody watching. That trade only holds while the diff is
-    // the review gate. Measured against `cursor-agent acp`: it edits files
+    // the review gate. Measured against Cursor's ACP agent: it edited files
     // without sending `session/request_permission` at all — the request only
-    // covers commands outside its shell allowlist — so on the real checkout
+    // covered commands outside its shell allowlist — so on the real checkout
     // there would be no gate anywhere. Isolation is what earns the trust.
     if config.mode == ExternalAgentMode::Acp && config.workspace == ExternalWorkspace::Current {
         return Err(
@@ -3967,7 +3967,7 @@ mod tests {
 
     /// The reported failure: a Claude Code turn still working at fifteen
     /// minutes was stopped, because `timeout_secs` was a clock on the whole
-    /// turn. It is a limit on silence now, like Codex's and Cursor's.
+    /// turn. It is a limit on silence now, like Codex's.
     #[tokio::test]
     async fn a_turn_that_keeps_talking_outlives_the_limit() {
         let temp = tempfile::tempdir().unwrap();

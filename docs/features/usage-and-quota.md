@@ -90,7 +90,7 @@ Provider-facing rules and sources are documented in [QUOTA.md](../QUOTA.md).
   `account/rateLimits/read`; `codex_oauth` → ChatGPT `wham/usage` with the stored
   session; `claude_code` → Claude Desktop's `plan-usage-history.json` (stale
   after 24 h); `openai_compatible` on `https://api.deepseek.com` → `/user/balance`.
-  Anthropic API, Cursor and other endpoints report "unavailable" with a reason.
+  Anthropic API and other endpoints report "unavailable" with a reason.
   No request ever goes to a guessed account URL.
 
 ## How it works
