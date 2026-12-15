@@ -690,7 +690,7 @@ fn convert_messages(system: Option<&str>, messages: &[Message]) -> Result<Vec<Va
                     let result = super::rig_convert::tool_result(block).map_err(|error| {
                         HarnessError::Other(format!("OpenAI-compatible history: {error}"))
                     })?;
-                    let id = result.wire_call_id().to_string();
+                    let id = result.call.wire().into_owned();
                     let mut body = String::new();
                     for content in result.content {
                         match content {

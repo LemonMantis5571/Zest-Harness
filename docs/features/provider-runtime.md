@@ -173,6 +173,14 @@ storage are in [providers-and-sign-in](providers-and-sign-in.md).
 - `supports_prompt_cache` defaults to false. Sending `cache_control` to a non-
   Anthropic endpoint is at best ignored.
 - `quota.rs` deliberately keeps its own match over `ProviderConfig`.
+- `codex_rig.rs` (a ChatGPT turn through rig-core, not registered as a
+  provider) and `rig_convert.rs` use rig-core with default features off. Rig
+  sends through `ZestHttp`, Zest's own `HttpClientExt` over reqwest, so a
+  transport failure stays a `reqwest::Error` for retry. The client is built from
+  the stored session with `OpenAIConfig::with_key`; never use Rig's `from_env`
+  constructors, which read `CHATGPT_*` variables. History reasoning is not sent
+  back (as with rig-core 0.42), and a tool result takes its name from the call
+  it answers.
 - GPT-6.1 Sol and GPT-6 Astra require Responses for tool calling, so their
   builtin availability is on the Codex transports, not the Chat Completions-only
   OpenAI-compatible adapter. Current model/compatibility references:
