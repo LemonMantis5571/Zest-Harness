@@ -21,6 +21,8 @@ a replacement for the commit history.
 - Workbench > Activity can remove a project action. One written in
   `.zest/actions.toml` is deleted from it; a detected one (Cargo, npm, pytest,
   go) is hidden through a new `hidden` list in that file.
+- Recent projects in the sidebar have a **Remove from Zest** button. It takes
+  the project out of Zest's list and leaves its folder and chats on disk.
 - Saved split views in the sidebar have a **Remove split view** button. Their
   chats stay in the list.
 
