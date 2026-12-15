@@ -84,8 +84,13 @@ The desktop's **Delegation** tab (under Workbench) uses the same coordinator as 
   pager (`ALLOWED_ARTIFACTS`, MCP `delegation_artifact`).
 - Workers never edit the user's checkout. Each runs in a temporary detached
   `git worktree` that holds the current dirty snapshot (tracked diff plus
-  untracked files), with sensitive files removed and `.zest/` left out. What
-  comes back is a diff.
+  untracked files), with sensitive files removed and `.zest/` left out. Native
+  workers receive read/write/patch tools plus foreground `bash` under
+  `ApprovalMode::Auto` + `DenyApprover`, so they can run allowlisted argv
+  verification checks (`cargo check`, `cargo test`, `npm test`, `pytest`, `go
+  test`) inside their isolated worktree before finishing while any unlisted
+  command, shell operator, background job, external `cwd`, or sensitive path is
+  refused. What comes back is a diff.
 - The worker's snapshot is a commit in the project's object store. The job
   records it (`worker_base`) and pins it as `refs/zest/delegations/<jobId>`
   (`pin_worker_base`) until the job is accepted or cancelled. The acceptance
@@ -176,8 +181,11 @@ Entry points:
    `artifact_page` with **Previous page**/**Next page**. Coordinator events
    reach the window through `BoardNotifier`, which only bumps a watch channel;
    the board reloads (without reconcile) while the Delegation tab is open. On
-   quit, the app calls `shutdown` for a project whose lock it holds. The
-   desktop does not raise notifications for delegation events, does not list
+   quit, the app calls `shutdown` for a project whose lock it holds. Every
+   notification also runs `Workspace::check_delegations` (`workspace/background.rs`),
+   which compares card statuses with the last check and toasts a card that moved to
+   ready to apply (kept until dismissed), changes requested, blocked, failed or apply
+   conflict, even with the board closed. The desktop does not list
    jobs in the sidebar, and cannot edit a card after creating it
    (`update_job`).
 2. **`delegate_feature` tool** (`FeatureDelegator`). It has Exec risk and the
@@ -220,13 +228,19 @@ The pipeline is `DelegationCoordinator::run_job` in `scheduler.rs`:
      worktree. Either way it runs inside `isolated_workspace::prepare`.
    - **Native**: `run_provider_worker` in `delegated_worker.rs` uses
      `RuntimeBuilder` with `RuntimeRole::DelegationWorker`. The worker gets
-     read and write tools, no `bash` and no external agents, and approvals are
-     bypassed inside the worktree. Providers that own their agent loop are
-     rejected.
+     read and write tools, foreground `bash` and no external agents, under
+     `ApprovalMode::Auto` + `DenyApprover`: writes inside the worktree and
+     allowlisted check commands run, and anything that would ask is refused
+     with a message that says the run is unattended. Its system prompt ends
+     with `DELEGATED_WORKER_SYSTEM`, which says so. Providers that own their
+     agent loop are rejected.
 4. The diff and result artifacts are written.
 5. The job moves to `review_running`. `run_acceptance_checks` runs the checks.
 6. The reviewer runs through `run_delegation_reviewer` or
-   `run_provider_reviewer`. The reviewer role has no write tools.
+   `run_provider_reviewer`. The reviewer role has no write tools, and a native
+   reviewer's system prompt ends with `DELEGATED_REVIEWER_SYSTEM` (read tools
+   only). The review prompt gives the check results and tells the reviewer not
+   to run the checks itself.
 7. `ReviewReport::parse_verdict` reads the verdict and attaches the recorded
    check results, then `validate_review_paths` runs. `can_accept` chooses
    `ready_to_apply` or `changes_requested`; an accepted verdict over a failed
@@ -283,15 +297,23 @@ for a CLI worker's own model; set it in that agent's `[agents.<id>]` entry.
 
 ## Pitfalls
 
-- **Acceptance checks that never pass.** Commands such as `cargo test` and
-  `npm test` are not auto-run, and a skipped required check can never pass.
-  Approval (and the start of each worker run) therefore blocks such a card
-  with `acceptance_check_skip_reason`, which names the exact
+- **Acceptance checks that never pass.** Standard verification commands
+  (`cargo check`, `cargo clippy`, `cargo test`, `npm test`, `pytest`, `go test`,
+  etc.) auto-run out of the box, whereas unlisted commands such as
+  `npm run deploy` or `cargo run` are not auto-run, and a skipped required check
+  can never pass. Approval (and the start of each worker run) therefore blocks
+  such a card with `acceptance_check_skip_reason`, which names the exact
   `extra_allowlist` entry to add under `[tools.bash]`, or explains that the
   command uses shell syntax or matches the denylist. Checks run as argv
   (`parse_auto_argv`, so quotes group arguments) with the program resolved
   by `resolve_program`, which finds `npm`/`npx`/`pnpm` `.cmd` shims on
   Windows.
+- **Windows PATH for every CLI spawn.** `resolve_program` and
+  `prepare_external_command` add the user's own `Path` from
+  `HKCU\Environment` (`windows_user_path`), so a CLI installed after Zest
+  started is found. The value is read through `RegGetValueW` on every spawn
+  (about 0.3 ms). It used to start `reg.exe` twice per spawn (about 35 ms
+  each), blocking the async thread.
 - **Reviewer target format.** `ReviewerTarget` is stored adjacently tagged,
   `{"kind":"target","target":{..}}`, the same shape as `ReviewerTargetView`.
   It used to nest one `kind`-tagged enum inside another, writing `kind` twice;

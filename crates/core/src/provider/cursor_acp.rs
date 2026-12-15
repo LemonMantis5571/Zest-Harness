@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use super::claude_control::{preview_permission, remember_session_grant, Surface};
+use super::claude_control::{preview_permission, remember_session_grant, settle_card, Surface};
 use super::cursor_models;
 use super::session::JsonlProcess;
 use super::{
@@ -45,7 +45,7 @@ use crate::auth::{detect_cursor_cli, AuthStatus};
 use crate::config::CursorMode;
 use crate::error::{HarnessError, Result};
 use crate::thread::new_id;
-use crate::tools::approval::{ApprovalDecision, PolicyOutcome, ToolRisk};
+use crate::tools::approval::{ApprovalDecision, ApprovalMode, PolicyOutcome, ToolRisk};
 use crate::tools::bash::auto_eligible_for_external_provider;
 use crate::tools::external_agent::{
     prepare_external_command, resolve_program, scrub_secret_environment,
@@ -137,6 +137,8 @@ pub struct CursorAcpProvider {
     allow_mcp: bool,
     mode: CursorMode,
     timeout_secs: u64,
+    /// [`super::CLI_STARTUP_LIMIT`], shortened only by tests.
+    startup_limit: Duration,
     auth: AuthStatus,
     connection: tokio::sync::Mutex<Option<CursorConnection>>,
 }
@@ -147,6 +149,9 @@ struct CursorConnection {
     wire_model: String,
     session_id: String,
     served_model: Option<String>,
+    /// The mode the session was last set to, so a turn only sends
+    /// `session/set_mode` when the chat's mode changed it.
+    mode: CursorMode,
 }
 
 impl CursorAcpProvider {
@@ -182,13 +187,35 @@ impl CursorAcpProvider {
             allow_mcp,
             mode,
             timeout_secs,
+            startup_limit: super::CLI_STARTUP_LIMIT,
             auth: detect_cursor_cli(),
             connection: tokio::sync::Mutex::new(None),
         })
     }
 
+    /// The mode a turn runs in. A chat in Plan runs Cursor's `plan`, which
+    /// stops edits; otherwise the configured mode applies. Cursor never asks
+    /// before an edit, so no other chat mode can be passed on: Manual and
+    /// Accept edits can only rely on the secret guard for `.env`.
+    fn mode_for(&self, req: &TurnRequest) -> CursorMode {
+        match req.approval_mode() {
+            Some(ApprovalMode::Plan) if self.mode == CursorMode::Agent => CursorMode::Plan,
+            _ => self.mode,
+        }
+    }
+
     fn timeout(&self) -> Duration {
         Duration::from_secs(self.timeout_secs.max(1))
+    }
+
+    /// The wait for each message while `method` is outstanding. The
+    /// `initialize` handshake gets the short start-up limit.
+    fn timeout_for(&self, method: &str) -> Duration {
+        if method == "initialize" {
+            self.timeout().min(self.startup_limit)
+        } else {
+            self.timeout()
+        }
     }
 
     async fn spawn(&self, model: &str, effort: Option<&str>) -> Result<JsonlProcess> {
@@ -244,22 +271,24 @@ impl CursorAcpProvider {
             (connection.wire_model == wire_model && connection.process.is_running())
                 .then_some(connection)
         });
-        let (mut process, mut next_id, previous_session, previous_model) = match previous {
-            Some(connection) => {
-                state.mark("process_reused");
-                (
-                    connection.process,
-                    connection.next_id,
-                    Some(connection.session_id),
-                    connection.served_model,
-                )
-            }
-            None => {
-                let process = self.spawn(&req.model, req.effort.as_deref()).await?;
-                state.mark("process_spawned");
-                (process, 1, None, None)
-            }
-        };
+        let (mut process, mut next_id, previous_session, previous_model, previous_mode) =
+            match previous {
+                Some(connection) => {
+                    state.mark("process_reused");
+                    (
+                        connection.process,
+                        connection.next_id,
+                        Some(connection.session_id),
+                        connection.served_model,
+                        connection.mode,
+                    )
+                }
+                None => {
+                    let process = self.spawn(&req.model, req.effort.as_deref()).await?;
+                    state.mark("process_spawned");
+                    (process, 1, None, None, CursorMode::Agent)
+                }
+            };
         let reused_session = match req.provider_session.as_ref() {
             Some(super::ProviderSessionRef::CursorAcp { session_id }) => {
                 previous_session.as_ref() == Some(session_id)
@@ -277,20 +306,80 @@ impl CursorAcpProvider {
                 &mut state,
                 on_event,
             )
-            .await?
+            .await
+            .map_err(|error| {
+                super::cli_startup_error("Cursor", self.timeout_for("initialize"), error)
+            })?
         } else {
             Value::Null
         };
 
-        // A CLI that has never been signed in answers session/new with
-        // "Authentication required", which is a sign-in problem rather than a
-        // protocol one. Say so with the command that fixes it.
-        let needs_login = matches!(self.auth, AuthStatus::NotLoggedIn { .. })
-            && initialized.get("authMethods").is_some();
+        // A stored session this process does not hold (after a restart, a
+        // model change, or another chat's turn) is loaded rather than replaced,
+        // when Cursor says it can load sessions.
+        let stored_session = match req.provider_session.as_ref() {
+            Some(super::ProviderSessionRef::CursorAcp { session_id }) if !reused_session => {
+                Some(session_id.clone())
+            }
+            _ => None,
+        };
+        let can_load = initialized
+            .pointer("/agentCapabilities/loadSession")
+            .and_then(Value::as_bool)
+            == Some(true);
+        let loaded = match stored_session.filter(|_| can_load) {
+            Some(session_id) => {
+                state.replaying = true;
+                let response = rpc_request(
+                    &mut process,
+                    &mut next_id,
+                    "session/load",
+                    json!({
+                        "sessionId": session_id,
+                        "cwd": self.root.display().to_string(),
+                        "mcpServers": []
+                    }),
+                    self,
+                    req,
+                    &mut state,
+                    on_event,
+                )
+                .await;
+                state.replaying = false;
+                match response {
+                    Ok(response) => {
+                        state.mark("session_loaded");
+                        let mut response = if response.is_object() {
+                            response
+                        } else {
+                            json!({})
+                        };
+                        response["sessionId"] = json!(session_id);
+                        Some(response)
+                    }
+                    Err(HarnessError::Cancelled) => return Err(HarnessError::Cancelled),
+                    // Cursor no longer has it: start a fresh session and replay
+                    // the transcript, as before, and say so.
+                    Err(_) => {
+                        on_event(StreamEvent::ProviderActivity {
+                            id: "cursor-session",
+                            title:
+                                "Started a new Cursor session: the saved one could not be loaded",
+                            status: "restarted",
+                        });
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        let continues_session = reused_session || loaded.is_some();
 
         let session = if reused_session {
             state.mark("session_reused");
             json!({"sessionId": previous_session, "models": {"currentModelId": previous_model}})
+        } else if let Some(loaded) = loaded {
+            loaded
         } else {
             rpc_request(
                 &mut process,
@@ -302,14 +391,7 @@ impl CursorAcpProvider {
                 &mut state,
                 on_event,
             )
-            .await
-            .map_err(|error| {
-                if needs_login {
-                    HarnessError::Other("Cursor is not signed in. Run `cursor-agent login`.".into())
-                } else {
-                    error
-                }
-            })?
+            .await?
         };
 
         let session_id = session
@@ -329,13 +411,23 @@ impl CursorAcpProvider {
         }
 
         // Mode is the only lever that stops edits, so a failure to set it is a
-        // failure of the turn's safety contract, not a cosmetic one.
-        if !reused_session && self.mode != CursorMode::Agent {
+        // failure of the turn's safety contract, not a cosmetic one. A new
+        // session starts in `agent`; a reused one is in whatever the last turn
+        // set; a loaded one could be in any mode, so it is always set.
+        let mode = self.mode_for(req);
+        let current_mode = if reused_session {
+            Some(previous_mode)
+        } else if continues_session {
+            None
+        } else {
+            Some(CursorMode::Agent)
+        };
+        if current_mode != Some(mode) {
             rpc_request(
                 &mut process,
                 &mut next_id,
                 "session/set_mode",
-                json!({"sessionId": session_id, "modeId": self.mode.wire_value()}),
+                json!({"sessionId": session_id, "modeId": mode.wire_value()}),
                 self,
                 req,
                 &mut state,
@@ -344,32 +436,73 @@ impl CursorAcpProvider {
             .await?;
         }
 
+        // Cursor never asks before an edit, so a secret file it writes is
+        // checked when the turn ends (any mode but Bypass, and not in Plan or
+        // Ask, where it cannot edit).
+        let secrets = if req.interaction.is_some()
+            && mode == CursorMode::Agent
+            && req.approval_mode() != Some(ApprovalMode::Bypass)
+        {
+            crate::secret_guard::snapshot(&self.root).await
+        } else {
+            None
+        };
+        let prompt_id = next_id;
         let result = rpc_request(
             &mut process,
             &mut next_id,
             "session/prompt",
             json!({
                 "sessionId": session_id,
-                "prompt": [{"type": "text", "text": if reused_session { prompt_for_turn(req) } else { prompt_for_fresh_session(req) }}]
+                "prompt": [{"type": "text", "text": if continues_session { prompt_for_turn(req) } else { prompt_for_fresh_session(req) }}]
             }),
             self,
             req,
             &mut state,
             on_event,
         )
-        .await?;
-
-        let stop_reason = result
-            .get("stopReason")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        .await;
+        if let Some(secrets) = secrets {
+            crate::secret_guard::settle(
+                &secrets,
+                result.is_ok(),
+                "Cursor",
+                CURSOR_FILE_CHANGE_TOOL,
+                &[],
+                req.interaction.clone(),
+                on_event,
+            )
+            .await;
+        }
+        let result = match result {
+            Err(HarnessError::Cancelled) => {
+                if cancel_prompt(&mut process, prompt_id, &session_id, req, CANCEL_GRACE).await {
+                    // The prompt ended the way ACP defines, so the process and
+                    // its session are still good for the next turn.
+                    *cached = Some(CursorConnection {
+                        process,
+                        next_id,
+                        wire_model,
+                        session_id,
+                        served_model,
+                        mode,
+                    });
+                }
+                return Err(HarnessError::Cancelled);
+            }
+            other => other?,
+        };
 
         let text = state.text.trim().to_string();
-        if text.is_empty() {
-            return Err(HarnessError::Other(
-                "Cursor ended the turn without an answer".into(),
-            ));
+        let ending = turn_ending(result.get("stopReason").and_then(Value::as_str), &text)?;
+        if let Some(title) = &ending.row {
+            on_event(StreamEvent::ProviderActivity {
+                id: "cursor-stop",
+                title,
+                status: "stopped",
+            });
         }
+        let stop_reason = Some(ending.stop_reason.to_string());
         state.mark("completed");
         *cached = Some(CursorConnection {
             process,
@@ -377,6 +510,7 @@ impl CursorAcpProvider {
             wire_model,
             session_id: session_id.clone(),
             served_model: served_model.clone(),
+            mode,
         });
         Ok(Completion {
             content: vec![json!({"type": "text", "text": text})],
@@ -405,6 +539,7 @@ impl Provider for CursorAcpProvider {
             allow_mcp: false,
             mode: CursorMode::Ask,
             timeout_secs: self.timeout_secs,
+            startup_limit: self.startup_limit,
             auth: self.auth.clone(),
             connection: tokio::sync::Mutex::new(None),
         }))
@@ -446,6 +581,10 @@ struct TurnState {
     /// Tool-call titles by id. Cursor names a call once, then sends status-only
     /// updates for it, so the name has to be held here to survive them.
     titles: std::collections::HashMap<String, String>,
+    /// Set while `session/load` replays a stored conversation. The replay is
+    /// history Zest already shows, not this turn's answer, so its updates are
+    /// dropped.
+    replaying: bool,
 }
 
 impl TurnState {
@@ -513,6 +652,65 @@ impl Drop for AcpTiming {
     }
 }
 
+/// How long a stopped prompt gets to end after `session/cancel` before its
+/// process is dropped.
+const CANCEL_GRACE: Duration = Duration::from_secs(10);
+
+/// ACP's Stop: send `session/cancel` and wait up to `grace` for the prompt's
+/// own response.
+///
+/// A Stop used to drop the process, and with it the warm session. `true`
+/// when the prompt answered in time, so both can be kept. A permission request
+/// that arrives meanwhile is answered `cancelled`, as the protocol asks; any
+/// other request is answered as if nobody is there.
+async fn cancel_prompt(
+    process: &mut JsonlProcess,
+    prompt_id: u64,
+    session_id: &str,
+    req: &TurnRequest,
+    grace: Duration,
+) -> bool {
+    let cancel =
+        json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}});
+    if process.send(&cancel).await.is_err() {
+        return false;
+    }
+    let unattended = TurnRequest {
+        interaction: None,
+        cancel: None,
+        ..req.clone()
+    };
+    let wind_down = async {
+        loop {
+            let Ok(Some(message)) = process.next(grace, None).await else {
+                return false;
+            };
+            let method = message.get("method").and_then(Value::as_str);
+            if method.is_none() && message.get("id").and_then(Value::as_u64) == Some(prompt_id) {
+                return true;
+            }
+            let (Some(method), Some(request)) = (method, message.get("id")) else {
+                continue;
+            };
+            let answer = if method == "session/request_permission" {
+                Ok(json!({"outcome": {"outcome": "cancelled"}}))
+            } else {
+                server_request_result(method, message.get("params"), &unattended, &mut |_| {}).await
+            };
+            let reply = match answer {
+                Ok(result) => json!({"jsonrpc": "2.0", "id": request, "result": result}),
+                Err(error) => json!({"jsonrpc": "2.0", "id": request, "error": error}),
+            };
+            if process.send(&reply).await.is_err() {
+                return false;
+            }
+        }
+    };
+    tokio::time::timeout(grace, wind_down)
+        .await
+        .unwrap_or(false)
+}
+
 /// Send one request and pump everything that arrives until its response does.
 ///
 /// Notifications and server-initiated requests both arrive while a request is
@@ -538,10 +736,10 @@ async fn rpc_request(
 
     loop {
         let Some(message) = process
-            .next(provider.timeout(), req.cancel.as_ref())
+            .next(provider.timeout_for(method), req.cancel.as_ref())
             .await?
         else {
-            return Err(HarnessError::PrematureEof);
+            return Err(process.exited_error().await);
         };
 
         if message.get("id").and_then(Value::as_u64) == Some(id) && message.get("method").is_none()
@@ -558,11 +756,14 @@ async fn rpc_request(
         };
         match message.get("id") {
             Some(request_id) => {
-                let result =
-                    server_request_result(incoming, message.get("params"), req, on_event).await;
-                process
-                    .send(&json!({"jsonrpc": "2.0", "id": request_id, "result": result}))
-                    .await?;
+                let reply =
+                    match server_request_result(incoming, message.get("params"), req, on_event)
+                        .await
+                    {
+                        Ok(result) => json!({"jsonrpc": "2.0", "id": request_id, "result": result}),
+                        Err(error) => json!({"jsonrpc": "2.0", "id": request_id, "error": error}),
+                    };
+                process.send(&reply).await?;
             }
             None => absorb_notification(incoming, message.get("params"), state, on_event),
         }
@@ -580,7 +781,7 @@ fn absorb_notification(
     state: &mut TurnState,
     on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
 ) {
-    if method != "session/update" {
+    if method != "session/update" || state.replaying {
         return;
     }
     let Some(update) = params.and_then(|params| params.get("update")) else {
@@ -638,22 +839,25 @@ fn absorb_notification(
     }
 }
 
-/// Answer a request Cursor made of us. Never guess an approval: with no host to
-/// ask, the answer is no.
+/// Answer a request Cursor made of us: `Ok` is the `result`, `Err` the
+/// JSON-RPC `error`. Never guess an approval: with no host to ask, the answer
+/// is no.
 async fn server_request_result(
     method: &str,
     params: Option<&Value>,
     req: &TurnRequest,
     on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
-) -> Value {
+) -> std::result::Result<Value, Value> {
     let params = params.cloned().unwrap_or(Value::Null);
     let interaction = req.interaction.clone();
     match method {
-        "session/request_permission" => permission_result(&params, interaction, on_event).await,
-        "cursor/ask_question" => question_result(&params, interaction).await,
+        "session/request_permission" => Ok(permission_result(&params, interaction, on_event).await),
+        "cursor/ask_question" => Ok(question_result(&params, interaction).await),
         // Blocking, and approving a plan nobody read is not an approval.
-        "cursor/create_plan" => json!({"approved": false}),
-        _ => Value::Null,
+        "cursor/create_plan" => Ok(json!({"approved": false})),
+        // Zest offers no `fs` or `terminal` client capability, so anything
+        // else is a method it never said it had.
+        _ => Err(super::method_not_found(method)),
     }
 }
 
@@ -691,8 +895,8 @@ async fn permission_result(
     let auto_eligible = risk == ToolRisk::Exec
         && auto_eligible_for_external_provider(cursor_command_from_title(&summary));
     match preview_permission(policy.as_ref(), CURSOR_TOOL, &summary, risk, auto_eligible) {
-        PolicyOutcome::Allow => return selected(params, "allow-once"),
-        PolicyOutcome::Block(_) => return selected(params, "reject-once"),
+        PolicyOutcome::Allow => return selected(params, true),
+        PolicyOutcome::Block(_) => return selected(params, false),
         PolicyOutcome::Ask => {}
     }
 
@@ -715,7 +919,7 @@ async fn permission_result(
     let decision = match interaction {
         Some(host) => {
             host.decide_command(ProviderCommandRequest {
-                approval_id,
+                approval_id: approval_id.clone(),
                 command: summary.clone(),
                 cwd: None,
                 reason,
@@ -737,20 +941,15 @@ async fn permission_result(
         decision,
         ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession
     );
+    // The card is keyed by the minted id, which no later Cursor update reuses.
+    settle_card(on_event, CURSOR_TOOL, &approval_id, &summary, approved);
 
     // Always `allow-once` on the wire, even for a session grant. `allow-always`
     // is not ours to give: Cursor persists it into the user's own
     // `~/.cursor/cli-config.json` allowlist, where it outlives this turn, this
     // chat, and Zest. A session grant is remembered on Zest's side instead,
     // which is the scope the button actually promises.
-    selected(
-        params,
-        if approved {
-            "allow-once"
-        } else {
-            "reject-once"
-        },
-    )
+    selected(params, approved)
 }
 
 async fn question_result(
@@ -803,6 +1002,8 @@ async fn question_result(
 /// One name on purpose: a session grant is per tool, so a per-call name would
 /// make "Allow for session" grant nothing it could ever match again.
 const CURSOR_TOOL: &str = "cursor_command";
+/// Names the secret guard's cards and grants for files Cursor wrote.
+const CURSOR_FILE_CHANGE_TOOL: &str = "cursor_file_change";
 
 fn cursor_command_from_title(title: &str) -> &str {
     let trimmed = title.trim();
@@ -824,27 +1025,46 @@ fn risk_for_kind(kind: Option<&str>) -> ToolRisk {
     }
 }
 
-/// The ACP answer envelope, with the option id checked against what was offered.
-fn selected(params: &Value, wanted: &str) -> Value {
-    json!({"outcome": {"outcome": "selected", "optionId": pick_option(params, wanted)}})
+/// The ACP answer to a permission request: the offered option that allows or
+/// rejects this one call, or `cancelled` when no such option was offered.
+fn selected(params: &Value, allow: bool) -> Value {
+    match pick_option(params, allow) {
+        Some(option_id) => {
+            json!({"outcome": {"outcome": "selected", "optionId": option_id}})
+        }
+        None => json!({"outcome": {"outcome": "cancelled"}}),
+    }
 }
 
-/// Choose an offered option by id, falling back to the id we wanted.
+/// The offered option that allows (or rejects) this call once.
 ///
-/// Reading the list rather than assuming it is what keeps a future Cursor
-/// release from silently turning a rejection into whatever sits first.
-fn pick_option(params: &Value, wanted: &str) -> String {
-    params
-        .get("options")
-        .and_then(Value::as_array)
-        .and_then(|options| {
+/// ACP names what an option does in its `kind`; the id is the agent's own
+/// label. Cursor's ids happen to be `allow-once` and `reject-once`, which are
+/// matched only when an option carries no `kind`. An `*_always` option is never
+/// picked, because Cursor writes it into the user's own allowlist, and an id
+/// that was not offered is never sent: with no match the request is cancelled,
+/// which runs nothing.
+fn pick_option(params: &Value, allow: bool) -> Option<String> {
+    let (kind, legacy_id) = if allow {
+        ("allow_once", "allow-once")
+    } else {
+        ("reject_once", "reject-once")
+    };
+    let options = params.get("options").and_then(Value::as_array)?;
+    options
+        .iter()
+        .find(|option| option.get("kind").and_then(Value::as_str) == Some(kind))
+        .or_else(|| {
             options
                 .iter()
-                .filter_map(|option| option.get("optionId").and_then(Value::as_str))
-                .find(|id| *id == wanted)
+                .find(|option| option.get("kind").is_none() && option_id(option) == Some(legacy_id))
         })
-        .unwrap_or(wanted)
-        .to_string()
+        .and_then(option_id)
+        .map(str::to_string)
+}
+
+fn option_id(option: &Value) -> Option<&str> {
+    option.get("optionId").and_then(Value::as_str)
 }
 
 /// ACP content blocks are `{type:"text",text}`, sometimes nested one deep.
@@ -1008,11 +1228,193 @@ fn protocol_error(method: &str, error: &Value) -> HarnessError {
         .or_else(|| error.get("message"))
         .and_then(Value::as_str)
         .unwrap_or("unknown error");
-    HarnessError::Other(format!("Cursor rejected {method}: {message}"))
+    // ACP's -32000 is "authentication required". Whatever Zest read from
+    // Cursor's files when it started, the CLI's answer is what is true now, on
+    // any request: a session that expired mid-chat fails `session/prompt`.
+    if error.get("code").and_then(Value::as_i64) == Some(-32000)
+        || message
+            .to_ascii_lowercase()
+            .contains("authentication required")
+    {
+        return super::cli_failure(
+            "cursor_not_signed_in",
+            "Cursor is not signed in. Run `cursor-agent login`, then send your message again.",
+        );
+    }
+    super::cli_failure(
+        "cursor_rejected",
+        &format!("Cursor rejected `{method}`: {message}"),
+    )
+}
+
+/// How a Cursor turn that answered `session/prompt` ends, for the agent loop.
+#[derive(Debug, PartialEq)]
+struct TurnEnding {
+    /// `end_turn`, `refusal` or `max_tokens`, the stops the agent loop acts on.
+    stop_reason: &'static str,
+    /// Why Cursor stopped early, shown as a row when the turn keeps its text.
+    row: Option<String>,
+}
+
+/// Map ACP's `stopReason` and the streamed text to how the turn ends.
+///
+/// The agent loop answers a stop it does not know by asking for more, up to
+/// three times. For Cursor, which runs its own loop, that would spend requests
+/// nobody asked for after Cursor chose to stop, so only the stops the loop
+/// handles on purpose are passed on; the others end the turn with what Cursor
+/// wrote and a row that says why.
+fn turn_ending(stop_reason: Option<&str>, text: &str) -> Result<TurnEnding> {
+    if is_lost_connection(text) {
+        return Err(super::cli_failure(
+            "cursor_connection_lost",
+            &format!("Cursor could not reach its server, so the turn did not finish: {text}"),
+        ));
+    }
+    let stopped = match stop_reason {
+        None | Some("end_turn") => None,
+        // The loop turns these into "The model declined this request." and a
+        // continuation; both work without text.
+        Some("refusal") => {
+            return Ok(TurnEnding {
+                stop_reason: "refusal",
+                row: None,
+            })
+        }
+        Some("max_tokens") => {
+            return Ok(TurnEnding {
+                stop_reason: "max_tokens",
+                row: None,
+            })
+        }
+        Some("max_turn_requests") => {
+            Some("Cursor reached its limit of model requests for one turn".to_string())
+        }
+        Some("cancelled") => Some("Cursor cancelled the turn".to_string()),
+        Some(other) => Some(format!("Cursor stopped the turn ({other})")),
+    };
+    if text.is_empty() {
+        let message = match &stopped {
+            Some(why) => format!("{why} before it answered."),
+            None => "Cursor ended the turn without an answer.".to_string(),
+        };
+        let kind = if stopped.is_some() {
+            "cursor_stopped"
+        } else {
+            "cursor_empty_answer"
+        };
+        return Err(super::cli_failure(kind, &message));
+    }
+    Ok(TurnEnding {
+        stop_reason: "end_turn",
+        row: stopped,
+    })
+}
+
+/// Whether the whole answer is Cursor saying it lost its connection to its
+/// own servers. Cursor streams that as ordinary answer text; t3code reports
+/// these lines from Cursor's SDK, which talks to the same backend.
+fn is_lost_connection(text: &str) -> bool {
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    std::iter::once(first).chain(lines).all(|line| {
+        line.starts_with("Error: ConnectError: [")
+            || line.starts_with("Error: RetriableError:")
+            || line == "Something went wrong communicating with the server. Please try again."
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    /// The reported failure: Cursor streamed its lost-connection message as
+    /// the answer, Zest saved it as the reply, and the next turn built on it.
+    #[test]
+    fn a_lost_connection_is_a_failed_turn_not_an_answer() {
+        for text in [
+            "Error: ConnectError: [unavailable] upstream connect error",
+            "Error: RetriableError: stream closed\nError: ConnectError: [deadline_exceeded] timed out",
+            "Something went wrong communicating with the server. Please try again.",
+        ] {
+            let error = super::turn_ending(Some("end_turn"), text).unwrap_err();
+            assert_eq!(
+                error.turn_message(),
+                format!("Cursor could not reach its server, so the turn did not finish: {text}")
+            );
+        }
+        // An answer that mentions such an error is still an answer.
+        let quoted = "The log says:\nError: ConnectError: [unavailable] upstream connect error";
+        assert_eq!(
+            super::turn_ending(Some("end_turn"), quoted).unwrap(),
+            super::TurnEnding {
+                stop_reason: "end_turn",
+                row: None
+            }
+        );
+    }
+
+    /// `max_turn_requests` went to the agent loop as an unknown stop, which
+    /// asked Cursor to continue three more times without the user saying so.
+    #[test]
+    fn a_stop_the_loop_does_not_handle_ends_the_turn_with_a_row() {
+        assert_eq!(
+            super::turn_ending(Some("max_turn_requests"), "Half done.").unwrap(),
+            super::TurnEnding {
+                stop_reason: "end_turn",
+                row: Some("Cursor reached its limit of model requests for one turn".into())
+            }
+        );
+        assert_eq!(
+            super::turn_ending(Some("cancelled"), "Partial.").unwrap(),
+            super::TurnEnding {
+                stop_reason: "end_turn",
+                row: Some("Cursor cancelled the turn".into())
+            }
+        );
+        assert_eq!(
+            super::turn_ending(Some("paused"), "Partial.").unwrap(),
+            super::TurnEnding {
+                stop_reason: "end_turn",
+                row: Some("Cursor stopped the turn (paused)".into())
+            }
+        );
+        assert_eq!(
+            super::turn_ending(Some("max_turn_requests"), "")
+                .unwrap_err()
+                .turn_message(),
+            "Cursor reached its limit of model requests for one turn before it answered."
+        );
+    }
+
+    /// A refusal without text used to fail as "Cursor ended the turn without
+    /// an answer." instead of reaching the loop as a refusal.
+    #[test]
+    fn refusal_and_max_tokens_reach_the_loop_with_or_without_text() {
+        for (reason, text) in [
+            ("refusal", ""),
+            ("refusal", "I can't help with that."),
+            ("max_tokens", ""),
+            ("max_tokens", "The first half"),
+        ] {
+            assert_eq!(
+                super::turn_ending(Some(reason), text).unwrap(),
+                super::TurnEnding {
+                    stop_reason: if reason == "refusal" {
+                        "refusal"
+                    } else {
+                        "max_tokens"
+                    },
+                    row: None
+                },
+                "{reason} with {text:?}"
+            );
+        }
+        assert_eq!(
+            super::turn_ending(None, "").unwrap_err().turn_message(),
+            "Cursor ended the turn without an answer."
+        );
+    }
+
     #[tokio::test]
     #[ignore = "offline ACP fixture requires Node.js"]
     async fn reused_connection_isolates_sessions_and_discards_failed_turns() {
@@ -1049,6 +1451,7 @@ mod tests {
             wire_model: "composer-2.5".into(),
             session_id: "existing".into(),
             served_model: Some("fixture".into()),
+            mode: CursorMode::Agent,
         });
         let mut req = TurnRequest {
             model: "composer-2.5".into(),
@@ -1095,6 +1498,7 @@ mod tests {
             wire_model: "composer-2.5".into(),
             session_id: "existing".into(),
             served_model: None,
+            mode: CursorMode::Agent,
         });
         req.provider_session = Some(super::super::ProviderSessionRef::CursorAcp {
             session_id: "existing".into(),
@@ -1338,6 +1742,102 @@ mod tests {
         .is_err());
     }
 
+    /// A `cursor-agent` that hung while starting held the chat for the whole
+    /// `timeout_secs`, 900 s by default, before anything said so.
+    #[tokio::test]
+    async fn a_cli_that_never_finishes_starting_fails_on_the_start_up_limit() {
+        let mut silent = if cfg!(windows) {
+            let mut cmd = tokio::process::Command::new("powershell");
+            cmd.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 60"]);
+            cmd
+        } else {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.args(["-c", "sleep 60"]);
+            cmd
+        };
+        silent.kill_on_drop(true);
+        let mut process = JsonlProcess::spawn_command(silent, "silent fixture")
+            .await
+            .unwrap();
+        let mut provider = provider();
+        provider.startup_limit = Duration::from_secs(1);
+        let req = TurnRequest {
+            model: "composer-2.5".into(),
+            system: None,
+            messages: vec![Message::user_text("hi")],
+            tools: Vec::new(),
+            allow_tool_use: false,
+            max_tokens: 64,
+            effort: None,
+            thinking: false,
+            provider_session: None,
+            interaction: None,
+            cancel: None,
+        };
+        let started = Instant::now();
+        let error = rpc_request(
+            &mut process,
+            &mut 1,
+            "initialize",
+            initialize_params(),
+            &provider,
+            &req,
+            &mut TurnState::default(),
+            &mut |_| {},
+        )
+        .await
+        .map_err(|error| {
+            super::super::cli_startup_error("Cursor", provider.timeout_for("initialize"), error)
+        })
+        .expect_err("a silent CLI never answers initialize");
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert_eq!(
+            error.turn_message(),
+            "Cursor did not finish starting within 1 seconds."
+        );
+        // Everything after the handshake keeps the configured limit.
+        assert_eq!(
+            provider.timeout_for("session/prompt"),
+            Duration::from_secs(900)
+        );
+    }
+
+    /// An unknown request got `result: null`, which no ACP method accepts.
+    #[tokio::test]
+    async fn a_request_zest_does_not_handle_gets_method_not_found() {
+        let req = TurnRequest {
+            model: "composer-2.5".into(),
+            system: None,
+            messages: vec![Message::user_text("hi")],
+            tools: Vec::new(),
+            allow_tool_use: true,
+            max_tokens: 64,
+            effort: None,
+            thinking: false,
+            provider_session: None,
+            interaction: None,
+            cancel: None,
+        };
+        for method in [
+            "fs/read_text_file",
+            "terminal/create",
+            "cursor/something_new",
+        ] {
+            let error = server_request_result(method, Some(&json!({})), &req, &mut |_| {})
+                .await
+                .expect_err("an unknown request is an error, not a null result");
+            assert_eq!(error["code"], -32601, "{method}");
+            assert_eq!(
+                error["message"],
+                format!("Zest does not handle `{method}`.")
+            );
+        }
+        assert_eq!(
+            server_request_result("cursor/create_plan", None, &req, &mut |_| {}).await,
+            Ok(json!({"approved": false}))
+        );
+    }
+
     #[test]
     fn only_the_newest_user_message_is_sent_because_cursor_keeps_the_thread() {
         let req = TurnRequest {
@@ -1482,6 +1982,105 @@ mod tests {
         assert_eq!(answer.pointer("/outcome/optionId").unwrap(), "reject-once");
     }
 
+    /// No later Cursor update carries the minted id, so the card has to be closed
+    /// when the user decides, or it sits at "awaiting approval" for the whole chat.
+    #[tokio::test]
+    async fn a_decided_approval_closes_its_card() {
+        for (decision, allowed) in [
+            (ApprovalDecision::AllowOnce, true),
+            (ApprovalDecision::Deny, false),
+        ] {
+            let host = RecordingHost::new(crate::tools::approval::ApprovalMode::Manual, decision);
+            let interaction: Arc<dyn ProviderInteractionHost> = host.clone();
+            let mut drawn = Vec::new();
+            let mut closed = Vec::new();
+            let mut sink = |event: StreamEvent<'_>| match event {
+                StreamEvent::ApprovalNeeded { approval_id, .. } => drawn.push(approval_id),
+                StreamEvent::ToolCallResult { id, is_error, .. } => {
+                    closed.push((id.to_string(), is_error))
+                }
+                _ => {}
+            };
+            permission_result(&request("`cargo build`"), Some(interaction), &mut sink).await;
+            assert_eq!(drawn.len(), 1);
+            assert_eq!(closed, [(drawn[0].clone(), !allowed)]);
+        }
+    }
+
+    /// Cursor never asks before an edit, so Plan is passed on as Cursor's own
+    /// `plan`; the other chat modes keep the configured mode.
+    #[test]
+    fn a_chat_in_plan_runs_cursor_in_plan_mode() {
+        let provider = provider();
+        let turn = |mode: Option<crate::tools::approval::ApprovalMode>| TurnRequest {
+            model: "composer-2.5".into(),
+            system: None,
+            messages: vec![Message::user_text("hi")],
+            tools: Vec::new(),
+            allow_tool_use: true,
+            max_tokens: 64,
+            effort: None,
+            thinking: false,
+            provider_session: None,
+            interaction: mode.map(|mode| {
+                RecordingHost::new(mode, ApprovalDecision::Deny) as Arc<dyn ProviderInteractionHost>
+            }),
+            cancel: None,
+        };
+        use crate::tools::approval::ApprovalMode::*;
+        assert_eq!(provider.mode_for(&turn(Some(Plan))), CursorMode::Plan);
+        for mode in [Manual, AcceptEdits, Auto, Bypass] {
+            assert_eq!(
+                provider.mode_for(&turn(Some(mode))),
+                CursorMode::Agent,
+                "{mode:?}"
+            );
+        }
+        assert_eq!(provider.mode_for(&turn(None)), CursorMode::Agent);
+    }
+
+    /// Cursor's rejections used to be internal text, shown as "Try again."
+    #[test]
+    fn a_rejection_reaches_the_chat_in_cursor_s_words() {
+        let error = protocol_error(
+            "session/new",
+            &json!({"code": -32602, "message": "Invalid params", "data": {"message": "cwd must be absolute"}}),
+        );
+        assert_eq!(
+            error.turn_message(),
+            "Cursor rejected `session/new`: cwd must be absolute"
+        );
+    }
+
+    /// The reported failure: the sign-in hint fired only when Zest's snapshot
+    /// of Cursor's files, taken at start-up, said signed out, and only on
+    /// `session/new`. A sign-in that expired later read "Cursor rejected …".
+    #[test]
+    fn auth_required_means_sign_in_whatever_the_snapshot_said() {
+        let signed_out =
+            "Cursor is not signed in. Run `cursor-agent login`, then send your message again.";
+        for (method, error) in [
+            (
+                "session/new",
+                json!({"code": -32000, "message": "Internal error", "data": {"message": "Authentication required"}}),
+            ),
+            (
+                "session/prompt",
+                json!({"code": -32000, "message": "Authentication required"}),
+            ),
+            (
+                "session/load",
+                json!({"code": -32603, "message": "Internal error", "data": {"message": "authentication required: token expired"}}),
+            ),
+        ] {
+            assert_eq!(
+                protocol_error(method, &error).turn_message(),
+                signed_out,
+                "{method}: {error}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn the_card_id_is_ours_because_cursors_own_id_contains_a_newline() {
         let host = RecordingHost::new(
@@ -1575,17 +2174,43 @@ mod tests {
             {"optionId": "allow-always"},
             {"optionId": "reject-once"}
         ]});
-        assert_eq!(pick_option(&params, "allow-once"), "allow-once");
-        assert_eq!(pick_option(&params, "reject-once"), "reject-once");
-        // An option list that no longer offers what we want still yields our
-        // intent rather than whatever happens to be first.
+        assert_eq!(pick_option(&params, true).as_deref(), Some("allow-once"));
+        assert_eq!(pick_option(&params, false).as_deref(), Some("reject-once"));
+        // A list that offers only `always` options is cancelled, not upgraded,
+        // and no id that was not offered is sent.
+        let only_always = json!({"options": [
+            {"optionId": "proceed_always", "kind": "allow_always"},
+            {"optionId": "never", "kind": "reject_always"}
+        ]});
+        assert_eq!(pick_option(&only_always, true), None);
         assert_eq!(
-            pick_option(
-                &json!({"options": [{"optionId": "allow-always"}]}),
-                "reject-once"
-            ),
-            "reject-once"
+            selected(&only_always, false),
+            json!({"outcome": {"outcome": "cancelled"}})
         );
+    }
+
+    /// The reported failure: options were matched by their id string, so an
+    /// agent that labels them differently got an id it never offered.
+    #[test]
+    fn options_are_chosen_by_kind_whatever_their_ids() {
+        let params = json!({"options": [
+            {"optionId": "proceed_always", "name": "Always", "kind": "allow_always"},
+            {"optionId": "proceed_once", "name": "Allow", "kind": "allow_once"},
+            {"optionId": "cancel", "name": "Reject", "kind": "reject_once"}
+        ]});
+        assert_eq!(
+            selected(&params, true),
+            json!({"outcome": {"outcome": "selected", "optionId": "proceed_once"}})
+        );
+        assert_eq!(
+            selected(&params, false),
+            json!({"outcome": {"outcome": "selected", "optionId": "cancel"}})
+        );
+        // A kind that says `always` wins over an id that says `once`.
+        let mislabelled = json!({"options": [
+            {"optionId": "allow-once", "kind": "allow_always"}
+        ]});
+        assert_eq!(pick_option(&mislabelled, true), None);
     }
 
     #[test]
@@ -1637,5 +2262,157 @@ mod tests {
             events,
             vec!["think:hmm", "text:hello", "activity:`ls`:pending"]
         );
+    }
+
+    /// The reported failure: Stop dropped the Cursor process, and the warm
+    /// session went with it.
+    #[tokio::test]
+    async fn a_stopped_prompt_is_cancelled_and_the_session_is_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let provider = CursorAcpProvider::new(
+            "cursor",
+            temp.path(),
+            crate::tools::external_agent::fixture_binary().to_string_lossy(),
+            None,
+            vec!["cursor-stop".into()],
+            false,
+            CursorMode::Agent,
+            60,
+        )
+        .unwrap();
+        let cancel = crate::cancel::CancelToken::new();
+        let req = TurnRequest {
+            model: "cursor-stop".into(),
+            system: None,
+            messages: vec![Message::user_text("long task")],
+            tools: Vec::new(),
+            allow_tool_use: true,
+            max_tokens: 64,
+            effort: None,
+            thinking: false,
+            provider_session: None,
+            interaction: None,
+            cancel: Some(cancel.clone()),
+        };
+        let mut text = String::new();
+        let error = tokio::time::timeout(
+            Duration::from_secs(60),
+            provider.run_turn(&req, &mut |event| {
+                if let StreamEvent::Text(delta) = event {
+                    text.push_str(delta);
+                    cancel.cancel();
+                }
+            }),
+        )
+        .await
+        .expect("a stop does not hang")
+        .expect_err("a stopped prompt is not a completed one");
+
+        assert!(matches!(error, HarnessError::Cancelled), "{error:?}");
+        assert_eq!(text, "working");
+        let mut slot = provider.connection.lock().await;
+        let kept = slot.as_mut().expect("the process and session are kept");
+        assert!(kept.process.is_running());
+        assert_eq!(kept.session_id, "s-1");
+    }
+
+    /// The reported failure: after a restart, a model change or another chat's
+    /// turn, Cursor opened `session/new` and Zest replayed the transcript as
+    /// text, though Cursor still had the session.
+    #[tokio::test]
+    async fn a_stored_session_is_loaded_and_its_replay_is_not_the_answer() {
+        let (answer, streamed, rows, session) = continue_stored_session("cursor-load").await;
+        assert_eq!(answer, "loaded answer");
+        assert_eq!(
+            streamed, "loaded answer",
+            "the replayed history is not shown again"
+        );
+        assert!(rows.is_empty(), "{rows:?}");
+        assert_eq!(
+            session,
+            Some(super::super::ProviderSessionRef::CursorAcp {
+                session_id: "stored-1".into()
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_that_cannot_be_loaded_falls_back_to_a_fresh_one() {
+        let (answer, _, rows, session) = continue_stored_session("cursor-load-fails").await;
+        assert_eq!(answer, "fresh answer");
+        assert_eq!(
+            rows,
+            ["restarted: Started a new Cursor session: the saved one could not be loaded"]
+        );
+        assert_eq!(
+            session,
+            Some(super::super::ProviderSessionRef::CursorAcp {
+                session_id: "s-new".into()
+            })
+        );
+    }
+
+    /// Runs one turn on a fresh fixture process that was asked to continue
+    /// session `stored-1`, and returns the answer, the streamed text, the rows
+    /// and the session carried forward.
+    async fn continue_stored_session(
+        scenario: &str,
+    ) -> (
+        String,
+        String,
+        Vec<String>,
+        Option<super::super::ProviderSessionRef>,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let provider = CursorAcpProvider::new(
+            "cursor",
+            temp.path(),
+            crate::tools::external_agent::fixture_binary().to_string_lossy(),
+            None,
+            vec![scenario.to_string()],
+            false,
+            CursorMode::Agent,
+            60,
+        )
+        .unwrap();
+        let req = TurnRequest {
+            model: scenario.into(),
+            system: None,
+            messages: vec![
+                Message::user_text("earlier question"),
+                Message::assistant(vec![json!({"type": "text", "text": "earlier answer"})]),
+                Message::user_text("new question"),
+            ],
+            tools: Vec::new(),
+            allow_tool_use: true,
+            max_tokens: 64,
+            effort: None,
+            thinking: false,
+            provider_session: Some(super::super::ProviderSessionRef::CursorAcp {
+                session_id: "stored-1".into(),
+            }),
+            interaction: None,
+            cancel: None,
+        };
+        let mut streamed = String::new();
+        let mut rows = Vec::new();
+        let completion = tokio::time::timeout(
+            Duration::from_secs(60),
+            provider.run_turn(&req, &mut |event| match event {
+                StreamEvent::Text(text) => streamed.push_str(text),
+                StreamEvent::ProviderActivity { title, status, .. } => {
+                    rows.push(format!("{status}: {title}"))
+                }
+                _ => {}
+            }),
+        )
+        .await
+        .expect("the turn does not hang")
+        .expect("the turn completes");
+        let answer = completion.content[0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        (answer, streamed, rows, completion.provider_session)
     }
 }

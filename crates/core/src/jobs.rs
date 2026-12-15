@@ -296,7 +296,7 @@ impl JobRegistry {
             .map_err(|_| "job state is unavailable".into())
     }
 
-    pub async fn read(
+    pub fn read_sync(
         &self,
         id: &str,
         owner_thread_id: Option<&str>,
@@ -319,6 +319,15 @@ impl JobRegistry {
             next_offset,
             truncated,
         })
+    }
+
+    pub async fn read(
+        &self,
+        id: &str,
+        owner_thread_id: Option<&str>,
+        offset: u64,
+    ) -> Result<JobRead, String> {
+        self.read_sync(id, owner_thread_id, offset)
     }
 
     pub async fn read_wait(
@@ -576,6 +585,108 @@ fn shell_command(command: &str) -> Command {
     crate::tools::bash::shell_command(command)
 }
 
+/// A project-level check or run action shown in Workbench > Activity and Jobs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectAction {
+    pub name: String,
+    pub command: String,
+    pub source: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ActionsFile {
+    #[serde(default)]
+    actions: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    action: Vec<ExplicitActionEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExplicitActionEntry {
+    name: String,
+    command: String,
+}
+
+/// Discovers configurable (`.zest/actions.toml`) and auto-detected (`Cargo.toml`,
+/// `package.json`, `pyproject.toml`, `go.mod`) check/run actions for `root`.
+pub fn discover_project_actions(root: &Path) -> Vec<ProjectAction> {
+    let mut actions: Vec<ProjectAction> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    let mut push_unique = |name: String, command: String, source: &str| {
+        let name = name.trim().to_string();
+        let command = command.trim().to_string();
+        if name.is_empty() || command.is_empty() {
+            return;
+        }
+        if seen.insert(name.to_ascii_lowercase()) {
+            actions.push(ProjectAction {
+                name,
+                command,
+                source: source.to_string(),
+            });
+        }
+    };
+
+    // 1. Explicit `.zest/actions.toml` entries win and stay first.
+    let toml_path = root.join(".zest").join("actions.toml");
+    if let Ok(raw) = std::fs::read_to_string(&toml_path) {
+        if let Ok(parsed) = toml::from_str::<ActionsFile>(&raw) {
+            for entry in parsed.action {
+                push_unique(entry.name, entry.command, ".zest/actions.toml");
+            }
+            for (name, command) in parsed.actions {
+                push_unique(name, command, ".zest/actions.toml");
+            }
+        }
+    }
+
+    // 2. Rust / Cargo project detection.
+    if root.join("Cargo.toml").is_file() {
+        push_unique("Cargo check".into(), "cargo check".into(), "Cargo.toml");
+        push_unique("Cargo test".into(), "cargo test".into(), "Cargo.toml");
+    }
+
+    // 3. Node / npm scripts detection.
+    let pkg_path = root.join("package.json");
+    if let Ok(raw) = std::fs::read_to_string(&pkg_path) {
+        if let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(scripts) = pkg.get("scripts").and_then(|v| v.as_object()) {
+                const PREFERRED: &[(&str, &str)] = &[
+                    ("check", "npm run check"),
+                    ("typecheck", "npm run typecheck"),
+                    ("lint", "npm run lint"),
+                    ("test", "npm test"),
+                    ("build", "npm run build"),
+                    ("verify", "npm run verify"),
+                    ("dev", "npm run dev"),
+                ];
+                let mut added = 0usize;
+                for (script, cmd) in PREFERRED {
+                    if scripts.contains_key(*script) && added < 6 {
+                        let label = format!("npm {script}");
+                        push_unique(label, (*cmd).to_string(), "package.json");
+                        added += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Python / pytest detection.
+    if root.join("pyproject.toml").is_file() || root.join("pytest.ini").is_file() {
+        push_unique("Pytest".into(), "pytest".into(), "pyproject.toml");
+    }
+
+    // 5. Go module detection.
+    if root.join("go.mod").is_file() {
+        push_unique("Go test".into(), "go test ./...".into(), "go.mod");
+    }
+
+    actions
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,5 +764,49 @@ mod tests {
             .unwrap()
             .status
             .terminal());
+    }
+
+    #[test]
+    fn discover_project_actions_reads_toml_and_detects_cargo_and_npm() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".zest")).unwrap();
+        std::fs::write(
+            root.join(".zest/actions.toml"),
+            r#"
+[[action]]
+name = "Cargo check"
+command = "cargo check --workspace"
+
+[actions]
+"Smoke" = "echo ok"
+"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"test":"vitest","build":"vite build","unused":"echo hi"}}"#,
+        )
+        .unwrap();
+
+        let actions = discover_project_actions(root);
+        // Explicit `.zest/actions.toml` overrides auto-detected "Cargo check".
+        assert_eq!(actions[0].name, "Cargo check");
+        assert_eq!(actions[0].command, "cargo check --workspace");
+        assert_eq!(actions[0].source, ".zest/actions.toml");
+        assert!(actions
+            .iter()
+            .any(|a| a.name == "Smoke" && a.command == "echo ok"));
+        assert!(actions
+            .iter()
+            .any(|a| a.name == "Cargo test" && a.command == "cargo test"));
+        assert!(actions
+            .iter()
+            .any(|a| a.name == "npm test" && a.command == "npm test"));
+        assert!(actions
+            .iter()
+            .any(|a| a.name == "npm build" && a.command == "npm run build"));
+        assert!(!actions.iter().any(|a| a.name.contains("unused")));
     }
 }

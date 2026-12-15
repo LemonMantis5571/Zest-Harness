@@ -15,29 +15,37 @@ verify:
   - cargo test -p zest-core --lib -- tools::bash
   - cargo test -p zest-core --lib -- tools::capture
   - cargo test -p zest-core --lib -- jobs::tests
+  - cargo test -p zest-core --lib -- process_job::
   - cargo test -p zest-core --test tool_path_e2e -- --ignored --nocapture
 ---
 
 # Shell commands and background jobs
 
 ## Behavior
-- `bash` requires `command` and `cwd` (`.` for the project, or an absolute path).
+- `bash` requires `command`; `cwd` defaults to `.` (the active project) and
+  accepts a relative subdirectory or an absolute path for another project.
   A relative `cwd` that escapes the project is refused. An absolute `cwd` outside
   the project is allowed but always needs approval and is shown on the card.
 - Risk is always `Exec`. `classify` marks a command `AutoRun` (auto-eligible)
-  only if it contains **no shell metacharacters** and starts with a read-only
-  prefix: `cargo fmt --check`, `cargo tree|metadata|--version`,
+  only if it contains **no shell metacharacters** and starts with an inspection
+  or verification prefix: `cargo fmt --check`, `cargo check`,
+  `cargo clippy` (no `--fix`), `cargo test`, `cargo tree|metadata|--version`,
   `git status|diff|log|show|branch|rev-parse` (no `-c` / `--exec-path`),
-  `npm run lint`, `rustc/node --version`, plus `[tools.bash] extra_allowlist`.
-  Builds and tests (`cargo check`, `cargo test`, ...) are deliberately not on it.
+  `npm test`, `npm run lint|test|check|typecheck`, `npx tsc --noEmit`,
+  `pytest`, `python -m pytest`, `go test|vet`, `rustc/node --version`, plus
+  `[tools.bash] extra_allowlist`. Arbitrary execution (`cargo run`,
+  `npm install`, scripts, deploys, mutations) remains gated.
 - `[tools.bash] denylist` substrings always force approval, even for allowlisted
   commands. The single exception to the metacharacter rule is the fixed-host
   `curl` GET to `https://x.pcstyle.dev` used by the browse-x skill.
 - Auto-run commands are spawned from an argv vector with no shell; approved
   commands run through `cmd /C` (Windows) or `sh -c`.
 - Output: stdout+stderr combined, first line `cwd: ...`, then `$ cmd`, `exit N`.
-  At most 30 KiB is kept, middle clipped with a stated byte count. A non-zero
-  exit is a normal result, not a tool error.
+  `bash` keeps up to 256 KiB before middle-clipping (512 KiB per pipe while
+  draining), so outputs exceeding `[tools] max_result_bytes` (default 32 KiB)
+  spill their full log to `.zest/spill/<thread-id>/` and return a bounded
+  preview plus locator instead of losing the middle. A non-zero exit is a
+  normal result, not a tool error.
 - Timeout defaults to 120 s (`[tools.bash] timeout_ms`), capped at 600 s. On
   timeout the whole process tree is killed and the tool errors.
 - Provider credentials are scrubbed from the child environment
@@ -49,19 +57,23 @@ verify:
   killed and its output returned as the error.
 - `job_list`, `job_output` (offset, optional wait up to 30 s), and `job_kill`
   (Exec risk) only see jobs owned by the calling chat's thread id.
-- The desktop's Workbench **Jobs** tab lists the active chat's jobs (kind,
-  status, label) as of when the tab opened. It cannot read a job's output or
-  stop it; the agent's job tools can. The desktop does not inject a notice
-  into the owning chat or notify the user when a job finishes; the agent sees
-  the ending only through `job_list` or `job_output`.
+- The desktop's Workbench **Jobs** tab lists the active chat's jobs with status
+  indicators, live streaming stdout/stderr output (`JobRegistry::read_sync`,
+  refreshed live via `JobEvent` in `watch_jobs`), Copy logs, and a **Stop**
+  button (`JobRegistry::kill`) for running jobs, plus quick-run buttons for
+  auto-detected and `.zest/actions.toml` project actions
+  (`discover_project_actions`). A job that ends shows a toast (failures stay
+  until dismissed). The desktop does not inject a notice into the owning chat;
+  the agent sees the ending only through `job_list` or `job_output`.
 - `[tools.bash] enabled = false` removes `bash` but keeps the job tools.
 
 ## How it works
-1. Registered only for the parent chat via `register_exec_tools_with_jobs`
-   (tools/mod.rs) from runtime.rs. The desktop (`Chat::agent` in
-   `crates/desktop/src/native.rs`) passes its project's `Project.jobs`
-   registry, one per opened project, with `with_job_registry`, and the chat's
-   thread id as owner with `with_job_owner`.
+1. Registered for the parent chat via `register_exec_tools_with_jobs`
+   (tools/mod.rs) from runtime.rs (and foreground-only `Bash` without job tools
+   for `RuntimeRole::DelegationWorker` under `ApprovalMode::Auto` +
+   `DenyApprover`). The desktop (`Chat::agent` in `crates/desktop/src/native.rs`)
+   passes its project's `Project.jobs` registry, one per opened project, with
+   `with_job_registry`, and the chat's thread id as owner with `with_job_owner`.
 2. `Bash::prepare` parses input, runs `classify`, and returns
    `PreparedToolCall::plain_with_preview` with the command line in
    `preview.path` (the approval target) and `auto_eligible` set.
@@ -77,8 +89,10 @@ verify:
    Completed, Killed, Failed) and a broadcast of `JobEvent`s.
 6. Desktop: opening the Jobs tab (`Panel::Jobs` in
    `crates/desktop/src/workspace.rs`) calls `JobRegistry::list` with the active
-   chat's thread id and renders one line per snapshot. Nothing in the desktop
-   subscribes to `JobEvent`s.
+   chat's thread id and renders one line per snapshot. `Workspace::watch_jobs`
+   (`workspace/background.rs`) subscribes to `JobEvent`s and toasts each completed job
+   of this project: "Job finished: <label>", "Job failed: <label> (<detail>)" (kept
+   until dismissed) or "Job stopped: <label>".
 
 ## Verify
 Unit tests cover `classify`, argv parsing, timeouts, and job ownership.
@@ -87,6 +101,12 @@ run it explicitly with the command above.
 
 ## Pitfalls
 - On Windows, shell commands (and background jobs) run as `cmd /S /C "<command>"` through `raw_arg`. Plain `.arg()` let Rust escape inner quotes as `\"`, which cmd.exe does not understand, so any quoted pattern or path with a space arrived mangled and failed ("cannot find the path specified"). Keep `raw_arg`; `quoted_arguments_reach_cmd_as_typed` covers it.
+- The desktop app has no console, so on Windows every console program it starts
+  without `CREATE_NO_WINDOW` gets a console window of its own (a Windows Terminal
+  window on Windows 11); one Codex turn used to open five. Every spawn in
+  `zest-core` calls `.hide_console_window()` (`process_job::HideConsoleWindow`) or
+  uses `windows_creation_flags`, and `every_spawn_hides_its_console_window` scans
+  the crate's source and fails on a spawn that does neither.
 - The metacharacter check is the whole safety argument for auto-run; any new
   allowlist path must still spawn from argv, never a shell.
 - Dropping the timed-out future does not stop the process; the explicit job /

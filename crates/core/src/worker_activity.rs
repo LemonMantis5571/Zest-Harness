@@ -39,6 +39,29 @@ impl Default for WorkerLimits {
     }
 }
 
+impl WorkerLimits {
+    /// The limits as the run is told them, so a worker can pace its work
+    /// instead of finding out when it is stopped.
+    pub fn prompt_note(&self) -> String {
+        format!(
+            "# Time limits\nThis run is stopped after {} in total, or after {} without any \
+             output or tool activity.",
+            spoken_duration(self.total),
+            spoken_duration(self.idle)
+        )
+    }
+}
+
+fn spoken_duration(duration: Duration) -> String {
+    let secs = duration.as_secs().max(1);
+    let (count, unit) = if secs.is_multiple_of(60) {
+        (secs / 60, "minute")
+    } else {
+        (secs, "second")
+    };
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
+}
+
 /// Progress record for one worker or reviewer run.
 pub struct WorkerActivity {
     limits: WorkerLimits,
@@ -244,6 +267,21 @@ pub async fn watchdog(activity: &WorkerActivity) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_note_states_both_limits() {
+        assert_eq!(
+            WorkerLimits::default().prompt_note(),
+            "# Time limits\nThis run is stopped after 60 minutes in total, or after 15 minutes \
+             without any output or tool activity."
+        );
+        let odd = WorkerLimits {
+            total: Duration::from_secs(90),
+            idle: Duration::from_secs(60),
+        };
+        assert!(odd.prompt_note().contains("after 90 seconds in total"));
+        assert!(odd.prompt_note().contains("after 1 minute without"));
+    }
 
     #[tokio::test]
     async fn idle_limit_fires_unless_progress_keeps_arriving() {

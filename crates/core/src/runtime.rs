@@ -21,15 +21,16 @@ use crate::provider::normalize_effort;
 use crate::provider::registry::{ProviderRegistry, Skipped};
 use crate::provider::SystemPrompt;
 use crate::skills::SkillSet;
-use crate::tools::approval::{AllowApprover, ApprovalMode, ApprovalPolicy, Approver, DenyApprover};
+use crate::tools::approval::{ApprovalMode, ApprovalPolicy, Approver, DenyApprover};
+use crate::tools::bash::Bash;
 use crate::tools::consult_advisor::ConsultAdvisor;
 use crate::tools::external_agent::ExternalAgent;
 use crate::tools::question::{DenyQuestioner, Questioner};
 use crate::tools::spill::{SpillPolicy, SpillStore};
 use crate::tools::{
     register_browser_tool, register_exec_tools_with_jobs, register_job_tools,
-    register_question_tool, register_read_tools, register_skill_tools, register_write_tools,
-    BrowserAdapter, FeatureDelegator, ToolRegistry,
+    register_question_tool, register_read_tools, register_skill_tools, register_todo_tool,
+    register_write_tools, BrowserAdapter, FeatureDelegator, ToolRegistry,
 };
 use crate::usage::Ledger;
 
@@ -451,20 +452,39 @@ impl RuntimeBuilder {
             .clone()
             .unwrap_or_else(|| crate::thread::new_id("session"));
         let mut base_system = if provider_owns_agent_loop {
+            let owned_default = match config.providers.get(&provider_id) {
+                Some(crate::config::ProviderConfig::ClaudeCode { .. }) => {
+                    crate::prompt::CLAUDE_CODE_PARENT_SYSTEM
+                }
+                _ => crate::prompt::PROVIDER_OWNED_PARENT_SYSTEM,
+            };
             match self.system {
                 // The CLI and desktop deliberately pass the normal Zest base
                 // prompt into every runtime. It describes Zest's local tools,
-                // which Claude Code owns itself, so replace that exact default
-                // with the parent-provider guidance.
-                Some(system) if system == DEFAULT_SYSTEM => {
-                    crate::prompt::CLAUDE_CODE_PARENT_SYSTEM.to_string()
-                }
+                // which CLI-owned providers replace with their own tool loop,
+                // so swap that exact default for the parent-provider guidance.
+                Some(system) if system == DEFAULT_SYSTEM => owned_default.to_string(),
                 Some(system) => system,
-                None => crate::prompt::CLAUDE_CODE_PARENT_SYSTEM.to_string(),
+                None => owned_default.to_string(),
             }
         } else {
             self.system.unwrap_or_else(|| DEFAULT_SYSTEM.to_string())
         };
+        if !provider_owns_agent_loop {
+            if config.tools.max_steps > 0 {
+                base_system.push_str("\n\n");
+                base_system.push_str(&crate::prompt::step_limit_system(config.tools.max_steps));
+            }
+            let role_note = match self.role {
+                RuntimeRole::Parent => None,
+                RuntimeRole::DelegationWorker => Some(crate::prompt::DELEGATED_WORKER_SYSTEM),
+                RuntimeRole::DelegationReviewer => Some(crate::prompt::DELEGATED_REVIEWER_SYSTEM),
+            };
+            if let Some(note) = role_note {
+                base_system.push_str("\n\n");
+                base_system.push_str(note);
+            }
+        }
         if external_delegate_enabled {
             base_system.push_str("\n\n");
             base_system.push_str(crate::prompt::EXTERNAL_DELEGATION_SYSTEM);
@@ -505,6 +525,9 @@ impl RuntimeBuilder {
             SystemPrompt::new(composed).with_volatile(env_context(&root))
         };
 
+        let todo_store: Option<crate::tools::todo::TodoStore> = (!provider_owns_agent_loop
+            && self.role != RuntimeRole::DelegationReviewer)
+            .then(Arc::default);
         let mut worker_tools = ToolRegistry::new();
         if !provider_owns_agent_loop {
             register_read_tools(&mut worker_tools, &root)
@@ -514,12 +537,16 @@ impl RuntimeBuilder {
                     .map_err(|e| HarnessError::Other(format!("register write tools: {e}")))?;
             }
             register_skill_tools(&mut worker_tools, skills.clone());
+            if let Some(store) = &todo_store {
+                register_todo_tool(&mut worker_tools, store.clone());
+            }
         }
 
-        // `bash` is deliberately *not* in `worker_tools`. A delegated worker
-        // runs on a different provider to think about something; letting it
-        // also run shell commands widens the blast radius for no benefit that
-        // the parent conversation cannot already provide.
+        // Parent chats get `bash` + background job controls; isolated native
+        // workers get foreground `bash` only (under `Auto` + `DenyApprover`,
+        // so argv-spawned verification commands auto-run while arbitrary shell
+        // commands, background servers, external `cwd`, and sensitive paths are
+        // refused). Reviewers remain strictly read-only.
         let mut tools = worker_tools.clone();
         if !provider_owns_agent_loop && is_parent {
             if let Some(browser) = self.browser {
@@ -540,6 +567,15 @@ impl RuntimeBuilder {
             } else {
                 register_job_tools(&mut tools, jobs, self.job_owner.clone());
             }
+        } else if self.role == RuntimeRole::DelegationWorker
+            && !provider_owns_agent_loop
+            && self.register_exec
+            && config.tools.bash.enabled
+        {
+            let bash = Bash::new(&root)
+                .map_err(|e| HarnessError::Other(format!("register worker bash: {e}")))?
+                .with_settings(config.tools.bash.settings());
+            tools.register(Arc::new(bash));
         }
 
         // Zest-owned MCP servers, and only for a provider whose agent loop Zest
@@ -564,7 +600,7 @@ impl RuntimeBuilder {
                 // expect its tools, and would otherwise only learn they are
                 // missing from the model failing to use them.
                 warnings.push(format!(
-                    "No tools loaded for the MCP server{} {}. Check {} in Customize → MCPs.",
+                    "No tools loaded for the MCP server{} {}. Check {} in Customize > MCP servers.",
                     if uncatalogued.len() == 1 { "" } else { "s" },
                     uncatalogued.join(", "),
                     if uncatalogued.len() == 1 {
@@ -626,7 +662,7 @@ impl RuntimeBuilder {
         }
 
         let approver = if self.role == RuntimeRole::DelegationWorker {
-            Arc::new(AllowApprover) as Arc<dyn Approver>
+            Arc::new(DenyApprover) as Arc<dyn Approver>
         } else {
             self.approver
                 .unwrap_or_else(|| Arc::new(DenyApprover) as Arc<dyn Approver>)
@@ -635,7 +671,7 @@ impl RuntimeBuilder {
             .questioner
             .unwrap_or_else(|| Arc::new(DenyQuestioner) as Arc<dyn Questioner>);
         let policy = if self.role == RuntimeRole::DelegationWorker {
-            Arc::new(Mutex::new(ApprovalPolicy::new(ApprovalMode::Bypass)))
+            Arc::new(Mutex::new(ApprovalPolicy::new(ApprovalMode::Auto)))
         } else {
             self.policy
                 .unwrap_or_else(|| Arc::new(Mutex::new(ApprovalPolicy::default())))
@@ -647,6 +683,9 @@ impl RuntimeBuilder {
             .with_approver(approver)
             .with_questioner(questioner)
             .with_policy(policy.clone());
+        if let Some(store) = todo_store {
+            agent = agent.with_todo_store(store);
+        }
         let usage_task_kind = match self.role {
             RuntimeRole::Parent => "turn",
             RuntimeRole::DelegationWorker => "worker",
@@ -888,14 +927,21 @@ mod tests {
             "web_search",
             "write_file",
             "edit_file",
+            "apply_patch",
             "read_skill",
+            "todo_write",
         ];
         assert_eq!(first.agent.tool_names(), expected_tool_order);
         assert_eq!(first.agent.tool_names(), second.agent.tool_names());
-        assert_eq!(
-            blake3::hash(first.base_system.as_bytes()).to_hex().as_str(),
-            "1bc4094425d558a7eef2c08ee1829d11124954b3206ae78deb5c6d1dee65a111"
-        );
+        assert!(first.base_system.starts_with(DEFAULT_SYSTEM));
+        // The real step limit is stated up front, in the cached part.
+        assert!(first
+            .base_system
+            .contains(&crate::prompt::step_limit_system(
+                crate::agent::DEFAULT_MAX_STEPS
+            )));
+        assert!(!first.base_system.contains("# Unattended worker"));
+        assert_eq!(first.base_system, second.base_system);
         assert_eq!(
             serde_json::to_value(first.agent.tools_for_model()).unwrap(),
             serde_json::to_value(second.agent.tools_for_model()).unwrap()
@@ -1565,7 +1611,7 @@ provider = "main"
     }
 
     #[test]
-    fn delegated_worker_profile_has_read_write_skills_only() {
+    fn delegated_worker_profile_allows_safe_verification_and_denies_arbitrary_exec() {
         let dir = two_provider_dir("worker-profile");
         let session = RuntimeBuilder::new(&dir)
             .with_config(Config::find(&dir).unwrap())
@@ -1576,10 +1622,59 @@ provider = "main"
         let names = session.agent.tool_names();
         assert!(names.contains(&"read_file"));
         assert!(names.contains(&"write_file"));
+        assert!(names.contains(&"edit_file"));
+        assert!(names.contains(&"apply_patch"));
         assert!(names.contains(&"read_skill"));
-        assert!(!names.contains(&"bash"));
+        assert!(names.contains(&"todo_write"));
+        assert!(names.contains(&"bash"));
+        assert!(!names.contains(&"job_list"));
         assert!(!names.contains(&"delegate_external"));
         assert!(!names.contains(&"ask_user"));
+        // Nobody is there to approve, and the prompt says so.
+        let system = session.agent.system_text();
+        assert!(system.contains("# Unattended worker"), "{system}");
+        assert!(!system.contains("# Read-only reviewer"));
+
+        let policy = session.policy.lock().unwrap();
+        assert_eq!(policy.mode(), ApprovalMode::Auto);
+        // Safe argv verification and ordinary writes auto-run in Auto mode.
+        assert_eq!(
+            policy.decide(
+                "bash",
+                "cargo check",
+                crate::tools::approval::ToolRisk::Exec,
+                true
+            ),
+            crate::tools::approval::PolicyOutcome::Allow
+        );
+        assert_eq!(
+            policy.decide(
+                "write_file",
+                "src/lib.rs",
+                crate::tools::approval::ToolRisk::Write,
+                false
+            ),
+            crate::tools::approval::PolicyOutcome::Allow
+        );
+        // Arbitrary shell commands and sensitive paths ask, which hits DenyApprover.
+        assert_eq!(
+            policy.decide(
+                "bash",
+                "rm -rf target",
+                crate::tools::approval::ToolRisk::Exec,
+                false
+            ),
+            crate::tools::approval::PolicyOutcome::Ask
+        );
+        assert_eq!(
+            policy.decide(
+                "write_file",
+                ".env",
+                crate::tools::approval::ToolRisk::Sensitive,
+                false
+            ),
+            crate::tools::approval::PolicyOutcome::Ask
+        );
     }
 
     #[test]
@@ -1597,6 +1692,10 @@ provider = "main"
         assert!(!names.contains(&"write_file"));
         assert!(!names.contains(&"bash"));
         assert!(!names.contains(&"delegate_external"));
+        // The base prompt lists tools a reviewer lacks; the role note corrects it.
+        let system = session.agent.system_text();
+        assert!(system.contains("# Read-only reviewer"), "{system}");
+        assert!(!system.contains("# Unattended worker"));
     }
 
     #[test]

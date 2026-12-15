@@ -35,6 +35,17 @@ pub struct Project {
 }
 
 impl Project {
+    /// Reloads `zest.toml` and the MCP slash commands after a settings page edited them.
+    /// Open chats keep the configuration they started with.
+    pub fn reload_config(&mut self) -> Result<()> {
+        if self.demo {
+            return Ok(());
+        }
+        self.config = Config::find(&self.config_root)?;
+        self.mcp = mcp_slashes(&self.config.mcp, &McpCatalog::load());
+        Ok(())
+    }
+
     pub fn open(path: PathBuf, demo: bool) -> Result<Self> {
         let registry_dir = if demo {
             path.join(".zest/demo-desktop")
@@ -107,6 +118,10 @@ impl Project {
             .or_else(|| self.config.providers.keys().next().cloned())
             .unwrap_or_default()
     }
+
+    pub fn list_commands(&self) -> Vec<zest_core::commands::SlashCommand> {
+        zest_core::commands::list_slash_commands(&self.skills, &self.mcp)
+    }
 }
 
 struct BoardNotifier(tokio::sync::watch::Sender<()>);
@@ -126,10 +141,15 @@ pub struct Selection {
 #[derive(Clone)]
 pub struct Chat {
     browser: Arc<crate::web_content::Browser>,
+    /// Acquire before the thread lock for any transcript write. Streaming
+    /// checkpoints can then release the thread lock during disk I/O.
+    transcript_writer: Arc<Mutex<()>>,
+    inbox: InputInbox,
     pub project: Project,
     pub thread: Arc<Mutex<Thread>>,
     pub options: Arc<Mutex<Selection>>,
     pub policy: Arc<Mutex<ApprovalPolicy>>,
+    pub context_meter: Arc<Mutex<Option<crate::context_meter::ContextUsageView>>>,
 }
 
 fn error(message: impl ToString) -> HarnessError {
@@ -153,7 +173,16 @@ impl Chat {
             .config
             .default_target()
             .filter(|t| t.provider == provider);
-        let prefs = ProjectSessionState::load(&project.path, &provider).get(&provider);
+        let session_state = ProjectSessionState::load(&project.path, &provider);
+        let prefs = session_state.get(&provider);
+        // Real projects default to Auto (edits and verification checks run
+        // unattended); a saved choice wins. The offline demo stays Manual so
+        // its approval cards remain exercisable.
+        let initial_mode = if project.demo {
+            ApprovalMode::Manual
+        } else {
+            session_state.approval_mode.unwrap_or(ApprovalMode::Auto)
+        };
         let options = Selection {
             provider,
             model: prefs
@@ -165,13 +194,53 @@ impl Chat {
             project,
             thread: Arc::new(Mutex::new(thread)),
             browser: Arc::default(),
+            transcript_writer: Arc::default(),
+            inbox: InputInbox::default(),
             options: Arc::new(Mutex::new(options)),
-            policy: Arc::new(Mutex::new(ApprovalPolicy::new(ApprovalMode::Manual))),
+            policy: Arc::new(Mutex::new(ApprovalPolicy::new(initial_mode))),
+            context_meter: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Formatted `provider · model · effort` line using the provider's real
+    /// default model when no explicit override is chosen, so the composer chip
+    /// displays the actual model name before the first turn runs.
+    pub fn session_label(&self) -> String {
+        let options = self.options.lock().unwrap().clone();
+        let model = options.model.clone().unwrap_or_else(|| {
+            if self.project.demo {
+                "demo".to_string()
+            } else if let Some(entry) = self.project.config.providers.get(&options.provider) {
+                zest_core::descriptor_from_config(&options.provider, entry).default_model
+            } else {
+                zest_core::provider::descriptor_for_picker_id(&options.provider).default_model
+            }
+        });
+        match options.effort.as_deref().filter(|e| !e.is_empty()) {
+            Some(effort) => format!("{}  ·  {}  ·  {}", options.provider, model, effort),
+            None => format!("{}  ·  {}", options.provider, model),
+        }
+    }
+
+    pub fn current_context_usage(&self) -> Option<crate::context_meter::ContextUsageView> {
+        if let Ok(guard) = self.context_meter.lock()
+            && let Some(meter) = guard.as_ref()
+        {
+            return Some(meter.clone());
+        }
+        let (tx, _) = futures::channel::mpsc::unbounded();
+        let (agent, _, _) = self.agent(&tx).ok()?;
+        let checkpoints = self.thread.lock().ok().map_or(0, |t| t.checkpoints.len());
+        let meter = crate::context_meter::estimate_context(&agent, checkpoints);
+        if let Ok(mut guard) = self.context_meter.lock() {
+            *guard = Some(meter.clone());
+        }
+        Some(meter)
     }
 
     // Commit the projection only after the atomic file replacement succeeds.
     pub fn edit<T>(&self, change: impl FnOnce(&mut Thread) -> Result<T>) -> Result<T> {
+        let _writer = self.transcript_writer.lock().map_err(error)?;
         let mut live = self.thread.lock().map_err(error)?;
         let mut next = live.clone();
         let value = change(&mut next)?;
@@ -180,11 +249,93 @@ impl Chat {
         Ok(value)
     }
 
+    fn save_stream_checkpoint(&self) -> Result<()> {
+        let _writer = self.transcript_writer.lock().map_err(error)?;
+        let snapshot = self.thread.lock().map_err(error)?.clone();
+        self.project.store.save(&snapshot)
+    }
+
+    /// Restores the conversation to a checkpoint in place: later messages and checkpoints are
+    /// discarded and the provider session is dropped. Files the agent changed are not touched.
+    /// Returns the checkpoint's label.
+    pub fn rewind(&self, checkpoint_id: &str) -> Result<String> {
+        let _writer = self.transcript_writer.lock().map_err(error)?;
+        let mut live = self.thread.lock().map_err(error)?;
+        let label = live
+            .checkpoints
+            .iter()
+            .find(|checkpoint| checkpoint.id == checkpoint_id)
+            .map(|checkpoint| checkpoint.label.clone())
+            .ok_or_else(|| HarnessError::Other("That checkpoint is not part of this chat.".into()))?;
+        *live = self.project.store.rewind_to_checkpoint(&live, checkpoint_id)?;
+        Ok(label)
+    }
+
+    /// Takes a sent user message back so it can be edited: the conversation returns to just
+    /// before it (the message and everything after it are discarded, like a rewind), and the
+    /// message's text is returned for the composer. Files the agent changed are not touched.
+    pub fn edit_message(&self, message_id: &str) -> Result<String> {
+        let _writer = self.transcript_writer.lock().map_err(error)?;
+        let mut live = self.thread.lock().map_err(error)?;
+        let text = live
+            .messages
+            .iter()
+            .find_map(|message| match message {
+                StoredMessage::User { id, text, .. } if id == message_id => Some(text.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| HarnessError::Other("Only your own messages can be edited.".into()))?;
+        *live = self.project.store.rewind_before_user_message(&live, message_id)?;
+        Ok(text)
+    }
+
     pub fn enqueue(&self, text: &str, files: Vec<ThreadInputAttachment>) -> Result<ThreadInput> {
         self.edit(|t| {
             t.enqueue_input(ThreadInputTarget::Followup, text, files)
                 .map_err(error)
         })
+    }
+
+    /// Persist a step-scoped steering instruction and push it into the active
+    /// turn's live [`InputInbox`] so the agent claims it before its next round.
+    pub fn steer(&self, text: &str, files: Vec<ThreadInputAttachment>) -> Result<ThreadInput> {
+        let input = self.edit(|t| {
+            t.enqueue_input(ThreadInputTarget::Steer, text, files)
+                .map_err(error)
+        })?;
+        self.inbox.enqueue(input.clone());
+        Ok(input)
+    }
+
+    /// Promote an already-queued followup into a live mid-turn steer.
+    pub fn promote_to_steer(&self, input_id: &str) -> Result<Option<ThreadInput>> {
+        let promoted = self.edit(|t| {
+            let Some(item) = t.pending_inputs.iter_mut().find(|p| p.id == input_id) else {
+                return Ok(None);
+            };
+            item.target = ThreadInputTarget::Steer;
+            Ok(Some(item.clone()))
+        })?;
+        if let Some(input) = promoted.as_ref() {
+            self.inbox.enqueue(input.clone());
+        }
+        Ok(promoted)
+    }
+
+    pub fn update_queued_input(&self, input_id: &str, text: &str) -> Result<bool> {
+        let updated = self.edit(|t| t.update_input(input_id, text).map_err(error))?;
+        if updated {
+            self.inbox.update_text(input_id, text);
+        }
+        Ok(updated)
+    }
+
+    pub fn remove_queued_input(&self, input_id: &str) -> Result<bool> {
+        let removed = self.edit(|t| Ok(t.remove_input(input_id)))?;
+        if removed {
+            self.inbox.remove(input_id);
+        }
+        Ok(removed)
     }
 
     pub fn bridge(&self) -> Bridge {
@@ -261,7 +412,7 @@ impl Chat {
                         options.provider
                     ))
                 })?;
-            let mut builder = RuntimeBuilder::new(&self.project.path)
+            let builder = RuntimeBuilder::new(&self.project.path)
                 .with_config(self.project.config.clone())
                 .with_provider(&options.provider)
                 .with_approver(host.clone())
@@ -273,15 +424,31 @@ impl Chat {
                 .with_policy(self.policy.clone())
                 .with_job_owner(&thread_id)
                 .with_parent_thread_id(&thread_id);
-            if let Some(model) = &options.model {
-                builder = builder.with_model(model);
-            }
-            if let Some(effort) = &options.effort {
-                builder = builder.with_effort(effort);
-            }
-            let session = builder.build()?;
+            // Remembered, not explicit: the choice is usually restored from
+            // disk, and the picker only offers what the catalogue lists. A
+            // model Codex or Claude stopped listing moves to its successor (or
+            // the default) instead of refusing every turn in the chat.
+            let session = builder
+                .with_remembered_options(options.model.clone(), options.effort.clone())
+                .build()?;
             for warning in session.warnings {
                 emit(events, EvKind::Notice(warning));
+            }
+            if options.model.as_deref() != Some(session.model.as_str())
+                && options.model.is_some()
+            {
+                // Keep the chip, the next turn and the saved choice on the model
+                // that actually ran, so the move is announced once, not per chat.
+                let mut current = self.options.lock().map_err(error)?;
+                current.model = Some(session.model.clone());
+                current.effort = Some(session.effort.clone()).filter(|e| !e.is_empty());
+                let mut prefs = ProjectSessionState::load(&self.project.path, &options.provider);
+                let saved = prefs.providers.entry(options.provider.clone()).or_default();
+                saved.model = current.model.clone();
+                saved.effort = current.effort.clone();
+                if let Err(e) = prefs.save(&self.project.path) {
+                    emit(events, EvKind::Notice(format!("Could not save the model choice: {e}")));
+                }
             }
             (session.agent, cfg.kind_tag())
         };
@@ -354,18 +521,30 @@ impl Chat {
         let user = new_id("user");
         let run = new_id("turn");
         let lifecycle = ChatPersistence::open(&self.project.path)?;
-        let content = self.edit(|t| {
+        let (content, active_goal_criteria) = self.edit(|t| {
             t.ensure_provider(&provider).map_err(error)?;
             t.ensure_provider_kind(kind).map_err(error)?;
             let input = t
                 .claim_input(input_id)
                 .ok_or_else(|| error("Queued message no longer exists"))?;
             let files: Vec<_> = input.attachments.into_iter().map(to_attachment).collect();
-            let mut expanded = expand_command(&input.text, &self.project.skills, &self.project.mcp);
+            let raw_text = match parse_goal_command(&input.text) {
+                Some(GoalCommand::Set(criteria)) => criteria,
+                _ => input.text.as_str(),
+            };
+            let mut expanded = expand_command(raw_text, &self.project.skills, &self.project.mcp);
             if expanded.command.is_none()
                 && self.policy.lock().map_err(error)?.mode() == ApprovalMode::Plan
             {
-                expanded = expand_command_as(&input.text, &self.project.skills, "plan");
+                expanded = expand_command_as(raw_text, &self.project.skills, "plan");
+            }
+            let active_criteria = t
+                .active_goal
+                .as_ref()
+                .filter(|g| !g.paused)
+                .map(|g| g.criteria.clone());
+            if let Some(criteria) = &active_criteria {
+                expanded.prompt = frame_goal_prompt(criteria, &expanded.prompt);
             }
             let blocks = attachments::build_user_content(&expanded.prompt, &files);
             if blocks.is_empty() {
@@ -384,8 +563,9 @@ impl Chat {
             t.record_event(ThreadEventKind::TurnStarted {
                 turn_id: run.clone(),
             });
-            Ok(blocks)
+            Ok((blocks, active_criteria))
         })?;
+        agent = agent.with_goal(active_goal_criteria.clone());
         let recorded = match lifecycle.runs.create_or_resume_for_turn(
             &run,
             &self.thread.lock().map_err(error)?.id,
@@ -412,7 +592,8 @@ impl Chat {
             )),
         );
         let mut last_save = Instant::now();
-        let mut write_failed = false;
+        let mut checkpoint: Option<tokio::task::JoinHandle<()>> = None;
+        let checkpoint_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut has_text = false;
         let mut round_break = false;
         let mut on_event = |event: StreamEvent<'_>| {
@@ -429,47 +610,102 @@ impl Chat {
                 }
                 return;
             }
-            let mut t = self.thread.lock().expect("thread");
-            match &event {
-                StreamEvent::ToolCallStart { .. } if has_text => round_break = true,
-                StreamEvent::Text(s) if !s.trim().is_empty() => {
-                    if round_break && !s.starts_with('\n') {
-                        t.apply_text_delta(&assistant, "\n\n");
-                        emit(events, EvKind::Text("\n\n".into()));
+            {
+                let mut t = self.thread.lock().expect("thread");
+                match &event {
+                    StreamEvent::ToolCallStart { .. } if has_text => round_break = true,
+                    StreamEvent::Text(s) if !s.trim().is_empty() => {
+                        if round_break && !s.starts_with('\n') {
+                            t.apply_text_delta(&assistant, "\n\n");
+                            emit(events, EvKind::Text("\n\n".into()));
+                        }
+                        has_text = true;
+                        round_break = false;
                     }
-                    has_text = true;
-                    round_break = false;
+                    _ => {}
                 }
-                _ => {}
-            }
-            if let Some(ui) = apply(&mut t, &assistant, event) {
-                emit(events, ui);
-            }
-            if last_save.elapsed() >= Duration::from_millis(250) {
-                if let Err(e) = self.project.store.save(&t) {
-                    if !write_failed {
-                        emit(events, EvKind::Notice(e.to_string()));
-                    }
-                    write_failed = true;
+                if let Some(ui) = apply(&mut t, &assistant, event) {
+                    emit(events, ui);
                 }
+            }
+            if last_save.elapsed() >= Duration::from_millis(250)
+                && checkpoint.as_ref().is_none_or(|task| task.is_finished())
+            {
                 last_save = Instant::now();
+                let chat = self.clone();
+                let events = events.clone();
+                let failed = checkpoint_failed.clone();
+                checkpoint = Some(tokio::task::spawn_blocking(move || {
+                    if let Err(e) = chat.save_stream_checkpoint()
+                        && !failed.swap(true, std::sync::atomic::Ordering::Relaxed)
+                    {
+                        emit(&events, EvKind::Notice(e.to_string()));
+                    }
+                }));
             }
         };
+        {
+            let chat_for_claim = self.clone();
+            let events_for_claim = events.clone();
+            self.inbox.set_claim_observer(Arc::new(move |claimed| {
+                for input in claimed {
+                    if let Ok(mut t) = chat_for_claim.thread.lock() {
+                        let _ = t.claim_input(&input.id);
+                    }
+                    emit(
+                        &events_for_claim,
+                        EvKind::SteerApplied {
+                            id: input.id,
+                            text: input.text,
+                        },
+                    );
+                }
+            }));
+        }
         let result = agent
-            .send_blocks_cancellable(content, &mut on_event, Some(cancel))
+            .send_blocks_cancellable_with_inbox(content, &mut on_event, Some(cancel), Some(&self.inbox))
             .await
             .map_err(provider_failure);
+        if let Some(task) = checkpoint
+            && let Err(e) = task.await
+        {
+            emit(events, EvKind::Notice(format!("Transcript checkpoint failed: {e}")));
+        }
+        let mut goal_completed = false;
         let checkpoints = {
+            let _writer = self.transcript_writer.lock().map_err(error)?;
             let mut t = self.thread.lock().map_err(error)?;
             match &result {
                 Ok(()) => {
                     t.apply_done(&assistant);
                     t.set_agent_messages(agent.messages_for_persist());
                     t.provider_session = agent.provider_session();
+                    if active_goal_criteria.is_some() {
+                        let cli_met = t
+                            .messages
+                            .last()
+                            .is_some_and(|m| m.searchable_text().contains(GOAL_MET_MARKER));
+                        if agent.goal_satisfied() || cli_met {
+                            t.active_goal = None;
+                            goal_completed = true;
+                        }
+                    }
                 }
                 Err(e) => {
                     t.terminalize_interrupted();
                     t.apply_error(&assistant, &e.to_string());
+                    // The agent committed the completed part of the turn, closed with an
+                    // interruption note: tools may already have changed files, so the next turn
+                    // must see it. The agent decides whether the provider session survives: a
+                    // CLI provider keeps it after a Stop, which it recorded itself; anything
+                    // else starts over.
+                    t.set_agent_messages(agent.messages_for_persist());
+                    t.provider_session = agent.provider_session();
+                    if cancel.is_cancelled()
+                        && let Some(goal) = t.active_goal.as_mut()
+                    {
+                        goal.paused = true;
+                    }
                 }
             }
             let status = if cancel.is_cancelled() {
@@ -509,12 +745,18 @@ impl Chat {
             t.checkpoints.len()
         };
         let mut meter = crate::context_meter::estimate_context(&agent, checkpoints);
+        if goal_completed {
+            emit(events, EvKind::Notice("Goal completed.".into()));
+        }
         if result.is_ok() && meter.should_auto_compact && !cancel.is_cancelled() {
             emit(events, EvKind::Notice("Compacting context…".into()));
             match self.compact_agent(&mut agent, events, cancel).await {
                 Ok(()) => meter = crate::context_meter::estimate_context(&agent, checkpoints + 1),
                 Err(e) => emit(events, EvKind::Notice(format!("Compaction: {e}"))),
             }
+        }
+        if let Ok(mut guard) = self.context_meter.lock() {
+            *guard = Some(meter.clone());
         }
         let source = if meter.source == "estimate" {
             "estimated"
@@ -642,6 +884,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delayed_stream_checkpoint_keeps_a_followup_queued_during_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open(dir.path().into(), true).unwrap();
+        let chat = Chat::new(project, Thread::new());
+        let id = chat.thread.lock().unwrap().id.clone();
+        let (resume, delayed) = std::sync::mpsc::channel();
+        let writer = chat.clone();
+        let checkpoint = std::thread::spawn(move || {
+            delayed.recv().unwrap();
+            writer.save_stream_checkpoint()
+        });
+        let input = chat.enqueue("Keep this queued", vec![]).unwrap();
+        resume.send(()).unwrap();
+        checkpoint.join().unwrap().unwrap();
+        assert_eq!(chat.project.store.load(&id).unwrap().pending_inputs[0].id, input.id);
+    }
+
+    #[test]
     fn unavailable_provider_leaves_the_input_queued_for_retry() {
         let dir = tempfile::tempdir().unwrap();
         let mut project = Project::open(dir.path().into(), true).unwrap();
@@ -659,6 +919,142 @@ mod tests {
         assert!(saved.agent_messages.is_empty());
     }
 
+    /// A chat whose remembered model the provider stopped listing still runs:
+    /// it moves to a model the provider offers instead of refusing every turn.
+    #[test]
+    fn a_model_the_provider_no_longer_lists_moves_instead_of_refusing() {
+        const KEY: &str = "ZEST_NATIVE_TEST_STALE_MODEL_KEY";
+        // SAFETY: a variable only this test reads.
+        unsafe { std::env::set_var(KEY, "test-key") };
+        let dir = tempfile::tempdir().unwrap();
+        let mut project = Project::open(dir.path().into(), true).unwrap();
+        project.demo = false;
+        project.config.providers.insert(
+            "anthropic".into(),
+            zest_core::config::ProviderConfig::Anthropic {
+                api_key_env: KEY.into(),
+                model: None,
+                credential: None,
+            },
+        );
+        let chat = Chat::new(project, Thread::new());
+        *chat.options.lock().unwrap() = Selection {
+            provider: "anthropic".into(),
+            model: Some("claude-retired-1".into()),
+            effort: None,
+        };
+        let (events, mut rx) = mpsc::unbounded();
+        assert!(chat.agent(&events).is_ok(), "the stale model refused the turn");
+        let model = chat.options.lock().unwrap().model.clone().unwrap();
+        assert_ne!(model, "claude-retired-1");
+        let saved = ProjectSessionState::load(&chat.project.path, "anthropic");
+        assert_eq!(saved.get("anthropic").model.as_deref(), Some(model.as_str()), "the move was not saved");
+        let mut notices = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let EvKind::Notice(text) = ev.kind {
+                notices.push(text);
+            }
+        }
+        assert!(
+            notices.iter().any(|n| n.contains("claude-retired-1")),
+            "the move was not announced: {notices:?}"
+        );
+    }
+
+    #[test]
+    fn rewind_restores_a_checkpoint_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open(dir.path().into(), true).unwrap();
+        let chat = Chat::new(project, Thread::new());
+        let (events, _rx) = mpsc::unbounded();
+        for text in ["First question", "Second question"] {
+            let input = chat.enqueue(text, vec![]).unwrap();
+            executor()
+                .block_on(chat.run(&input.id, &events, &CancelToken::new()))
+                .unwrap();
+        }
+        let (before_second, kept) = {
+            let t = chat.thread.lock().unwrap();
+            assert_eq!(t.checkpoints.len(), 2, "one checkpoint before each turn");
+            (t.checkpoints[1].id.clone(), t.checkpoints[1].message_count)
+        };
+
+        assert_eq!(chat.rewind(&before_second).unwrap(), "Before turn");
+
+        let id = chat.thread.lock().unwrap().id.clone();
+        let saved = chat.project.store.load(&id).unwrap();
+        assert_eq!(saved.messages.len(), kept, "the second turn is gone");
+        assert_eq!(saved.messages[0].searchable_text(), "First question");
+        assert_eq!(saved.checkpoints.len(), 2, "checkpoints up to the restored one stay");
+        assert_eq!(saved.provider_session, None);
+        assert_eq!(chat.thread.lock().unwrap().messages.len(), kept, "the open chat matches");
+        assert!(chat.rewind("not-a-checkpoint").is_err());
+    }
+
+    #[test]
+    fn editing_a_message_returns_to_just_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open(dir.path().into(), true).unwrap();
+        let chat = Chat::new(project, Thread::new());
+        let (events, _rx) = mpsc::unbounded();
+        for text in ["First question", "Second question"] {
+            let input = chat.enqueue(text, vec![]).unwrap();
+            executor()
+                .block_on(chat.run(&input.id, &events, &CancelToken::new()))
+                .unwrap();
+        }
+        let user_ids: Vec<String> = chat
+            .thread
+            .lock()
+            .unwrap()
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                StoredMessage::User { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(user_ids.len(), 2);
+
+        assert_eq!(chat.edit_message(&user_ids[1]).unwrap(), "Second question");
+        let id = chat.thread.lock().unwrap().id.clone();
+        let saved = chat.project.store.load(&id).unwrap();
+        assert_eq!(saved.messages.len(), 2, "only the first turn is left");
+        assert_eq!(saved.messages[0].searchable_text(), "First question");
+        assert_eq!(saved.provider_session, None);
+
+        assert_eq!(chat.edit_message(&user_ids[0]).unwrap(), "First question");
+        assert!(chat.thread.lock().unwrap().messages.is_empty(), "editing the first message empties the chat");
+        assert!(chat.edit_message("not-a-message").is_err());
+    }
+
+    #[test]
+    fn a_stopped_turn_keeps_its_interrupted_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open(dir.path().into(), true).unwrap();
+        let chat = Chat::new(project, Thread::new());
+        chat.thread.lock().unwrap().provider_session =
+            Some(zest_core::provider::ProviderSessionRef::CursorAcp { session_id: "stale".into() });
+        let input = chat.enqueue("Explain the stop button", vec![]).unwrap();
+        let (events, _rx) = mpsc::unbounded();
+        let cancel = CancelToken::new();
+        let stopper = cancel.clone();
+        // The demo provider streams a word every 35 ms, so this stops it partway through.
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            stopper.cancel();
+        });
+        let result = executor().block_on(chat.run(&input.id, &events, &cancel));
+        assert!(matches!(result, Err(HarnessError::Cancelled)), "{result:?}");
+
+        let id = chat.thread.lock().unwrap().id.clone();
+        let saved = chat.project.store.load(&id).unwrap();
+        let wire = serde_json::to_string(&saved.agent_messages).unwrap();
+        assert!(wire.contains("Explain the stop button"), "the user message is kept: {wire}");
+        assert!(wire.contains("this turn was interrupted"), "the interruption note is kept: {wire}");
+        assert_eq!(saved.provider_session, None, "an API provider's session does not survive a Stop");
+    }
+
     #[test]
     fn provider_transport_details_stay_out_of_chat_errors() {
         let err = HarnessError::Stream {
@@ -667,6 +1063,50 @@ mod tests {
         };
         assert!(!provider_failure(err).to_string().contains("private transport diagnostic"));
         assert!(matches!(provider_failure(HarnessError::Cancelled), HarnessError::Cancelled));
+    }
+
+    #[test]
+    fn real_projects_default_to_auto_and_honor_saved_approval_mode_while_demo_stays_manual() {
+        let demo_dir = tempfile::tempdir().unwrap();
+        let demo_project = Project::open(demo_dir.path().into(), true).unwrap();
+        let demo_chat = Chat::new(demo_project, Thread::new());
+        assert_eq!(demo_chat.policy.lock().unwrap().mode(), ApprovalMode::Manual);
+
+        let real_dir = tempfile::tempdir().unwrap();
+        let registry_dir = tempfile::tempdir().unwrap();
+        let real_project = Project::open_with_registry(real_dir.path().into(), false, registry_dir.path().into()).unwrap();
+        let default_chat = Chat::new(real_project.clone(), Thread::new());
+        assert_eq!(default_chat.policy.lock().unwrap().mode(), ApprovalMode::Auto);
+
+        let mut state = ProjectSessionState::load(&real_project.path, "");
+        state.set_approval_mode(ApprovalMode::AcceptEdits);
+        state.save(&real_project.path).unwrap();
+        let saved_chat = Chat::new(real_project, Thread::new());
+        assert_eq!(saved_chat.policy.lock().unwrap().mode(), ApprovalMode::AcceptEdits);
+    }
+
+    #[test]
+    fn steer_and_promote_to_steer_persist_and_feed_the_live_inbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open(dir.path().into(), true).unwrap();
+        let chat = Chat::new(project, Thread::new());
+
+        let steer = chat.steer("Focus on tests first", vec![]).unwrap();
+        assert_eq!(steer.target, ThreadInputTarget::Steer);
+        let claimed = chat.inbox.claim_next_step();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, steer.id);
+
+        let followup = chat.enqueue("Also update docs", vec![]).unwrap();
+        assert_eq!(followup.target, ThreadInputTarget::Followup);
+        assert!(chat.inbox.claim_next_step().is_empty());
+
+        let promoted = chat
+            .promote_to_steer(&followup.id)
+            .unwrap()
+            .expect("queued followup should promote");
+        assert_eq!(promoted.target, ThreadInputTarget::Steer);
+        assert_eq!(chat.inbox.claim_next_step().len(), 1);
     }
 }
 #[async_trait::async_trait]

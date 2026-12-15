@@ -40,6 +40,7 @@ fn offline_workspace_smoke() {
     let project_state = Project::open(project.path().to_owned(), true).unwrap();
     let mut app = gpui::TestAppContext::single();
     app.update(composer::bind_keys);
+    app.update(review::bind_keys);
     let window = app.open_window(size(px(1150.), px(790.)), |w, cx| {
         Workspace::new(project_state, w, cx)
     });
@@ -55,6 +56,21 @@ fn offline_workspace_smoke() {
         );
         // Tokio, Git and the delegation subprocess use real time. Advance
         // GPUI's simulated clock at their pace while their results arrive.
+        std::thread::sleep(tick);
+        app.executor().advance_clock(tick);
+    }
+    // Close the window before quitting. Dropping each chat's Bridge ends its Tokio task, which
+    // drops the event sender and wakes the window's receiver from a Tokio thread. If that wake
+    // lands while `quit` is shutting the app down, GPUI's test scheduler deadlocks (each side
+    // waits on a lock the other holds), so let those wakes arrive while the app still runs.
+    app.update(|cx| {
+        for window in cx.windows() {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        }
+    });
+    let drain = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < drain {
+        app.run_until_parked();
         std::thread::sleep(tick);
         app.executor().advance_clock(tick);
     }
@@ -227,6 +243,51 @@ pub(super) async fn check(handle: WindowHandle<Workspace>, cx: &mut AsyncApp) {
         committed_report.contains("+Approved in GPUI"),
         "{committed_report}"
     );
+    // Rejecting a hunk in Changes and reverting takes exactly that edit back out.
+    let ignore = project_path.join(".gitignore");
+    let baseline = std::fs::read_to_string(&ignore).unwrap();
+    std::fs::write(&ignore, format!("{baseline}review-scratch/\n")).unwrap();
+    assert!(changes(handle, cx).await.contains("+review-scratch/"));
+    let ignore_hunk = handle
+        .update(cx, |ws, w, cx| {
+            // "All changed files": the review, its counts and the revert cover both files.
+            ws.changes.selected_file = None;
+            let review = &mut ws.changes.review;
+            assert_eq!(review.tally(None), (0, 0, 2), "demo.txt and .gitignore");
+            assert_eq!(review.tally(Some(".gitignore")), (0, 0, 1));
+            let ids = review.hunk_ids(".gitignore");
+            review.set(&ids[0], None, None);
+            w.focus(&ws.changes.review_focus, cx);
+            cx.notify();
+            ids[0].clone()
+        })
+        .unwrap();
+    // Draw the review so its key context is on the focus path, then decide by keyboard.
+    settle(cx, 50).await;
+    cx.update_window(handle.into(), |_, w, cx| w.dispatch_keystroke(key("r"), cx))
+        .unwrap();
+    assert_eq!(
+        handle
+            .update(cx, |ws, _, _| ws.changes.review.rejected_by_file(None))
+            .unwrap(),
+        vec![(".gitignore".to_string(), vec![ignore_hunk])]
+    );
+    cx.update_window(handle.into(), |_, w, cx| w.dispatch_keystroke(key("enter"), cx))
+        .unwrap();
+    for _ in 0..150 {
+        let idle = handle
+            .update(cx, |ws, _, _| ws.changes.busy_action.is_none())
+            .unwrap();
+        if idle {
+            break;
+        }
+        settle(cx, 50).await;
+    }
+    assert_eq!(std::fs::read_to_string(&ignore).unwrap(), baseline);
+    assert_eq!(changes(handle, cx).await, committed_report);
+    assert!(handle
+        .update(cx, |ws, _, _| ws.changes.review.rejected_by_file(None).is_empty())
+        .unwrap());
     // A split opened after the commit has its own baseline, independent of the first chat.
     handle
         .update(cx, |ws, w, cx| {
@@ -346,6 +407,24 @@ pub(super) async fn check(handle: WindowHandle<Workspace>, cx: &mut AsyncApp) {
                     .content
                     .contains("Approved in GPUI")
             );
+            // The Workbench beside the chat: a full page moves there with its
+            // tool, the preview survives the move, and the toggle closes it.
+            ws.toggle_dock(w, cx);
+            assert_eq!((ws.panel, ws.dock), (Panel::Chat, Some(Panel::Files)));
+            assert!(ws.preview.is_some(), "moving the page beside the chat keeps its file");
+            assert!(ws.shows(Panel::Files) && !ws.shows(Panel::Jobs));
+            ws.open_dock(Panel::Jobs, w, cx);
+            assert_eq!(ws.dock, Some(Panel::Jobs));
+            let _ = ws.panel_body_for(Panel::Jobs, "dock-body", cx);
+            ws.page(Panel::Settings, w, cx);
+            assert!(!ws.shows(Panel::Jobs), "a page hides the panel");
+            ws.page(Panel::Chat, w, cx);
+            assert_eq!(ws.dock, Some(Panel::Jobs), "and it is back with the chat");
+            ws.toggle_dock(w, cx);
+            assert_eq!(ws.dock, None);
+            ws.toggle_dock(w, cx);
+            assert_eq!(ws.dock, Some(Panel::Jobs), "the toggle reopens the last tool");
+            ws.close_dock(cx);
             ws.page(Panel::Search, w, cx);
             ws.filter.update(cx, |f, cx| {
                 f.replace_text_in_range(None, "Second native turn", w, cx)
@@ -394,10 +473,20 @@ pub(super) async fn check(handle: WindowHandle<Workspace>, cx: &mut AsyncApp) {
         }
         settle(cx, 50).await;
     }
+    // A stopped turn keeps what it committed, closed with an interruption note, so the next
+    // turn knows a tool may already have run.
+    let stopped_len = handle
+        .update(cx, |ws, _, _| {
+            let t = ws.project.store.load(&first).unwrap();
+            assert!(t.agent_messages.len() > wire_len, "the stopped turn is in the wire history");
+            let last = serde_json::to_string(t.agent_messages.last().unwrap()).unwrap();
+            assert!(last.contains("this turn was interrupted"), "{last}");
+            t.agent_messages.len()
+        })
+        .unwrap();
     let restored = handle
         .update(cx, |ws, w, cx| {
             let t = ws.project.store.load(&first).unwrap();
-            assert_eq!(t.agent_messages.len(), wire_len);
             assert_eq!(t.pending_inputs.len(), 1);
             let runs = zest_core::ChatPersistence::open(&ws.project.path)
                 .unwrap()
@@ -452,17 +541,115 @@ pub(super) async fn check(handle: WindowHandle<Workspace>, cx: &mut AsyncApp) {
         let chat = r.native.as_ref().unwrap();
         let t = chat.project.store.load(&first).unwrap();
         assert!(t.pending_inputs.is_empty());
-        assert_eq!(t.agent_messages.len(), wire_len + 2);
+        assert_eq!(t.agent_messages.len(), stopped_len + 2);
         assert_eq!(
             t.messages[t.messages.len() - 2].searchable_text(),
             "Edited after restart"
         );
     });
+    model_picker_check(handle, cx).await;
     println!(
-        "SELFTEST native_workspace: PASS chat, queue edit and resume after reopen, run records, wire context, checkpoint fork, split, committed changes after reopen, deny/allow, question, file attachment, file preview, transcript search, side chat isolation and workbench"
+        "SELFTEST native_workspace: PASS chat, queue edit and resume after reopen, run records, wire context, checkpoint fork, split, model picker, committed changes after reopen, deny/allow, question, file attachment, file preview, transcript search, side chat isolation and workbench"
     );
     board::selftest::check(handle, cx).await;
     cx.update(|cx| cx.quit());
+}
+
+/// The model picker: `/model` opens it with the search field focused, typing narrows it across
+/// providers, Enter picks the highlighted model (staying open for its effort), a running turn
+/// refuses a pick, and Escape closes it. Then Enter in the command palette runs what its search
+/// found.
+async fn model_picker_check(handle: WindowHandle<Workspace>, cx: &mut AsyncApp) {
+    let root = handle
+        .update(cx, |ws, w, cx| {
+            ws.new_chat(w, cx);
+            for id in ["anthropic", "anthropic-work"] {
+                ws.project.config.providers.insert(
+                    id.into(),
+                    zest_core::ProviderConfig::Anthropic {
+                        api_key_env: "ZEST_SELFTEST_NO_KEY".into(),
+                        model: None,
+                        credential: None,
+                    },
+                );
+            }
+            ws.chats[&ws.active].clone()
+        })
+        .unwrap();
+    root.update(cx, |r, cx| r.submit_native("/model", &[], cx));
+    settle(cx, 50).await;
+    handle
+        .update(cx, |ws, w, cx| {
+            assert!(matches!(ws.popover, Some(ComposerPopover::Model(None))));
+            assert!(ws.model_picker.input.read(cx).focus.is_focused(w));
+            assert_eq!(ws.model_rows(cx).len(), 2 * zest_core::provider::ANTHROPIC_KNOWN_MODELS.len());
+            let _ = ws.render_model_popover(cx);
+            let input = ws.model_picker.input.clone();
+            input.update(cx, |c, cx| c.replace_text_in_range(None, "work haiku", w, cx));
+        })
+        .unwrap();
+    settle(cx, 50).await;
+    handle
+        .update(cx, |ws, _, cx| {
+            assert_eq!(ws.model_rows(cx).len(), 1);
+        })
+        .unwrap();
+    handle
+        .update(cx, |_, w, cx| w.dispatch_keystroke(key("enter"), cx))
+        .unwrap();
+    settle(cx, 50).await;
+    handle
+        .update(cx, |ws, w, cx| {
+            let picked = ws.chat(cx).options.lock().unwrap().clone();
+            assert_eq!(picked.provider, "anthropic-work");
+            assert_eq!(picked.model.as_deref(), Some("claude-haiku-5-5"));
+            assert!(
+                matches!(ws.popover, Some(ComposerPopover::Model(_))),
+                "a model with efforts keeps the picker open"
+            );
+            assert!(ws.model_picker.input.read(cx).text.is_empty(), "the search clears for the effort step");
+            let _ = ws.render_model_popover(cx);
+            ws.select_model("anthropic-work", Some("claude-haiku-5-5".into()), Some("high".into()), w, cx);
+            ws.chats[&ws.active].update(cx, |r, _| r.turn_active = true);
+            ws.pick_model("anthropic".into(), "claude-opus-5-5".into(), w, cx);
+            assert_eq!(ws.chat(cx).options.lock().unwrap().provider, "anthropic-work", "a running turn refuses a pick");
+            ws.chats[&ws.active].update(cx, |r, _| r.turn_active = false);
+            ws.pick_model("anthropic-work".into(), "claude-haiku-5-5".into(), w, cx);
+            assert_eq!(
+                ws.chat(cx).options.lock().unwrap().effort.as_deref(),
+                Some("high"),
+                "picking the current model again keeps its effort"
+            );
+        })
+        .unwrap();
+    handle
+        .update(cx, |_, w, cx| w.dispatch_keystroke(key("escape"), cx))
+        .unwrap();
+    settle(cx, 50).await;
+    handle
+        .update(cx, |ws, w, cx| {
+            assert!(ws.popover.is_none(), "Escape closes the picker");
+            assert!(ws.chats[&ws.active].read(cx).composer.read(cx).focus.is_focused(w));
+            ws.project.config.providers.remove("anthropic");
+            ws.project.config.providers.remove("anthropic-work");
+            // The palette's field keeps its text on Enter, so Enter runs the filtered selection.
+            ws.toggle_palette(w, cx);
+            let input = ws.palette.as_ref().unwrap().input.clone();
+            input.update(cx, |c, cx| c.replace_text_in_range(None, "appearance", w, cx));
+        })
+        .unwrap();
+    settle(cx, 50).await;
+    handle
+        .update(cx, |_, w, cx| w.dispatch_keystroke(key("enter"), cx))
+        .unwrap();
+    settle(cx, 50).await;
+    handle
+        .update(cx, |ws, w, cx| {
+            assert!(ws.palette.is_none());
+            assert_eq!(ws.panel, Panel::Appearance, "Enter runs the item the search found");
+            ws.page(Panel::Chat, w, cx);
+        })
+        .unwrap();
 }
 
 #[cfg(test)]
@@ -472,4 +659,49 @@ fn attention_route_follows_window_and_chat_visibility() {
     assert_eq!(chat_alert_route(true, false), AlertRoute::Banner);
     assert_eq!(chat_alert_route(false, true), AlertRoute::System);
     assert_eq!(chat_alert_route(false, false), AlertRoute::System);
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn deleting_active_chat_opens_next_without_panicking() {
+    let project_dir = tempfile::tempdir().unwrap();
+    let project_state = Project::open(project_dir.path().to_owned(), true).unwrap();
+    let mut first = Thread::new();
+    first.set_title("First chat").unwrap();
+    first.updated_at = 100;
+    let first_id = first.id.clone();
+    project_state.store.save(&first).unwrap();
+
+    let mut second = Thread::new();
+    second.set_title("Second chat").unwrap();
+    second.updated_at = 200;
+    let second_id = second.id.clone();
+    project_state.store.save(&second).unwrap();
+
+    let mut app = gpui::TestAppContext::single();
+    app.update(composer::bind_keys);
+    let window = app.open_window(size(px(1000.), px(700.)), |w, cx| {
+        Workspace::new(project_state, w, cx)
+    });
+    app.run_until_parked();
+
+    window
+        .update(&mut app, |ws, w, cx| {
+            ws.open(&second_id, w, cx);
+            assert_eq!(ws.active, second_id);
+            ws.delete_chat(&second_id, w, cx);
+            assert_eq!(ws.active, first_id);
+            assert!(ws.chats.contains_key(&ws.active));
+            assert!(!ws.chats.contains_key(&second_id));
+            assert!(!ws.history.iter().any(|row| row.id == second_id));
+        })
+        .unwrap();
+
+    app.update(|cx| {
+        for window in cx.windows() {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        }
+    });
+    app.run_until_parked();
+    app.quit();
 }

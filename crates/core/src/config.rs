@@ -21,7 +21,7 @@ use crate::error::{HarnessError, Result};
 pub const CONFIG_FILE: &str = "zest.toml";
 /// Explicit, not the CLI's `sonnet` alias, which runs an older Sonnet.
 pub const DEFAULT_CLAUDE_CODE_MODEL: &str = "claude-sonnet-5-5";
-pub const DEFAULT_CODEX_MODEL: &str = "gpt-5.6-sol";
+pub const DEFAULT_CODEX_MODEL: &str = "gpt-6.2-sol";
 
 /// Safe starter config embedded in every build. It contains provider metadata,
 /// never a credential, so a fresh install can bootstrap user-global config
@@ -253,7 +253,9 @@ pub enum ProviderConfig {
         /// project that wants one more thing off, such as `Bash`.
         #[serde(default)]
         disallowed_tools: Vec<String>,
-        /// Parent process limit, capped at the same bound as delegated workers.
+        /// How long Claude Code may print nothing before the turn is stopped,
+        /// capped at the same bound as delegated workers. A turn that keeps
+        /// reporting progress has no overall limit, as with Codex and Cursor.
         #[serde(default = "default_external_timeout_secs")]
         timeout_secs: u64,
     },
@@ -746,8 +748,10 @@ pub struct AdvisorConfig {
     pub timeout_secs: u64,
     /// Let Zest consult on its own: before a turn that changed files finishes,
     /// and after two failed tool calls in a row. Only when that needs no new
-    /// approval; it counts against `max_uses`.
-    #[serde(default = "default_true")]
+    /// approval; it counts against `max_uses`. Off unless set: it was built for
+    /// models that never ask on their own (`docs/plans/advisor.md`), and each
+    /// consultation sends the whole conversation again.
+    #[serde(default)]
     pub auto_review: bool,
 }
 
@@ -1534,6 +1538,9 @@ model = "claude-opus-5-5"
             (advisor.max_uses, advisor.max_tokens, advisor.timeout_secs),
             (3, 4_096, 120)
         );
+        // Zest's own consultations are opt-in: they were built for models
+        // that never ask, and re-send the whole conversation each time.
+        assert!(!advisor.auto_review);
         assert!(config.lint().is_empty(), "{:?}", config.lint());
         assert!(Config::default().advisor.is_none());
     }

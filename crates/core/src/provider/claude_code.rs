@@ -7,6 +7,7 @@
 //! no isolated worktree or diff is introduced.
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -15,8 +16,9 @@ use super::claude_aliases;
 use super::claude_cli_version::{self, CliVersion};
 use super::claude_control::{
     control_response, decide, grant_target, initialize_request_id, initialize_response,
-    prepare_approval, preview_permission, remember_session_grant, render_diff, risk_for,
-    stream_json_user_message, summarize, surface_for, Surface, ToolPermissionRequest,
+    interrupt_request, prepare_approval, preview_permission, remember_session_grant, render_diff,
+    risk_for, stream_json_user_message, summarize, surface_for, unhandled_request_response,
+    Surface, ToolPermissionRequest,
 };
 use super::claude_stream::ClaudeNormalizer;
 use super::stream_contract::{RunOutcome, StreamNormalizer};
@@ -33,7 +35,7 @@ use crate::config::{
 };
 use crate::error::{HarnessError, Result};
 use crate::thread::new_id;
-use crate::tools::approval::{ApprovalDecision, PolicyOutcome, ToolRisk};
+use crate::tools::approval::{ApprovalDecision, ApprovalMode, PolicyOutcome, ToolRisk};
 use crate::tools::bash::auto_eligible_for_external_provider;
 use crate::tools::external_agent::{
     run_headless_command_streaming, ControlResponder, ExternalAgentEvent,
@@ -52,8 +54,10 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 /// provider accepts.
 pub(crate) const BUILTIN_MODELS: &[&str] = &[
     "claude-opus-5-5",
+    "claude-fable-5-2",
     "claude-sonnet-5-5",
     "claude-haiku-5-5",
+    "claude-mythos-5-2",
     "claude-fable-5-1",
 ];
 
@@ -250,6 +254,21 @@ impl ClaudeCodeProvider {
         }
     }
 
+    /// The mode a turn runs in: the chat's approval mode when the turn has an
+    /// approval host, so Manual, Plan and Bypass in the composer mean the same
+    /// for Claude Code as for Zest's own tools. A hostless turn keeps the
+    /// configured `permission_mode`.
+    fn permission_mode_for(&self, req: &TurnRequest) -> ClaudeCodePermissionMode {
+        match req.approval_mode() {
+            Some(ApprovalMode::Manual) => ClaudeCodePermissionMode::Manual,
+            Some(ApprovalMode::AcceptEdits) => ClaudeCodePermissionMode::AcceptEdits,
+            Some(ApprovalMode::Plan) => ClaudeCodePermissionMode::Plan,
+            Some(ApprovalMode::Auto) => ClaudeCodePermissionMode::Auto,
+            Some(ApprovalMode::Bypass) => ClaudeCodePermissionMode::BypassPermissions,
+            None => self.effective_permission_mode(),
+        }
+    }
+
     /// The tools Claude Code may reach, plus whatever the user vetoed.
     fn tool_scope(&self) -> ToolScope {
         ToolScope::new(ZEST_TOOL_SCOPE.iter().copied()).with_deny(self.disallowed_tools.clone())
@@ -295,7 +314,7 @@ impl ClaudeCodeProvider {
             "--permission-prompt-tool".into(),
             "stdio".into(),
             "--permission-mode".into(),
-            self.effective_permission_mode().cli_value().into(),
+            self.permission_mode_for(req).cli_value().into(),
             "--model".into(),
             "{model}".into(),
             // The prompt is a stdin JSON user message. `--input-format
@@ -432,6 +451,32 @@ impl Provider for ClaudeCodeProvider {
         }
 
         let resume = self.resumable_session(req);
+        match self.run_turn(req, resume, on_event).await {
+            // The CLI no longer has the session Zest saved (deleted, expired,
+            // or made on another machine). It answers `--resume` with an error
+            // before the model runs, so start a fresh session with the
+            // transcript instead of failing every later turn the same way.
+            Err(error) if resume.is_some() && is_missing_session(&error) => {
+                on_event(StreamEvent::ProviderActivity {
+                    id: "claude-session",
+                    title: "Started a new Claude Code session: the saved one was not found",
+                    status: "restarted",
+                });
+                self.run_turn(req, None, on_event).await
+            }
+            other => other,
+        }
+    }
+}
+
+impl ClaudeCodeProvider {
+    /// One CLI run, resuming `resume` when it is set.
+    async fn run_turn(
+        &self,
+        req: &TurnRequest,
+        resume: Option<&str>,
+        on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
+    ) -> Result<Completion> {
         let profile = AgentProfile::parent(self.tool_scope());
         let scope = &profile.tools;
         let system = req.system.as_ref().map(SystemPrompt::text);
@@ -474,11 +519,23 @@ impl Provider for ClaudeCodeProvider {
         // The permission responder needs to render an approval card *and* the
         // stream needs to render text, and both cannot hold `on_event` at once —
         // so neither does. The loop below is the only thing that touches it.
+        // Claude's own classifier approves some writes before Zest is asked, so a
+        // secret file it writes is checked after the turn (any mode but Bypass).
+        let secrets = if req.interaction.is_some()
+            && req.allow_tool_use
+            && req.approval_mode() != Some(ApprovalMode::Bypass)
+        {
+            crate::secret_guard::snapshot(&self.root).await
+        } else {
+            None
+        };
+        let approved = Arc::new(Mutex::new(Vec::new()));
         let (tx, mut rx) = unbounded_channel::<TurnEvent>();
         let mut responder = ClaudePermissions {
             host: req.interaction.clone(),
             root: self.root.clone(),
             cards: tx.clone(),
+            approved: approved.clone(),
         };
         let stream_tx = tx.clone();
         let mut on_external_event = move |event: ExternalAgentEvent| {
@@ -529,6 +586,27 @@ impl Provider for ClaudeCodeProvider {
         // every ending, because a stream that lost a record it needed is a more
         // likely explanation for a failure than for a success.
         report_stream_health(&normalizer, &outcome);
+        if let Some(secrets) = secrets {
+            let finished = outcome.is_ok()
+                && !req
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|cancel| cancel.is_cancelled());
+            let approved = approved
+                .lock()
+                .map(|paths| paths.clone())
+                .unwrap_or_default();
+            crate::secret_guard::settle(
+                &secrets,
+                finished,
+                "Claude Code",
+                "Write",
+                &approved,
+                req.interaction.clone(),
+                on_event,
+            )
+            .await;
+        }
         let run = outcome?;
 
         // What an alias ran as is known from `system:init`, whatever became of
@@ -613,6 +691,15 @@ impl Provider for ClaudeCodeProvider {
             provider_session: session,
         })
     }
+}
+
+/// Whether the CLI refused `--resume` because it has no such session.
+/// Claude Code 2.1.302 says "No conversation found with session ID: <id>" in
+/// the error `result` and on stderr, and exits 1.
+fn is_missing_session(error: &HarnessError) -> bool {
+    error
+        .to_string()
+        .contains("No conversation found with session ID")
 }
 
 fn ensure_finished_stream(normalizer: &ClaudeNormalizer) -> Result<()> {
@@ -752,6 +839,9 @@ struct ClaudePermissions {
     host: Option<std::sync::Arc<dyn super::ProviderInteractionHost>>,
     root: PathBuf,
     cards: UnboundedSender<TurnEvent>,
+    /// Files the user allowed on a card this turn, so the secret guard does not
+    /// ask about the same write again when the turn ends.
+    approved: Arc<Mutex<Vec<String>>>,
 }
 
 #[async_trait]
@@ -760,11 +850,31 @@ impl ControlResponder for ClaudePermissions {
         vec![stream_json_user_message(prompt)]
     }
 
-    async fn respond(&mut self, message: &Value) -> Option<Value> {
+    fn interrupt(&mut self) -> Option<Value> {
+        Some(interrupt_request(&new_id("zest-interrupt")))
+    }
+
+    /// After a Stop nobody is asked: a tool request is denied with a reason
+    /// the model can read, and a late `initialize` is still acknowledged.
+    fn answer_unattended(&mut self, message: &Value) -> Option<Value> {
         if let Some(request_id) = initialize_request_id(message) {
             return Some(initialize_response(request_id));
         }
         let request = ToolPermissionRequest::parse(message)?;
+        Some(control_response(
+            &request.request_id,
+            false,
+            "The user stopped the turn.",
+        ))
+    }
+
+    async fn respond(&mut self, message: &Value) -> Option<Value> {
+        if let Some(request_id) = initialize_request_id(message) {
+            return Some(initialize_response(request_id));
+        }
+        let Some(request) = ToolPermissionRequest::parse(message) else {
+            return unhandled_request_response(message);
+        };
         let surface = surface_for(&request.tool_name);
         let approval_id = new_id("claude-approval");
         let summary = summarize(&request);
@@ -816,12 +926,12 @@ impl ControlResponder for ClaudePermissions {
             self.host.as_ref(),
             &approval_id,
             surface,
-            path,
+            path.clone(),
             summary.clone(),
             diff,
         )
         .await;
-        if decision == ApprovalDecision::AllowSession {
+        if decision == ApprovalDecision::AllowSession && risk != ToolRisk::Sensitive {
             if let Some(policy) = &policy {
                 if let Ok(mut guard) = policy.lock() {
                     remember_session_grant(&mut guard, surface, &request.tool_name, &target);
@@ -832,6 +942,11 @@ impl ControlResponder for ClaudePermissions {
             decision,
             ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession
         );
+        if allowed && matches!(surface, Surface::FileChange) && !path.is_empty() {
+            if let Ok(mut approved) = self.approved.lock() {
+                approved.push(path);
+            }
+        }
         let _ = self.cards.send(TurnEvent::ApprovalSettled {
             approval_id,
             tool_name: request.tool_name.clone(),
@@ -850,6 +965,104 @@ impl ControlResponder for ClaudePermissions {
 mod tests {
     use super::*;
     use crate::anthropic::types::Message;
+
+    /// The CLI waits for an answer to every control request. A subtype Zest
+    /// does not handle used to get none, and the turn sat until the silence
+    /// limit.
+    #[tokio::test]
+    async fn a_control_request_zest_does_not_handle_gets_an_error_answer() {
+        let (cards, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut responder = ClaudePermissions {
+            host: None,
+            root: PathBuf::from("."),
+            cards,
+            approved: Arc::new(Mutex::new(Vec::new())),
+        };
+        let reply = responder
+            .respond(&json!({
+                "type": "control_request",
+                "request_id": "req-7",
+                "request": {"subtype": "hook_callback", "callback_id": "hook_0", "input": {}},
+            }))
+            .await
+            .expect("every control request is answered");
+        assert_eq!(
+            reply,
+            json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "error",
+                    "request_id": "req-7",
+                    "error": "Zest does not handle the `hook_callback` control request.",
+                },
+            })
+        );
+
+        // Transcript lines are not requests and pass through to the reader.
+        let assistant = json!({"type": "assistant", "message": {"content": []}});
+        assert_eq!(responder.respond(&assistant).await, None);
+    }
+
+    /// The reported failure: Stop killed Claude Code mid-turn, so it never
+    /// closed the turn in its saved session.
+    #[tokio::test]
+    async fn a_stop_interrupts_claude_code_and_lets_it_close() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("closed");
+        let config = crate::config::ExternalAgentConfig {
+            mode: crate::config::ExternalAgentMode::Headless,
+            command: crate::tools::external_agent::fixture_binary()
+                .to_string_lossy()
+                .into_owned(),
+            args: vec![
+                "claude_interrupt".into(),
+                marker.to_string_lossy().into_owned(),
+            ],
+            allow_mcp: false,
+            model: None,
+            workspace: crate::config::ExternalWorkspace::Current,
+            timeout_secs: 30,
+            idle_timeout_secs: None,
+        };
+        let (cards, _rx) = unbounded_channel();
+        let mut responder = ClaudePermissions {
+            host: None,
+            root: temp.path().to_path_buf(),
+            cards,
+            approved: Arc::new(Mutex::new(Vec::new())),
+        };
+        let cancel = crate::cancel::CancelToken::new();
+        let stopper = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            stopper.cancel();
+        });
+        let mut sink = |_event| {};
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            run_headless_command_streaming(
+                temp.path(),
+                &config,
+                "long task",
+                Some(&cancel),
+                &mut sink,
+                Some(&mut responder),
+                None,
+            ),
+        )
+        .await
+        .expect("a stop does not hang")
+        .expect_err("a stopped turn is not a completed one");
+
+        assert!(
+            matches!(error, crate::error::HarnessError::Cancelled),
+            "{error:?}"
+        );
+        assert!(
+            marker.exists(),
+            "Claude Code got the interrupt, its last request was denied, and it exited on stdin EOF"
+        );
+    }
 
     fn provider(permission_mode: ClaudeCodePermissionMode) -> ClaudeCodeProvider {
         ClaudeCodeProvider::new(
@@ -924,8 +1137,10 @@ mod tests {
             ids,
             [
                 "claude-opus-5-5",
+                "claude-fable-5-2",
                 "claude-sonnet-5-5",
                 "claude-haiku-5-5",
+                "claude-mythos-5-2",
                 "claude-fable-5-1",
             ]
         );
@@ -1027,6 +1242,43 @@ mod tests {
                 "{configured:?}: {interactive}"
             );
         }
+    }
+
+    struct ModeHost(Arc<Mutex<crate::tools::approval::ApprovalPolicy>>);
+
+    #[async_trait]
+    impl super::super::ProviderInteractionHost for ModeHost {
+        fn approval_policy(&self) -> Option<Arc<Mutex<crate::tools::approval::ApprovalPolicy>>> {
+            Some(self.0.clone())
+        }
+    }
+
+    /// The chat's approval mode, not the configured one, decides a turn that has
+    /// an approval host. Before, a chat in Manual or Plan still ran Claude Code in
+    /// `auto`, whose classifier approves ordinary edits before Zest is asked.
+    #[test]
+    fn the_chat_mode_decides_the_permission_mode_of_a_hosted_turn() {
+        let auto = provider(ClaudeCodePermissionMode::Auto);
+        for (mode, expected) in [
+            (ApprovalMode::Manual, "manual"),
+            (ApprovalMode::AcceptEdits, "acceptEdits"),
+            (ApprovalMode::Plan, "plan"),
+            (ApprovalMode::Auto, "auto"),
+            (ApprovalMode::Bypass, "bypassPermissions"),
+        ] {
+            let mut req = request("sonnet");
+            req.interaction = Some(Arc::new(ModeHost(Arc::new(Mutex::new(
+                crate::tools::approval::ApprovalPolicy::new(mode),
+            )))));
+            let interactive = args(&auto, &req);
+            assert!(
+                interactive.contains(&format!("--permission-mode {expected}")),
+                "{mode:?}: {interactive}"
+            );
+        }
+        // A hostless turn keeps the configured mode.
+        let plan = provider(ClaudeCodePermissionMode::Plan);
+        assert!(args(&plan, &request("sonnet")).contains("--permission-mode plan"));
     }
 
     /// `default` is not among the CLI's documented choices. It is still taken
@@ -1470,5 +1722,74 @@ mod tests {
             }
             session = next;
         }
+    }
+
+    /// The reported failure: once the CLI lost the saved session (deleted,
+    /// expired, another machine), every turn failed on `--resume` with
+    /// "No conversation found with session ID" until the user started a
+    /// new chat.
+    #[tokio::test]
+    async fn a_missing_session_starts_a_fresh_one_with_the_transcript() {
+        let temp = tempfile::tempdir().unwrap();
+        let provider = ClaudeCodeProvider::new(
+            "claude",
+            temp.path(),
+            crate::tools::external_agent::fixture_binary().to_string_lossy(),
+            None,
+            Vec::new(),
+            false,
+            ClaudeCodePermissionMode::Auto,
+            Vec::new(),
+            60,
+        )
+        .unwrap();
+        let req = TurnRequest {
+            model: "claude-fixture".into(),
+            system: None,
+            messages: vec![
+                Message::user_text("earlier question"),
+                Message::assistant(vec![json!({"type": "text", "text": "earlier answer"})]),
+                Message::user_text("new question"),
+            ],
+            tools: Vec::new(),
+            allow_tool_use: false,
+            max_tokens: 64,
+            effort: None,
+            thinking: false,
+            provider_session: Some(ProviderSessionRef::ClaudeCode {
+                session_id: "gone-1".into(),
+                model: "claude-fixture".into(),
+            }),
+            interaction: None,
+            cancel: None,
+        };
+        let mut rows = Vec::new();
+        let completion = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            provider.stream_turn(&req, &mut |event| {
+                if let StreamEvent::ProviderActivity { title, status, .. } = event {
+                    rows.push(format!("{status}: {title}"));
+                }
+            }),
+        )
+        .await
+        .expect("the fallback does not hang")
+        .expect("a missing session is not a failed turn");
+
+        assert_eq!(completion.content[0]["text"], "fresh answer");
+        assert_eq!(
+            completion.provider_session,
+            Some(ProviderSessionRef::ClaudeCode {
+                session_id: "fresh-1".into(),
+                model: "claude-fixture".into(),
+            })
+        );
+        assert!(
+            rows.contains(
+                &"restarted: Started a new Claude Code session: the saved one was not found"
+                    .to_string()
+            ),
+            "{rows:?}"
+        );
     }
 }

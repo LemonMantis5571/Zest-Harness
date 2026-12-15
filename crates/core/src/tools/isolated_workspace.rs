@@ -6,6 +6,7 @@
 //! Process transport and provider/CLI output parsing remain in the caller so
 //! native provider workers can reuse this seam later.
 
+use crate::process_job::HideConsoleWindow;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -66,6 +67,7 @@ pub(crate) fn worktree_tempdir() -> std::io::Result<tempfile::TempDir> {
 /// worktrees whose directories no longer exist. Returns the removed paths.
 pub fn prune_stale_worktrees(root: &Path) -> Vec<String> {
     let Ok(output) = std::process::Command::new("git")
+        .hide_console_window()
         .args(["worktree", "list", "--porcelain"])
         .current_dir(root)
         .output()
@@ -95,6 +97,7 @@ pub fn prune_stale_worktrees(root: &Path) -> Vec<String> {
             continue;
         }
         let gone = std::process::Command::new("git")
+            .hide_console_window()
             .args(["worktree", "remove", "--force"])
             .arg(path)
             .current_dir(root)
@@ -108,6 +111,7 @@ pub fn prune_stale_worktrees(root: &Path) -> Vec<String> {
         }
     }
     let _ = std::process::Command::new("git")
+        .hide_console_window()
         .args(["worktree", "prune"])
         .current_dir(root)
         .output();
@@ -203,6 +207,7 @@ pub async fn pin_worker_base(root: &Path, job_id: &str, base: &str) -> Result<()
 /// reviewed. Missing refs are fine.
 pub fn unpin_worker_base(root: &Path, job_id: &str) {
     let _ = std::process::Command::new("git")
+        .hide_console_window()
         .args(["update-ref", "-d", &worker_base_ref(job_id)])
         .current_dir(root)
         .output();
@@ -251,6 +256,7 @@ pub(crate) async fn prepare_reviewer(
 
 pub(crate) async fn apply_diff_to_workspace(worktree: &Path, diff: &str) -> Result<(), String> {
     let mut command = Command::new("git");
+    command.hide_console_window();
     command
         .args(["apply", "--binary", "--whitespace=nowarn", "-"])
         .current_dir(worktree)
@@ -312,6 +318,7 @@ impl Drop for WorktreeGuard {
         }
         // Cancellation can drop the future before async cleanup runs.
         let _ = std::process::Command::new("git")
+            .hide_console_window()
             .args(["worktree", "remove", "--force"])
             .arg(&self.worktree)
             .current_dir(&self.root)
@@ -321,6 +328,7 @@ impl Drop for WorktreeGuard {
 
 async fn remove_worktree(root: &Path, worktree: &Path) -> Result<(), String> {
     let output = Command::new("git")
+        .hide_console_window()
         .args(["worktree", "remove", "--force"])
         .arg(worktree)
         .current_dir(root)
@@ -364,6 +372,7 @@ async fn copy_working_snapshot(root: &Path, worktree: &Path, base: &str) -> Resu
     let patch = safe_tracked_diff(root, base).await?;
     if !patch.is_empty() {
         let mut command = Command::new("git");
+        command.hide_console_window();
         command
             .args(["apply", "--binary", "-"])
             .current_dir(worktree)
@@ -507,6 +516,7 @@ async fn collect_git_diff_with_untracked(
 
 async fn git_path_is_tracked(root: &Path, relative: &str) -> Result<bool, String> {
     let output = Command::new("git")
+        .hide_console_window()
         .args(["ls-files", "--error-unmatch", "--"])
         .arg(relative)
         .current_dir(root)
@@ -534,6 +544,7 @@ async fn safe_tracked_diff(root: &Path, base: &str) -> Result<Vec<u8>, String> {
         return Ok(Vec::new());
     }
     let output = Command::new("git")
+        .hide_console_window()
         .args(["diff", "--binary", "--no-ext-diff", base, "--"])
         .args(&safe_paths)
         .current_dir(root)
@@ -553,6 +564,7 @@ async fn git_no_index_diff(
     relative: &str,
 ) -> Result<String, String> {
     let output = Command::new("git")
+        .hide_console_window()
         .args(["diff", "--no-index", "--no-ext-diff", "--binary", "--"])
         .arg(left)
         .arg(right)
@@ -601,6 +613,7 @@ fn null_device() -> &'static Path {
 
 pub(crate) async fn git_output(cwd: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
+        .hide_console_window()
         .args(args)
         .current_dir(cwd)
         .output()
@@ -623,6 +636,7 @@ async fn git_output_args(
     trailing: Option<&str>,
 ) -> Result<String, String> {
     let mut command = Command::new("git");
+    command.hide_console_window();
     command.args(args).current_dir(cwd);
     if let Some(path) = path {
         command.arg(path);
@@ -642,6 +656,7 @@ async fn git_output_args(
 
 async fn git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let output = Command::new("git")
+        .hide_console_window()
         .args(args)
         .current_dir(cwd)
         .output()

@@ -11,8 +11,8 @@ use serde_json::{json, Value};
 use super::{Completion, ModelSpec, Provider, StreamEvent, TurnRequest};
 use crate::anthropic::client::AnthropicClient;
 use crate::anthropic::types::{
-    cached_system_blocks, ephemeral_cache_control, long_cache_control, Message, OutputConfig,
-    Request, Thinking, ToolDef,
+    cached_system_blocks, drop_declined_partial, ephemeral_cache_control, long_cache_control,
+    Message, OutputConfig, Request, Thinking, ToolDef,
 };
 use crate::auth::AuthStatus;
 use crate::error::Result;
@@ -123,12 +123,24 @@ impl Provider for AnthropicProvider {
             output_config: req.effort.as_ref().map(|effort| OutputConfig {
                 effort: effort.clone(),
             }),
+            fallbacks: server_fallback(&req.model),
         };
 
-        self.client
+        let mut completion = self
+            .client
             .stream_cancellable(&wire, on_event, req.cancel.as_ref())
-            .await
+            .await?;
+        drop_declined_partial(&mut completion.content);
+        Ok(completion)
     }
+}
+
+/// Opt in to the server-side refusal fallback where Anthropic recommends it.
+/// A fallback model cannot read the requested model's thinking, so turns it
+/// serves continue without that reasoning; a refusal that every model in the
+/// chain gives still comes back as `stop_reason: "refusal"`.
+fn server_fallback(model: &str) -> Option<Value> {
+    super::takes_server_fallback(model).then(|| json!("default"))
 }
 
 /// What goes on the wire for `tools`, and whether the model may call any of it.
@@ -336,6 +348,7 @@ mod tests {
             tool_choice: None,
             thinking: None,
             output_config: None,
+            fallbacks: None,
         };
         let json = serde_json::to_value(&plain).unwrap();
         assert_eq!(json["system"], json!("hello"));
@@ -429,6 +442,7 @@ mod tests {
             tool_choice: choice,
             thinking: None,
             output_config: None,
+            fallbacks: None,
         };
         let json = serde_json::to_value(&wire).unwrap();
         assert!(json.get("tools").is_none());
@@ -505,5 +519,85 @@ mod tests {
             json.get("cache_control").is_none(),
             "a gateway must not see the field at all: {json}"
         );
+    }
+
+    /// Anthropic recommends the refusal fallback for the Opus 5 line; other
+    /// models keep the request they had, header included.
+    #[test]
+    fn server_fallback_is_sent_only_for_the_opus_5_line_with_its_header() {
+        assert_eq!(server_fallback("claude-opus-5-5"), Some(json!("default")));
+        assert_eq!(server_fallback("claude-sonnet-5-5"), None);
+
+        let mut wire = Request {
+            model: "claude-opus-5-5".into(),
+            max_tokens: 1,
+            stream: true,
+            system: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            tool_choice: None,
+            thinking: None,
+            output_config: None,
+            fallbacks: server_fallback("claude-opus-5-5"),
+        };
+        let json = serde_json::to_value(&wire).unwrap();
+        assert_eq!(json["fallbacks"], json!("default"));
+        assert_eq!(
+            wire.beta_header(),
+            "thinking-binding-controls-2026-08-01,server-side-fallback-2026-07-01"
+        );
+
+        wire.fallbacks = None;
+        let json = serde_json::to_value(&wire).unwrap();
+        assert!(json.get("fallbacks").is_none(), "{json}");
+        assert_eq!(wire.beta_header(), "thinking-binding-controls-2026-08-01");
+    }
+
+    /// After a mid-output fallback only the partial's text went on to the
+    /// fallback model: the declined attempt's thinking and tool calls must not
+    /// run or be echoed back.
+    #[test]
+    fn a_declined_partial_keeps_only_its_text_before_the_fallback_block() {
+        let fallback = json!({
+            "type": "fallback",
+            "from": { "model": "claude-opus-5-5" },
+            "to": { "model": "claude-opus-4-8" },
+        });
+        let mut content = vec![
+            json!({ "type": "thinking", "thinking": "a", "signature": "s" }),
+            json!({ "type": "server_tool_use", "id": "srv1", "name": "web_search", "input": {} }),
+            json!({ "type": "web_search_tool_result", "tool_use_id": "srv1", "content": [] }),
+            json!({ "type": "server_tool_use", "id": "srv2", "name": "web_search", "input": {} }),
+            json!({ "type": "tool_use", "id": "declined", "name": "bash", "input": {} }),
+            json!({ "type": "text", "text": "partial" }),
+            fallback.clone(),
+            json!({ "type": "thinking", "thinking": "b", "signature": "t" }),
+            json!({ "type": "text", "text": "answer" }),
+            json!({ "type": "tool_use", "id": "kept", "name": "bash", "input": {} }),
+        ];
+        drop_declined_partial(&mut content);
+        let kinds: Vec<_> = content
+            .iter()
+            .map(|block| {
+                block["id"]
+                    .as_str()
+                    .or(block["tool_use_id"].as_str())
+                    .unwrap_or(block["type"].as_str().unwrap())
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            ["srv1", "srv1", "text", "fallback", "thinking", "text", "kept"]
+        );
+
+        // A response with no fallback block is left exactly as it came.
+        let plain = vec![
+            json!({ "type": "thinking", "thinking": "a", "signature": "s" }),
+            json!({ "type": "tool_use", "id": "x", "name": "bash", "input": {} }),
+        ];
+        let mut untouched = plain.clone();
+        drop_declined_partial(&mut untouched);
+        assert_eq!(untouched, plain);
     }
 }

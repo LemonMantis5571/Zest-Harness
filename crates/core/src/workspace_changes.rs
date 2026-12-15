@@ -1,4 +1,4 @@
-//! Read-only Git workspace change inspection.
+//! Git workspace change inspection, plus the few writes the Changes page offers.
 //!
 //! This module owns the expensive and security-sensitive part of branch review:
 //! comparing a thread's starting commit with the current checkout, adding
@@ -6,6 +6,7 @@
 //! patch for the desktop. Callers do not need to know which Git commands or
 //! path cases are involved.
 
+use crate::process_job::HideConsoleWindow;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -304,53 +305,9 @@ pub async fn inspect(
         return Ok(snapshot);
     }
 
-    let tracked_args = diff_args(base_commit);
-    let mut raw_diff = match run_git(&root, &tracked_args).await {
-        Ok(tracked) if tracked.status.success() || tracked.status.code() == Some(1) => {
-            tracked.stdout
-        }
-        // A repository without its first commit has no `HEAD`. Staged changes
-        // are still useful review material, so use the index as the fallback.
-        Ok(_) | Err(_) if base_commit.is_none() => run_git(&root, &diff_cached_args())
-            .await
-            .map(|output| output.stdout)
-            .unwrap_or_default(),
-        Ok(_) | Err(_) => return Ok(WorkspaceChangeSet::unavailable("git")),
+    let Some(raw_diff) = raw_workspace_diff(&root, base_commit, &entries).await? else {
+        return Ok(WorkspaceChangeSet::unavailable("git"));
     };
-    for entry in entries.iter().filter(|entry| entry.status == "??") {
-        if is_sensitive_path(&entry.path) {
-            raw_diff.extend_from_slice(
-                format!(
-                    "diff --git a/{0} b/{0}\n--- /dev/null\n+++ b/{0}\n@@ sensitive file omitted @@\n",
-                    entry.path
-                )
-                .as_bytes(),
-            );
-            continue;
-        }
-        let full_path = root.join(&entry.path);
-        if let Ok(content) = std::fs::read(&full_path) {
-            raw_diff.extend_from_slice(&format_untracked_diff(&entry.path, &content));
-        } else {
-            let output = run_git(
-                &root,
-                &[
-                    "diff",
-                    "--no-index",
-                    "--binary",
-                    "--",
-                    "/dev/null",
-                    &entry.path,
-                ],
-            )
-            .await?;
-            // `git diff --no-index` returns 1 when the files differ, which is the
-            // normal result for an untracked file.
-            if output.status.success() || output.status.code() == Some(1) {
-                raw_diff.extend_from_slice(&output.stdout);
-            }
-        }
-    }
 
     let change_id = change_id(&root, base_commit, &status.stdout, &raw_diff).await;
     let redacted = redact_diff(&raw_diff);
@@ -373,6 +330,176 @@ pub async fn inspect(
     };
     cache_inspection(cache_key, snapshot.clone());
     Ok(snapshot)
+}
+
+/// The unredacted patch from `base_commit` (or `HEAD`) to the working tree, with untracked
+/// files appended as new-file patches. `None` when Git cannot diff against an explicit base.
+async fn raw_workspace_diff(
+    root: &Path,
+    base_commit: Option<&str>,
+    entries: &[StatusEntry],
+) -> Result<Option<Vec<u8>>> {
+    let tracked_args = diff_args(base_commit);
+    let mut raw_diff = match run_git(root, &tracked_args).await {
+        Ok(tracked) if tracked.status.success() || tracked.status.code() == Some(1) => {
+            tracked.stdout
+        }
+        // A repository without its first commit has no `HEAD`. Staged changes
+        // are still useful review material, so use the index as the fallback.
+        Ok(_) | Err(_) if base_commit.is_none() => run_git(root, &diff_cached_args())
+            .await
+            .map(|output| output.stdout)
+            .unwrap_or_default(),
+        Ok(_) | Err(_) => return Ok(None),
+    };
+    for entry in entries.iter().filter(|entry| entry.status == "untracked") {
+        if is_sensitive_path(&entry.path) {
+            raw_diff.extend_from_slice(
+                format!(
+                    "diff --git a/{0} b/{0}\n--- /dev/null\n+++ b/{0}\n@@ sensitive file omitted @@\n",
+                    entry.path
+                )
+                .as_bytes(),
+            );
+            continue;
+        }
+        let full_path = root.join(&entry.path);
+        if let Ok(content) = std::fs::read(&full_path) {
+            raw_diff.extend_from_slice(&format_untracked_diff(&entry.path, &content));
+        } else {
+            let output = run_git(
+                root,
+                &[
+                    "diff",
+                    "--no-index",
+                    "--binary",
+                    "--",
+                    "/dev/null",
+                    &entry.path,
+                ],
+            )
+            .await?;
+            // `git diff --no-index` returns 1 when the files differ, which is the
+            // normal result for an untracked file.
+            if output.status.success() || output.status.code() == Some(1) {
+                raw_diff.extend_from_slice(&output.stdout);
+            }
+        }
+    }
+    Ok(Some(raw_diff))
+}
+
+/// Takes the hunks named by `hunk_ids` out of `path` in the working tree and leaves the file's
+/// other changes in place; returns how many were reverted.
+///
+/// The ids come from [`crate::diff_review::parse_file_patch`] over the patch on screen, but the
+/// patch applied here is read fresh from Git. If the file changed since the review was loaded
+/// its hunks have new ids, and the call fails without touching the file rather than guessing.
+/// Likely-secret files are refused, as their contents were never shown.
+pub async fn revert_hunks(
+    root: impl AsRef<Path>,
+    base_commit: Option<&str>,
+    path: &str,
+    hunk_ids: &[String],
+) -> Result<usize> {
+    let root = root.as_ref();
+    let base_commit = base_commit.map(str::trim).filter(|value| !value.is_empty());
+    if base_commit.is_some_and(|value| !is_safe_commit_id(value)) {
+        return Err(HarnessError::Other("invalid base commit".into()));
+    }
+    if is_sensitive_path(path) {
+        return Err(HarnessError::Other(format!(
+            "{path} looks like a secret file, so its changes are not reverted from review."
+        )));
+    }
+    let stale = || {
+        HarnessError::Other(format!(
+            "{path} changed since this review was loaded. Refresh and review it again."
+        ))
+    };
+    let status = run_git(
+        root,
+        &["status", "--porcelain=v1", "--untracked-files=all", "-z"],
+    )
+    .await?;
+    if !status.status.success() {
+        return Err(command_error("git status", &status));
+    }
+    let entries = parse_status(&status.stdout);
+    let raw = raw_workspace_diff(root, base_commit, &entries)
+        .await?
+        .ok_or_else(|| HarnessError::Other("Git could not diff this checkout.".into()))?;
+    let text = String::from_utf8_lossy(&raw);
+    let file_patch = split_diff_by_file(&text)
+        .into_iter()
+        .find(|(file, _)| file == path)
+        .map(|(_, patch)| patch)
+        .ok_or_else(stale)?;
+    if file_patch.contains(char::REPLACEMENT_CHARACTER) {
+        return Err(HarnessError::Other(format!(
+            "{path} is not UTF-8 text, so its hunks are not reverted from review."
+        )));
+    }
+    let file = crate::diff_review::parse_file_patch(path, &file_patch);
+    let patch = crate::diff_review::revert_patch(&file, hunk_ids).ok_or_else(stale)?;
+    let full_path = root.join(path);
+    let endings = std::fs::read(&full_path)
+        .ok()
+        .and_then(|bytes| LineEndings::of(&bytes));
+    let output = run_git_with_input(
+        root,
+        &["apply", "-R", "--whitespace=nowarn", "-"],
+        patch.as_bytes(),
+    )
+    .await?;
+    if !output.status.success() {
+        return Err(command_error("git apply", &output));
+    }
+    // `git apply` writes the whole file through checkout conversion, so with
+    // `core.autocrlf` an LF file comes back CRLF. Keep the file's own style.
+    if let (Some(endings), Ok(bytes)) = (endings, std::fs::read(&full_path)) {
+        if let Some(restored) = endings.restore(&bytes) {
+            std::fs::write(&full_path, restored).map_err(|error| {
+                HarnessError::Other(format!("could not restore line endings in {path}: {error}"))
+            })?;
+        }
+    }
+    Ok(hunk_ids.len())
+}
+
+/// A file's line-ending style when it uses only one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineEndings {
+    Lf,
+    Crlf,
+}
+
+impl LineEndings {
+    fn of(bytes: &[u8]) -> Option<Self> {
+        let newlines = bytes.iter().filter(|byte| **byte == b'\n').count();
+        let crlf = bytes.windows(2).filter(|pair| pair == b"\r\n").count();
+        match (newlines, crlf) {
+            (0, _) => None,
+            (_, 0) => Some(Self::Lf),
+            (n, c) if n == c => Some(Self::Crlf),
+            _ => None,
+        }
+    }
+
+    /// `bytes` rewritten in this style, or `None` when they already are.
+    fn restore(self, bytes: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(bytes.len());
+        for (index, byte) in bytes.iter().enumerate() {
+            match (self, *byte) {
+                (Self::Lf, b'\r') if bytes.get(index + 1) == Some(&b'\n') => {}
+                (Self::Crlf, b'\n') if index == 0 || bytes[index - 1] != b'\r' => {
+                    out.extend_from_slice(b"\r\n")
+                }
+                _ => out.push(*byte),
+            }
+        }
+        (out != bytes).then_some(out)
+    }
 }
 
 fn cached_inspection(key: &InspectionCacheKey) -> Option<WorkspaceChangeSet> {
@@ -538,10 +665,260 @@ fn diff_cached_args() -> Vec<&'static str> {
     ]
 }
 
+/// Split a unified diff into `(file_path, file_patch)` pairs in patch order.
+pub fn split_diff_by_file(unified_diff: &str) -> Vec<(String, String)> {
+    let mut files: Vec<(String, String)> = Vec::new();
+    for line in unified_diff.split_inclusive('\n') {
+        if let Some(path) = diff_path(line.trim_end_matches(['\r', '\n'])) {
+            files.push((path, String::from(line)));
+        } else if let Some((_, patch)) = files.last_mut() {
+            patch.push_str(line);
+        }
+    }
+    files
+}
+
+pub(crate) async fn run_cmd_with_timeout(
+    program: &str,
+    root: &Path,
+    args: &[&str],
+    limit: Duration,
+) -> Result<std::process::Output> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    timeout(limit, command.output())
+        .await
+        .map_err(|_| HarnessError::Other(format!("{program} command timed out")))?
+        .map_err(|error| HarnessError::Other(format!("could not run {program}: {error}")))
+}
+
+pub(crate) fn command_error(program: &str, output: &std::process::Output) -> HarnessError {
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let detail = if !stderr.is_empty() {
+        stderr
+    } else if !stdout.is_empty() {
+        stdout
+    } else {
+        format!("exited with status {}", output.status)
+    };
+    HarnessError::Other(format!("{program} failed: {detail}"))
+}
+
+/// Stage all tracked/untracked changes in `root` and create a Git commit with `message`.
+/// Likely secret files (`.env`, keys) are left unstaged and named in the summary.
+pub async fn stage_all_and_commit(root: impl AsRef<Path>, message: &str) -> Result<String> {
+    let (summary, skipped) = commit_all_but_secrets(root.as_ref(), message).await?;
+    Ok(if skipped.is_empty() {
+        summary
+    } else {
+        format!("{summary} Left out likely secrets: {}.", skipped.join(", "))
+    })
+}
+
+/// Stages everything except likely secret files, which are listed in the result,
+/// and commits. Fails when nothing is left to commit.
+pub(crate) async fn commit_all_but_secrets(
+    root: &Path,
+    message: &str,
+) -> Result<(String, Vec<String>)> {
+    let message = message.trim();
+    if message.is_empty() {
+        return Err(HarnessError::Other("commit message cannot be empty".into()));
+    }
+    let add = run_cmd_with_timeout("git", root, &["add", "-A"], GIT_COMMAND_TIMEOUT).await?;
+    if !add.status.success() {
+        return Err(command_error("git add", &add));
+    }
+    let skipped = unstage_secrets(root).await?;
+    let staged = run_cmd_with_timeout(
+        "git",
+        root,
+        &["diff", "--cached", "--quiet"],
+        GIT_COMMAND_TIMEOUT,
+    )
+    .await?;
+    if staged.status.success() {
+        return Err(HarnessError::Other(if skipped.is_empty() {
+            "nothing to commit".into()
+        } else {
+            format!(
+                "nothing to commit besides likely secrets: {}",
+                skipped.join(", ")
+            )
+        }));
+    }
+    let commit =
+        run_cmd_with_timeout("git", root, &["commit", "-m", message], GIT_COMMAND_TIMEOUT).await?;
+    if !commit.status.success() {
+        return Err(command_error("git commit", &commit));
+    }
+    let summary = String::from_utf8_lossy(&commit.stdout)
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or("Committed changes.")
+        .to_string();
+    Ok((summary, skipped))
+}
+
+/// Takes likely secret files back out of the index. A one-click commit must not
+/// publish a `.env` the repository forgot to ignore.
+async fn unstage_secrets(root: &Path) -> Result<Vec<String>> {
+    let names = run_cmd_with_timeout(
+        "git",
+        root,
+        &["diff", "--cached", "--name-only", "-z"],
+        GIT_COMMAND_TIMEOUT,
+    )
+    .await?;
+    if !names.status.success() {
+        return Err(command_error("git diff --cached", &names));
+    }
+    let secrets: Vec<String> = names
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .filter(|name| is_sensitive_path(name))
+        .collect();
+    for path in &secrets {
+        let reset = run_cmd_with_timeout(
+            "git",
+            root,
+            &["reset", "-q", "--", path],
+            GIT_COMMAND_TIMEOUT,
+        )
+        .await?;
+        if !reset.status.success() {
+            return Err(command_error("git reset", &reset));
+        }
+    }
+    Ok(secrets)
+}
+
+/// Push the current checked-out branch in `root`, setting upstream on `origin` if unset.
+pub async fn push_current_branch(root: impl AsRef<Path>) -> Result<String> {
+    let root = root.as_ref();
+    let branch_out = run_cmd_with_timeout(
+        "git",
+        root,
+        &["symbolic-ref", "--short", "-q", "HEAD"],
+        GIT_COMMAND_TIMEOUT,
+    )
+    .await?;
+    if !branch_out.status.success() {
+        return Err(HarnessError::Other(
+            "cannot push from detached HEAD; check out a branch first".into(),
+        ));
+    }
+    let branch = String::from_utf8_lossy(&branch_out.stdout)
+        .trim()
+        .to_string();
+    if !is_safe_git_ref(&branch) {
+        return Err(HarnessError::Other(format!(
+            "refusing to push unsafe branch name `{branch}`"
+        )));
+    }
+    let upstream = run_cmd_with_timeout(
+        "git",
+        root,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        GIT_COMMAND_TIMEOUT,
+    )
+    .await?;
+    let push_timeout = Duration::from_secs(60);
+    let output = if upstream.status.success() {
+        run_cmd_with_timeout("git", root, &["push"], push_timeout).await?
+    } else {
+        run_cmd_with_timeout(
+            "git",
+            root,
+            &["push", "-u", "origin", branch.as_str()],
+            push_timeout,
+        )
+        .await?
+    };
+    if !output.status.success() {
+        return Err(command_error("git push", &output));
+    }
+    Ok(format!("Pushed `{branch}`."))
+}
+
+/// Create a GitHub pull request for the current branch using the `gh` CLI.
+pub async fn create_pull_request(
+    root: impl AsRef<Path>,
+    title: &str,
+    body: &str,
+) -> Result<String> {
+    let root = root.as_ref();
+    let title = title.trim();
+    let body = body.trim();
+    let mut args: Vec<&str> = vec!["pr", "create"];
+    if title.is_empty() {
+        args.push("--fill");
+    } else {
+        args.push("--title");
+        args.push(title);
+        args.push("--body");
+        args.push(body);
+    }
+    let output = run_cmd_with_timeout("gh", root, &args, Duration::from_secs(60)).await?;
+    if !output.status.success() {
+        return Err(command_error("gh pr create", &output));
+    }
+    let url = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or("Pull request created.")
+        .to_string();
+    Ok(url)
+}
+
 async fn run_git(root: &Path, args: &[&str]) -> Result<std::process::Output> {
     let mut command = Command::new("git");
+    command.hide_console_window();
     command.args(args).current_dir(root).kill_on_drop(true);
     timeout(GIT_COMMAND_TIMEOUT, command.output())
+        .await
+        .map_err(|_| HarnessError::Other("git command timed out".into()))?
+        .map_err(|error| HarnessError::Other(format!("could not run git: {error}")))
+}
+
+/// Runs Git with `input` on its standard input, for commands that read a patch from `-`.
+async fn run_git_with_input(
+    root: &Path,
+    args: &[&str],
+    input: &[u8],
+) -> Result<std::process::Output> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    let run = async {
+        let mut child = Command::new("git")
+            .hide_console_window()
+            .args(args)
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        // `git apply` reads the whole patch before writing anything, so writing it all first
+        // cannot fill an output pipe and stall.
+        let mut stdin = child.stdin.take().expect("stdin is piped");
+        stdin.write_all(input).await?;
+        drop(stdin);
+        child.wait_with_output().await
+    };
+    timeout(GIT_COMMAND_TIMEOUT, run)
         .await
         .map_err(|_| HarnessError::Other("git command timed out".into()))?
         .map_err(|error| HarnessError::Other(format!("could not run git: {error}")))
@@ -1343,5 +1720,256 @@ mod tests {
         let bin_diff = format_untracked_diff("foo/bar.bin", binary_content);
         let bin_str = String::from_utf8(bin_diff).unwrap();
         assert!(bin_str.contains("Binary files /dev/null and b/foo/bar.bin differ\n"));
+    }
+
+    #[test]
+    fn split_diff_by_file_extracts_each_file_patch() {
+        let diff = concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+            "diff --git a/src/b.rs b/src/b.rs\n",
+            "--- a/src/b.rs\n",
+            "+++ b/src/b.rs\n",
+            "@@ -1 +1 @@\n",
+            "-foo\n",
+            "+bar\n",
+        );
+        let parts = split_diff_by_file(diff);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].0, "src/a.rs");
+        assert!(parts[0].1.contains("+new"));
+        assert!(!parts[0].1.contains("+bar"));
+        assert_eq!(parts[1].0, "src/b.rs");
+        assert!(parts[1].1.contains("+bar"));
+    }
+
+    #[tokio::test]
+    async fn stage_all_and_commit_creates_commit_and_rejects_empty_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .args(["config", "user.name", "Zest Test"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .args(["config", "user.email", "zest-test@example.invalid"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+
+        std::fs::write(root.join("hello.txt"), "hello world\n").unwrap();
+        assert!(stage_all_and_commit(root, "   ").await.is_err());
+
+        let summary = stage_all_and_commit(root, "feat: initial hello")
+            .await
+            .unwrap();
+        assert!(summary.contains("feat: initial hello"), "summary={summary}");
+
+        let snapshot = inspect(root, None, None).await.unwrap();
+        assert!(snapshot.changed_files.is_empty());
+    }
+
+    /// `parse_status` names untracked entries "untracked"; the patch pass must use that name,
+    /// or untracked files are listed with no body to read.
+    #[tokio::test]
+    async fn untracked_file_bodies_are_in_the_patch() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        for args in [
+            &["init", "--quiet"][..],
+            &[
+                "-c",
+                "user.name=Zest Test",
+                "-c",
+                "user.email=zest-test@example.invalid",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "base",
+            ][..],
+        ] {
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success());
+        }
+        std::fs::write(root.join("notes.txt"), "first line\nsecond line\n").unwrap();
+
+        let snapshot = inspect(root, None, None).await.unwrap();
+        assert_eq!(snapshot.changed_files[0].status, "untracked");
+        assert!(
+            snapshot
+                .diff
+                .contains("+++ b/notes.txt\n@@ -0,0 +1,2 @@\n+first line\n+second line\n"),
+            "{}",
+            snapshot.diff
+        );
+        assert_eq!(snapshot.additions, 2);
+    }
+
+    #[test]
+    fn line_endings_are_restored_only_when_the_style_changed() {
+        assert_eq!(LineEndings::of(b"a\nb\n"), Some(LineEndings::Lf));
+        assert_eq!(LineEndings::of(b"a\r\nb\r\n"), Some(LineEndings::Crlf));
+        assert_eq!(LineEndings::of(b"a\r\nb\n"), None);
+        assert_eq!(LineEndings::of(b"no newline"), None);
+        assert_eq!(LineEndings::Lf.restore(b"a\r\nb\r\n").unwrap(), b"a\nb\n");
+        assert_eq!(LineEndings::Crlf.restore(b"a\nb\n").unwrap(), b"a\r\nb\r\n");
+        assert_eq!(LineEndings::Lf.restore(b"a\nb\n"), None);
+        assert_eq!(LineEndings::Crlf.restore(b"a\r\nb"), None);
+    }
+
+    /// With `core.autocrlf`, `git apply` writes the whole file back with CRLF. Reverting one
+    /// hunk of an LF file must leave every other line's ending alone.
+    #[tokio::test]
+    async fn revert_hunks_keeps_an_lf_file_lf_under_autocrlf() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "user.name", "Zest Test"]);
+        git(&["config", "user.email", "zest-test@example.invalid"]);
+        git(&["config", "core.autocrlf", "true"]);
+        let base: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(root.join("lf.txt"), &base).unwrap();
+        git(&["add", "lf.txt"]);
+        git(&["commit", "--quiet", "-m", "base"]);
+        let edited = base
+            .replace("line 2\n", "line two\n")
+            .replace("line 19\n", "line nineteen\n");
+        std::fs::write(root.join("lf.txt"), &edited).unwrap();
+
+        let snapshot = inspect(root, None, None).await.unwrap();
+        let (_, patch) = split_diff_by_file(&snapshot.diff).pop().unwrap();
+        let hunks = crate::diff_review::parse_file_patch("lf.txt", &patch).hunks;
+        assert_eq!(hunks.len(), 2);
+        revert_hunks(root, None, "lf.txt", &[hunks[1].id.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("lf.txt")).unwrap(),
+            base.replace("line 2\n", "line two\n")
+        );
+    }
+
+    /// Reverting from review takes out exactly the chosen hunks, works on files Git quotes or
+    /// spaces, removes an untracked file whose only hunk is rejected, and refuses ids from a
+    /// review that no longer matches the file.
+    #[tokio::test]
+    async fn revert_hunks_takes_out_only_the_chosen_hunks() {
+        use crate::diff_review::parse_file_patch;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "user.name", "Zest Test"]);
+        git(&["config", "user.email", "zest-test@example.invalid"]);
+        git(&["config", "core.autocrlf", "false"]);
+        let numbered = |edits: &[(usize, &str)]| {
+            (1..=30)
+                .map(|n| {
+                    edits
+                        .iter()
+                        .find(|(line, _)| *line == n)
+                        .map_or(format!("line {n}"), |(_, text)| text.to_string())
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n"
+        };
+        std::fs::write(root.join("two hunks.txt"), numbered(&[])).unwrap();
+        git(&["add", "--", "two hunks.txt"]);
+        git(&["commit", "--quiet", "-m", "base"]);
+
+        std::fs::write(
+            root.join("two hunks.txt"),
+            numbered(&[(3, "line three"), (25, "line twenty-five")]),
+        )
+        .unwrap();
+        std::fs::write(root.join("new.txt"), "fresh\n").unwrap();
+
+        let hunks_of = |snapshot: &WorkspaceChangeSet, path: &str| {
+            let (_, patch) = split_diff_by_file(&snapshot.diff)
+                .into_iter()
+                .find(|(file, _)| file == path)
+                .unwrap_or_else(|| panic!("{path} not in:\n{}", snapshot.diff));
+            parse_file_patch(path, &patch).hunks
+        };
+        let snapshot = inspect(root, None, None).await.unwrap();
+        let hunks = hunks_of(&snapshot, "two hunks.txt");
+        assert_eq!(hunks.len(), 2);
+
+        let reverted = revert_hunks(root, None, "two hunks.txt", &[hunks[1].id.clone()])
+            .await
+            .unwrap();
+        assert_eq!(reverted, 1);
+        assert_eq!(
+            std::fs::read_to_string(root.join("two hunks.txt")).unwrap(),
+            numbered(&[(3, "line three")])
+        );
+
+        // The first hunk's id still names the same change, so it reverts too.
+        revert_hunks(root, None, "two hunks.txt", &[hunks[0].id.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("two hunks.txt")).unwrap(),
+            numbered(&[])
+        );
+
+        let new_hunks = hunks_of(&snapshot, "new.txt");
+        std::fs::write(root.join("new.txt"), "edited after review\n").unwrap();
+        let stale = revert_hunks(root, None, "new.txt", &[new_hunks[0].id.clone()])
+            .await
+            .unwrap_err();
+        assert!(stale.to_string().contains("changed since"), "{stale}");
+        assert!(root.join("new.txt").is_file());
+
+        let snapshot = inspect(root, None, None).await.unwrap();
+        let new_hunks = hunks_of(&snapshot, "new.txt");
+        revert_hunks(root, None, "new.txt", &[new_hunks[0].id.clone()])
+            .await
+            .unwrap();
+        assert!(!root.join("new.txt").exists());
+        assert!(inspect(root, None, None)
+            .await
+            .unwrap()
+            .changed_files
+            .is_empty());
+
+        let secret = revert_hunks(root, None, ".env", &["any".into()])
+            .await
+            .unwrap_err();
+        assert!(secret.to_string().contains("secret"), "{secret}");
     }
 }

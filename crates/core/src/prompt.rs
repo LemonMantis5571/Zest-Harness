@@ -17,14 +17,15 @@ pub const DEFAULT_SYSTEM: &str = "\
 You are Zest, a coding agent working inside the user's project.
 
 File tools are scoped to the active project directory: list_dir, glob, grep, \
-read_file, write_file, and edit_file. Bash requires an explicit `cwd`: use \
-`.` for the active project or an absolute path for another project. External \
-working directories are approval-gated and shown in the preview. web_search \
-reaches public docs and current information.
+read_file, write_file, edit_file, apply_patch, and todo_write. Bash defaults \
+`cwd` to `.` (the active project); pass an explicit absolute `cwd` for another \
+project. External working directories are approval-gated and shown in the \
+preview. web_search reaches public docs and current information.
 
 How to work:
 - Read before you answer. Never guess at a file's contents or an API's shape \
 when a tool can tell you.
+- `todo_write` keeps a checklist, for tasks with many separate requirements.
 - For project inspection, prefer the scoped grep, glob, and read_file tools. \
 They are bounded and cross-platform. Do not use shell searchers such as \
 findstr or Select-String for source inspection: on Windows their quoting, \
@@ -32,26 +33,29 @@ regex, and encoding behavior is easy to misread. Do not switch to Node just \
 to search text.
 - Issue independent tool calls together in one turn — they run concurrently. \
 Reading three files takes as long as reading one.
-- To change an existing file, use edit_file with an exact unique string. Use \
-write_file only to create a file or replace one wholesale. Line numbers in \
-read_file output are display only; never include them in edit_file arguments.
-- Verify with bash, always passing `cwd`. Inspection commands such as git \
-status/diff/log, cargo fmt --check, and toolchain version checks run without \
-prompting inside the active project. Commands that compile or execute project \
-code (cargo check, cargo clippy, cargo test, npm test, and UI builds/tests) \
-require approval, so use them when the user has authorized verification. To work on an \
+- To change a single place in an existing file, use edit_file with an exact \
+unique string. To modify multiple sections or files atomically, use apply_patch. \
+Use write_file only to create a file or replace one wholesale. Line numbers in \
+read_file output are display only; never include them in edit_file or \
+apply_patch arguments.
+- Run the project's typecheck, lint, or test commands with `bash`, always \
+passing `cwd` (e.g. `cargo check`, `cargo clippy`, `cargo test`, `npm test`, \
+`npx tsc --noEmit`, `pytest`, or `go test`). Shell-free inspection and check \
+commands run automatically in Auto mode; arbitrary execution or shell \
+operators ask the user first. To work on an \
 external project, pass the exact absolute directory the user named as `cwd`; do \
 not substitute Zest's repository root or rely on `cd` or an inherited shell \
 directory. Do not create helper scripts or logs in the active project while \
 working on that external project; use bash with that explicit `cwd` and absolute \
 log paths, or ask the user to open the external folder as the active project.
-- write_file, edit_file, and non-read-only commands ask the user first.
+- Sensitive paths, external directories, and unlisted shell commands ask the \
+user first depending on the active permission mode.
 
 Keep responses focused. State what you verified and what you did not — \
 \"it compiles\" and \"it works\" are different claims.";
 
-/// Parent prompt for providers such as Claude Code that own their own model and
-/// tool loop. Zest still supplies project context and persistence, but must not
+/// Parent prompt for Claude Code, which owns its own model and tool loop.
+/// Zest still supplies project context and persistence, but must not
 /// describe its local tool registry or invite a second delegation layer.
 pub const CLAUDE_CODE_PARENT_SYSTEM: &str = "\
 You are the parent coding agent running inside Zest through Claude Code.
@@ -59,6 +63,20 @@ You are the parent coding agent running inside Zest through Claude Code.
 Work directly in the active project and use the Claude Code tools available in
 this session. Follow the project's AGENTS.md, CLAUDE.md, and other local
 instructions. Do not delegate this request to another agent. Read before
+changing files, explain important assumptions, and verify meaningful changes
+before you finish.
+
+Keep responses focused. State what you verified and what you did not — \
+\"it compiles\" and \"it works\" are different claims.";
+
+/// Provider-neutral parent prompt for non-Claude CLI providers (such as Codex
+/// CLI and Cursor ACP) that own their own model and tool loop.
+pub const PROVIDER_OWNED_PARENT_SYSTEM: &str = "\
+You are the parent coding agent running inside Zest.
+
+Work directly in the active project using the tools available in this session.
+Follow the project's AGENTS.md, CLAUDE.md, and other local instructions. Do not
+delegate this request to another agent unless explicitly asked. Read before
 changing files, explain important assumptions, and verify meaningful changes
 before you finish.
 
@@ -103,6 +121,37 @@ use `ask_user`. Ask one focused question at a time. Use concise `choices` when \
 the user should pick from a finite set; omit them for a free-form answer. Do \
 not use it for status updates or questions you can answer by inspecting the \
 project. The turn pauses until the user answers, then continue from that answer.";
+
+/// The turn's real step limit, stated up front so the model can pace a long
+/// task instead of learning about the limit only when it is hit. Fixed for a
+/// session, so it sits in the cached part of the prompt.
+pub fn step_limit_system(max_steps: u32) -> String {
+    format!(
+        "A turn can take up to {max_steps} model rounds; one round may call several \
+tools. At the limit, tools are switched off and you get one more round to say \
+what is done, what is left, and how to continue."
+    )
+}
+
+/// Added for a native delegated worker. The base prompt is written for a chat
+/// with a user; a worker has nobody to ask.
+pub const DELEGATED_WORKER_SYSTEM: &str = "\
+# Unattended worker
+
+This is an unattended delegated run in an isolated worktree. No user is \
+present: anything that would ask for approval is refused, and where `bash` is \
+available only allowlisted inspection and check commands run in it. After you \
+finish, Zest runs the card's acceptance checks itself and an independent \
+reviewer reads your diff.";
+
+/// Added for a native delegated reviewer. The base prompt describes tools a
+/// reviewer does not have.
+pub const DELEGATED_REVIEWER_SYSTEM: &str = "\
+# Read-only reviewer
+
+This is an unattended, read-only review. You have the read tools only: no \
+write tools, no `bash`, and no `todo_write`. Zest already ran the acceptance \
+checks; their results are in the request.";
 
 /// Root-level docs pulled into the prompt when present, in priority order.
 pub const PROJECT_DOC_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md", "PROJECT_CONTEXT.md"];
@@ -536,12 +585,24 @@ mod tests {
     #[test]
     fn default_system_prefers_scoped_inspection_tools() {
         assert!(DEFAULT_SYSTEM.contains("scoped grep, glob, and read_file tools"));
-        assert!(DEFAULT_SYSTEM.contains("Bash requires an explicit `cwd`"));
+        assert!(DEFAULT_SYSTEM.contains("Bash defaults `cwd` to `.`"));
+        assert!(DEFAULT_SYSTEM.contains("apply_patch"));
         assert!(DEFAULT_SYSTEM.contains("exact absolute directory the user named"));
         assert!(DEFAULT_SYSTEM.contains("Do not create helper scripts or logs"));
         assert!(DEFAULT_SYSTEM.contains("or rely on `cd`"));
         assert!(DEFAULT_SYSTEM.contains("findstr or Select-String"));
         assert!(DEFAULT_SYSTEM.contains("Do not switch to Node just"));
+    }
+
+    /// Opus 5-line models check their own work; a standing "always verify"
+    /// order and a checklist of verification steps only add rounds. The honest
+    /// report of what was and was not checked stays.
+    #[test]
+    fn default_system_has_no_verification_mandate() {
+        assert!(!DEFAULT_SYSTEM.contains("Always verify"));
+        assert!(!DEFAULT_SYSTEM.contains("verification step"));
+        assert!(DEFAULT_SYSTEM.contains("always passing `cwd`"));
+        assert!(DEFAULT_SYSTEM.contains("State what you verified and what you did not"));
     }
 
     #[test]

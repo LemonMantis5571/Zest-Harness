@@ -126,8 +126,9 @@ The advisor itself can be any provider Zest drives, in any direction.
    - after two failed commands or tests in a row.
 
    If the advice finds a problem, Zest appends it as a labelled message and
-   gives the working model one more round. Configurable, on by default only
-   when an advisor is configured.
+   gives the working model one more round. Configurable through
+   `[advisor] auto_review`, off by default until the evaluation below shows
+   it pays for itself.
 3. **Role defaults.** `[delegation]` worker and reviewer models, used by
    `delegate_feature` and the Workbench form when a card names none. Native
    delegated workers get the advisor too, with the same limits.
