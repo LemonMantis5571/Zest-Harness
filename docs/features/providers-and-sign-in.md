@@ -59,7 +59,9 @@ connected provider actually serves turns is in
 - Customize > Providers shows **Sign in** on a `claude_code`, `codex_cli` or
   `codex_oauth` row that is not signed in, and the page refreshes when the
   sign-in ends. Customize > Models shows a **Sign in** button for the selected provider when
-  it is a `codex_oauth`, `codex_cli` or `claude_code` entry. It runs the vendor
+  it is a `codex_oauth`, `codex_cli` or `claude_code` entry that is not signed in: opening
+  the tab checks the sign-ins again (`provider_setup::rows`), and `offers_sign_in` hides the
+  button for a provider found `Ready`. It runs the vendor
   login (`claude auth login`, `codex login`) in its own console window, or an
   in-process ChatGPT PKCE sign-in on `localhost:1455` stored under the entry's
   `credential` account (else the provider id). There is no ChatGPT risk
