@@ -32,6 +32,11 @@ pub struct Palette {
     pub primary_hover: u32,
     pub link: u32,
     pub destructive: u32,
+    /// `muted_foreground` while a wallpaper shows: hints sit straight on the see-through
+    /// canvas, so they are lifted to keep reading over the photo.
+    pub wallpaper_muted_foreground: u32,
+    /// `border` while a wallpaper shows, so lines do not dissolve into the photo.
+    pub wallpaper_border: u32,
 }
 
 pub const THEMES: [Palette; 3] = [
@@ -57,6 +62,8 @@ pub const THEMES: [Palette; 3] = [
         primary_hover: 0x828fff,
         link: 0x82a0ff,
         destructive: 0xe5484d,
+        wallpaper_muted_foreground: 0xb7bcc5,
+        wallpaper_border: 0x383b42,
     },
     Palette {
         id: "nights",
@@ -80,6 +87,8 @@ pub const THEMES: [Palette; 3] = [
         primary_hover: 0xf05aa0,
         link: 0x7ec8f8,
         destructive: 0xe85a7a,
+        wallpaper_muted_foreground: 0xd4c0e4,
+        wallpaper_border: 0x6a4a90,
     },
     Palette {
         id: "oceanic",
@@ -103,6 +112,8 @@ pub const THEMES: [Palette; 3] = [
         primary_hover: 0x1e85f0,
         link: 0x1367c7,
         destructive: 0xc22a49,
+        wallpaper_muted_foreground: 0x2a4a68,
+        wallpaper_border: 0x9dc3ea,
     },
 ];
 
@@ -135,9 +146,82 @@ macro_rules! tokens {
     };
 }
 tokens!(
-    background, canvas, sidebar, header, card, popover, secondary, accent, user_bubble, border,
-    foreground, secondary_foreground, muted_foreground, primary, primary_hover, link, destructive,
+    background, canvas, sidebar, header, card, popover, secondary, accent, user_bubble,
+    foreground, secondary_foreground, primary, primary_hover, link, destructive,
 );
+
+/// Project windows showing a wallpaper. The add-on keeps one wallpaper for the whole
+/// machine, so its lifted text and lines apply app-wide, like the theme.
+static WALLPAPER_WINDOWS: AtomicUsize = AtomicUsize::new(0);
+
+/// Records that a window started (`true`) or stopped (`false`) showing a wallpaper.
+pub fn wallpaper_shown(shown: bool) {
+    if shown {
+        WALLPAPER_WINDOWS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        let _ = WALLPAPER_WINDOWS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+    }
+}
+
+fn over_wallpaper() -> bool {
+    WALLPAPER_WINDOWS.load(Ordering::Relaxed) > 0
+}
+
+/// Secondary text: hints, subtitles and timestamps.
+pub fn muted_foreground() -> u32 {
+    let p = palette();
+    if over_wallpaper() { p.wallpaper_muted_foreground } else { p.muted_foreground }
+}
+
+pub fn border() -> u32 {
+    let p = palette();
+    if over_wallpaper() { p.wallpaper_border } else { p.border }
+}
+
+/// How a window sits over a wallpaper, from the web UI's `html.has-wallpaper`: the theme's
+/// background ink laid over the photo (`scrim`), then the sidebar, header and canvas at these
+/// opacities. The photo left under a surface is `(1 - surface) * (1 - scrim)`; the two multiply
+/// and get small fast, so tune the scrim rather than the surfaces.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Backdrop {
+    pub scrim: f32,
+    pub sidebar: f32,
+    pub header: f32,
+    pub canvas: f32,
+}
+
+impl Backdrop {
+    /// The weights for a wallpaper rendered with `look`, one of the add-on's filters. Print keeps
+    /// the most local contrast, dots of black beside dots of colour, so it gets the heaviest
+    /// scrim; frosted has blurred its detail away, so it may show the most photo.
+    pub fn for_look(look: &str) -> Self {
+        match look {
+            "print" => Self { scrim: 0.58, sidebar: 0.64, header: 0.55, canvas: 0.58 },
+            "frosted" => Self { scrim: 0.50, sidebar: 0.60, header: 0.52, canvas: 0.54 },
+            _ => Self { scrim: 0.52, sidebar: 0.64, header: 0.55, canvas: 0.58 },
+        }
+    }
+}
+
+/// Fills for the window's large surfaces.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Surfaces {
+    pub sidebar: Hsla,
+    pub header: Hsla,
+    pub canvas: Hsla,
+}
+
+impl Surfaces {
+    /// `palette`'s opaque surfaces, or see-through ones over a wallpaper's `backdrop`.
+    pub fn new(palette: &Palette, backdrop: Option<Backdrop>) -> Self {
+        let b = backdrop.unwrap_or(Backdrop { scrim: 0., sidebar: 1., header: 1., canvas: 1. });
+        Self {
+            sidebar: alpha(palette.sidebar, b.sidebar),
+            header: alpha(palette.header, b.header),
+            canvas: alpha(palette.canvas, b.canvas),
+        }
+    }
+}
 
 // Derived colors: token blends at fixed opacities over a surface.
 /// `border-border/60` on the sidebar.
@@ -588,8 +672,64 @@ pub fn application() -> Application {
 
 #[cfg(test)]
 mod tests {
-    use super::{Appearance, Assets, Icon, THEMES, mix, set_face, set_theme};
-    use gpui::AssetSource;
+    use super::{Appearance, Assets, Backdrop, Icon, Surfaces, THEMES, mix, set_face, set_theme};
+    use gpui::{AssetSource, Hsla, rgb};
+
+    /// WCAG contrast ratio between two opaque colors.
+    fn contrast(a: u32, b: u32) -> f32 {
+        let luminance = |c: u32| {
+            let channel = |shift: u32| {
+                let v = ((c >> shift) & 0xff) as f32 / 255.;
+                if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[::core::prelude::v1::test]
+    fn surfaces_stay_opaque_theme_colors_without_a_wallpaper() {
+        for palette in &THEMES {
+            let opaque = |color: u32| -> Hsla { rgb(color).into() };
+            assert_eq!(
+                Surfaces::new(palette, None),
+                Surfaces {
+                    sidebar: opaque(palette.sidebar),
+                    header: opaque(palette.header),
+                    canvas: opaque(palette.canvas),
+                },
+                "{}",
+                palette.id
+            );
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_wallpaper_shows_through_every_surface_and_muted_text_stays_readable() {
+        for palette in &THEMES {
+            // The photo at its worst for reading: white under a dark theme, black under a light one.
+            let photo = if palette.dark { 0xffffff } else { 0x000000 };
+            for look in zest_plugin_api::WALLPAPER_FILTERS {
+                let backdrop = Backdrop::for_look(look);
+                let scrimmed = mix(palette.background, photo, backdrop.scrim);
+                let fills = Surfaces::new(palette, Some(backdrop));
+                for (surface, color, fill) in [
+                    ("sidebar", palette.sidebar, fills.sidebar),
+                    ("header", palette.header, fills.header),
+                    ("canvas", palette.canvas, fills.canvas),
+                ] {
+                    let case = format!("{} {look} {surface}", palette.id);
+                    // Below about 15% the photo reads as broken rather than subtle.
+                    let photo_left = (1. - fill.a) * (1. - backdrop.scrim);
+                    assert!(photo_left >= 0.15, "{case}: only {photo_left:.2} of the photo shows");
+                    let behind = mix(color, scrimmed, fill.a);
+                    let ratio = contrast(palette.wallpaper_muted_foreground, behind);
+                    assert!(ratio >= 4.5, "{case}: muted text contrast {ratio:.2}");
+                }
+            }
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn zest_blends_match_their_reference_colors() {
