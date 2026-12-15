@@ -5,6 +5,11 @@ a replacement for the commit history.
 
 ## Unreleased
 
+### Fixed
+
+- Customize > Models no longer shows **Sign in** for ChatGPT, the Codex CLI or
+  Claude Code when you are already signed in.
+
 ## 0.5.0 stable - 2026-12-15
 
 ### Changed

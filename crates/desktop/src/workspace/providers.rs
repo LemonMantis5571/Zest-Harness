@@ -37,6 +37,26 @@ fn signs_in(choice: Option<ProviderChoice>) -> bool {
     matches!(choice, Some(ProviderChoice::ClaudeCode | ProviderChoice::CodexCli | ProviderChoice::ChatGpt))
 }
 
+/// Whether Customize > Models offers **Sign in** for provider `id`: when the last check of
+/// `rows` did not find it signed in, or has no row for it.
+fn offers_sign_in(rows: &[ProviderRow], id: &str) -> bool {
+    rows.iter()
+        .find(|r| r.id == id)
+        .is_none_or(|r| r.state != ProviderState::Ready)
+}
+
+impl Workspace {
+    /// Checks every provider's sign-in again, without reloading the config.
+    pub(super) fn check_sign_ins(&mut self) {
+        self.providers_page.rows = provider_setup::rows(&self.project.config);
+    }
+
+    /// Customize > Models shows **Sign in** for `id` only when this is true.
+    pub(super) fn needs_sign_in(&self, id: &str) -> bool {
+        offers_sign_in(&self.providers_page.rows, id)
+    }
+}
+
 impl Workspace {
     /// Reads the providers again and reloads the project config so new chats see the change.
     pub(super) fn load_providers(&mut self, cx: &mut Context<Self>) {
@@ -298,5 +318,37 @@ impl Workspace {
                 }))),
         )
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::offers_sign_in;
+    use zest_core::provider_setup::{ProviderChoice, ProviderRow, ProviderState};
+
+    fn row(id: &str, state: ProviderState) -> ProviderRow {
+        ProviderRow {
+            id: id.into(),
+            label: "ChatGPT".into(),
+            method: "ChatGPT sign-in".into(),
+            choice: Some(ProviderChoice::ChatGpt),
+            state,
+            detail: String::new(),
+            is_default: false,
+            takes_key: false,
+        }
+    }
+
+    #[test]
+    fn models_offers_sign_in_only_to_a_provider_that_is_not_signed_in() {
+        let rows = [
+            row("codex-chatgpt", ProviderState::Ready),
+            row("codex", ProviderState::NeedsSignIn),
+            row("claude", ProviderState::Unknown),
+        ];
+        assert!(!offers_sign_in(&rows, "codex-chatgpt"));
+        assert!(offers_sign_in(&rows, "codex"));
+        assert!(offers_sign_in(&rows, "claude"));
+        assert!(offers_sign_in(&rows, "not-checked-yet"));
     }
 }
