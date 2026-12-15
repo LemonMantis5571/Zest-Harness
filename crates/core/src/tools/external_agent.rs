@@ -4018,8 +4018,10 @@ mod tests {
     #[tokio::test]
     async fn a_slow_approval_does_not_eat_the_turn_budget() {
         let temp = tempfile::tempdir().unwrap();
+        // The silence limit leaves the fixture time to answer after Allow on a
+        // loaded machine; the approval below waits longer than the limit.
         let mut config = fixture_config("ask_then_result", false);
-        config.timeout_secs = 1;
+        config.timeout_secs = 3;
         let mut events = Vec::new();
         let mut sink = |event| events.push(event);
         struct SlowAllow;
@@ -4034,7 +4036,7 @@ mod tests {
                 if subtype != "can_use_tool" {
                     return None;
                 }
-                tokio::time::sleep(Duration::from_millis(1500)).await;
+                tokio::time::sleep(Duration::from_secs(4)).await;
                 Some(crate::provider::claude_control::control_response(
                     &request_id,
                     true,
@@ -4044,7 +4046,7 @@ mod tests {
         }
         let mut allow = SlowAllow;
         let run = tokio::time::timeout(
-            Duration::from_secs(4),
+            Duration::from_secs(20),
             run_headless_command_streaming(
                 temp.path(),
                 &config,
@@ -4070,8 +4072,10 @@ mod tests {
         let mut events = Vec::new();
         let mut sink = |event| events.push(event);
 
+        // A child whose stdin stays open never exits, so any bound catches the
+        // hang; this one leaves room for a slow start under parallel tests.
         let run = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(15),
             run_headless_command_streaming(
                 temp.path(),
                 &config,
