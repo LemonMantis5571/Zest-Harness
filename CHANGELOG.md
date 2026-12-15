@@ -26,6 +26,8 @@ a replacement for the commit history.
 - Workbench > Worktrees can delete a worktree chat. It asks first, refuses
   while the checkout has uncommitted changes, deletes the folder with the chats
   saved in it, and keeps the branch and its commits.
+- Saved split views in the sidebar have a **Remove split view** button. Their
+  chats stay in the list.
 
 ## 0.5.0 stable - 2026-12-15
 

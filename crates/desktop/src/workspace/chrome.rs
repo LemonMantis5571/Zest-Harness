@@ -589,16 +589,26 @@ impl Workspace {
             )
             .child(ui::icon_button_xs("compact-new-chat", Icon::Plus, "New chat in this project", cx.listener(|ws, _, w, cx| ws.new_chat(w, cx))));
         let splits = div().flex().flex_col().children(self.saved_layouts.iter().enumerate().map(|(index, group)| {
-            chat_row(
-                SharedString::from(format!("saved-split-{index}")),
-                Icon::Columns2,
-                format!("Split view with {} chats", group.ids().len()),
-                String::new(),
-                false,
-                false,
-                false,
-                cx.listener(move |ws, _, w, cx| ws.reopen_group(index, w, cx)),
-            )
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .child(div().flex_1().min_w_0().child(chat_row(
+                    SharedString::from(format!("saved-split-{index}")),
+                    Icon::Columns2,
+                    format!("Split view with {} chats", group.ids().len()),
+                    String::new(),
+                    false,
+                    false,
+                    false,
+                    cx.listener(move |ws, _, w, cx| ws.reopen_group(index, w, cx)),
+                )))
+                .child(ui::icon_button_xs(
+                    SharedString::from(format!("forget-split-{index}")),
+                    Icon::X,
+                    "Remove split view",
+                    cx.listener(move |ws, _, _, cx| ws.forget_group(index, cx)),
+                ))
         }));
         let current_group = div()
             .flex_none()
