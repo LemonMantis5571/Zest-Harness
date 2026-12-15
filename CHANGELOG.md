@@ -7,6 +7,8 @@ a replacement for the commit history.
 
 ### Fixed
 
+- Customize > Models no longer shows **Sign in** for ChatGPT, the Codex CLI or
+  Claude Code when you are already signed in.
 - The wallpaper add-on is visible again in the desktop app. With a wallpaper
   set, the sidebar, chat header and chat canvas are see-through over the
   image, with a scrim weighted per look, and muted text and borders are lifted
