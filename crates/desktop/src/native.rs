@@ -919,6 +919,44 @@ mod tests {
         assert!(saved.agent_messages.is_empty());
     }
 
+    /// Cursor support was removed. A config whose default still names it and a
+    /// chat saved on it both open: new chats use a remaining provider, and the
+    /// old chat keeps its history and asks for a configured provider.
+    #[test]
+    fn a_default_and_a_chat_on_the_removed_cursor_provider_still_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut project = Project::open(dir.path().into(), true).unwrap();
+        project.demo = false;
+        project.config = Config::parse(
+            "[providers.cursor]\nkind = \"cursor_acp\"\nmode = \"plan\"\n\n\
+             [providers.claude]\nkind = \"claude_code\"\n\n\
+             [default]\nprovider = \"cursor\"\nmodel = \"composer-2.5\"\n",
+        )
+        .unwrap();
+        assert_eq!(project.default_provider(), "claude");
+
+        let id = "thread-cursor-chat";
+        std::fs::write(
+            project.store.dir().join(format!("{id}.json")),
+            r#"{"version":5,"id":"thread-cursor-chat","createdAt":1,"updatedAt":2,
+"providerId":"cursor","providerKind":"cursor_acp",
+"providerSession":{"kind":"cursor_acp","session_id":"cursor-session-1"},
+"messages":[{"role":"user","id":"u1","text":"earlier question"}],"agentMessages":[]}"#,
+        )
+        .unwrap();
+        let thread = project.store.load(id).unwrap();
+        assert_eq!(thread.provider_session, None);
+        let chat = Chat::new(project, thread);
+        assert_eq!(chat.options.lock().unwrap().provider, "cursor");
+        let input = chat.enqueue("new question", vec![]).unwrap();
+        let (events, _rx) = mpsc::unbounded();
+        let result = executor().block_on(chat.run(&input.id, &events, &CancelToken::new()));
+        assert!(result.unwrap_err().to_string().contains("'cursor' is unavailable"));
+        let saved = chat.project.store.load(id).unwrap();
+        assert_eq!(saved.messages[0].searchable_text(), "earlier question");
+        assert_eq!(saved.pending_inputs[0].id, input.id, "the new message waits for a provider");
+    }
+
     /// A chat whose remembered model the provider stopped listing still runs:
     /// it moves to a model the provider offers instead of refusing every turn.
     #[test]
@@ -1034,7 +1072,7 @@ mod tests {
         let project = Project::open(dir.path().into(), true).unwrap();
         let chat = Chat::new(project, Thread::new());
         chat.thread.lock().unwrap().provider_session =
-            Some(zest_core::provider::ProviderSessionRef::CursorAcp { session_id: "stale".into() });
+            Some(zest_core::provider::ProviderSessionRef::CodexAppServer { thread_id: "stale".into() });
         let input = chat.enqueue("Explain the stop button", vec![]).unwrap();
         let (events, _rx) = mpsc::unbounded();
         let cancel = CancelToken::new();

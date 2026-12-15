@@ -70,7 +70,8 @@ Desktop.ini
 /docs/CODEBASE_AUDIT.md
 
 # --- Scratch / local experiments ---
-# ACP probe transcripts: local captures that quote workspace content.
+# Transcripts from the removed Cursor ACP probe: local captures that quote
+# workspace content. Kept ignored so old captures are not committed.
 /outputs/acp-probe/
 # Generated media does not belong in output reports. Intentional app/document
 # assets belong in the relevant assets/ or docs/ directory and need review.

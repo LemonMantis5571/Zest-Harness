@@ -252,11 +252,6 @@ fn cli_enable_copy(choice: ProviderChoice) -> Option<(&'static str, &'static str
             "Zest will use your Codex CLI session as the parent agent, with no delegated worker involved.",
             "Enable Codex CLI",
         )),
-        ProviderChoice::Cursor => Some((
-            "Use Cursor subscription",
-            "Zest will use your Cursor CLI session as the parent agent, with no delegated worker involved.",
-            "Enable Cursor",
-        )),
         _ => None,
     }
 }

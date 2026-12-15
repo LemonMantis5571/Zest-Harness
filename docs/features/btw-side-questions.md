@@ -41,4 +41,4 @@ User-facing reference: [docs/BTW.md](../BTW.md) (per-provider fork behaviour, li
 ## Pitfalls
 - Never fork a moving provider cursor: side conversations always use `without_provider_session()` and replay the saved transcript.
 - Late deltas after close must not reopen the panel or reach the main chat; keep the generation check in both the delta loop and the final result.
-- Provider-specific side sessions live in the provider modules: Codex `thread/fork` in `provider/codex_app_server.rs`, Claude `--fork-session` in `provider/claude_code.rs`, and Cursor's separate Ask-mode session via `Provider::side_conversation_provider` in `provider/cursor_acp.rs`.
+- Provider-specific side sessions live in the provider modules: Codex `thread/fork` in `provider/codex_app_server.rs` and Claude `--fork-session` in `provider/claude_code.rs`. A provider that needs a separate transport for side conversations can return one from `Provider::side_conversation_provider`; none does today.

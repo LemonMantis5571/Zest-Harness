@@ -20,8 +20,6 @@ pub mod codex_app_server;
 pub mod codex_models;
 pub mod codex_oauth;
 pub mod codex_rig;
-pub mod cursor_acp;
-pub mod cursor_models;
 pub mod driver;
 pub mod openai_compatible;
 pub mod registry;
@@ -110,10 +108,6 @@ pub fn descriptor_for_picker_id(provider_id: &str) -> ProviderDescriptor {
         "anthropic" => (DEFAULT_MODEL.to_string(), ANTHROPIC_KNOWN_MODELS),
         "claude" => (DEFAULT_MODEL.to_string(), &[][..]),
         "antigravity" => ("gemini-4-argon".to_string(), &[][..]),
-        "cursor" => (
-            cursor_acp::DEFAULT_CURSOR_MODEL.to_string(),
-            cursor_models::BUILTIN_MODELS,
-        ),
         _ => (DEFAULT_MODEL.to_string(), &[][..]),
     };
     ProviderDescriptor {
@@ -179,7 +173,6 @@ const CLAUDE_HAIKU_WINDOW: u64 = 200_000;
 const GEMINI_WINDOW: u64 = 1_048_576;
 const GPT_LONG_WINDOW: u64 = 1_050_000;
 const GPT_STANDARD_WINDOW: u64 = 272_000;
-const COMPOSER_WINDOW: u64 = 200_000;
 const GROK_WINDOW: u64 = 256_000;
 const OPEN_WEIGHT_LONG_WINDOW: u64 = 1_000_000;
 
@@ -227,8 +220,8 @@ pub(crate) fn cli_startup_error(
 /// The JSON-RPC `error` for a request a CLI sent that Zest does not handle.
 ///
 /// A wrong-shaped `result` (Codex got `{"decision":"decline"}` for anything
-/// unknown, Cursor got `null`) leaves the CLI to fail on parsing it or to wait.
-/// "Method not found" is the answer both protocols define.
+/// unknown) leaves the CLI to fail on parsing it or to wait. "Method not found"
+/// is the answer JSON-RPC defines.
 pub(crate) fn method_not_found(method: &str) -> Value {
     serde_json::json!({
         "code": -32601,
@@ -240,7 +233,7 @@ pub(crate) fn method_not_found(method: &str) -> Value {
 /// discovery. Explicit provider catalogues remain authoritative for model ids;
 /// these values only keep the UI honest when no capacity was configured.
 ///
-/// Recognised families use published API (or Cursor-product) windows. An
+/// Recognised families use published API windows. An
 /// unrecognised id stays at [`FALLBACK_CONTEXT_WINDOW`] unless the LiteLLM
 /// cache, loaded at rate refresh, has a larger `max_input_tokens`.
 pub fn context_window_for_model(model: &str) -> u64 {
@@ -254,8 +247,8 @@ pub fn context_window_for_model(model: &str) -> u64 {
 }
 
 fn heuristic_context_window(model: &str) -> u64 {
-    let raw = model.to_ascii_lowercase();
-    let model = raw.strip_prefix("cursor-").unwrap_or(raw.as_str());
+    let model = model.to_ascii_lowercase();
+    let model = model.as_str();
 
     if model.contains("haiku-5-5") {
         return CLAUDE_WINDOW;
@@ -269,12 +262,10 @@ fn heuristic_context_window(model: &str) -> u64 {
     if model.contains("gemini") {
         return GEMINI_WINDOW;
     }
-    if model.contains("composer") {
-        return COMPOSER_WINDOW;
-    }
     if model.contains("grok") {
-        // Cursor serves 256K; the xAI API is 500K. Overflowing the host is
-        // worse than compacting a little early on a direct Grok endpoint.
+        // Hosts serving Grok have offered 256K (Cursor did); the xAI API is
+        // 500K. Overflowing the host is worse than compacting a little early on
+        // a direct Grok endpoint.
         return GROK_WINDOW;
     }
     if model.contains("gpt-6")
@@ -325,7 +316,6 @@ pub(super) fn model_supports_vision(model_id: &str) -> bool {
         || bare == "deepseek-flash"
         || bare.starts_with("deepseek-v4")
         || bare.starts_with("grok-4")
-        || bare.starts_with("composer-")
 }
 
 /// Static catalogue a provider exposes for pickers and session validation.
@@ -673,9 +663,6 @@ pub enum ProviderSessionRef {
     CodexAppServer {
         thread_id: String,
     },
-    CursorAcp {
-        session_id: String,
-    },
     /// A Claude Code session, plus the model it was opened under.
     ///
     /// The model is part of the reference rather than checked elsewhere because
@@ -702,6 +689,35 @@ impl ProviderSessionRef {
             _ => None,
         }
     }
+}
+
+/// `kind` tags of saved session references whose provider Zest no longer has.
+/// Cursor (`cursor_acp`) was removed; chats saved on it must still open.
+const RETIRED_SESSION_KINDS: &[&str] = &["cursor_acp"];
+
+/// Read a saved [`ProviderSessionRef`], dropping one whose provider was removed.
+///
+/// Failing on a retired kind would set the whole chat aside as corrupt, yet no
+/// provider can resume that session anyway. It reads as no session, so the next
+/// turn starts a fresh one. Any other shape still fails: a damaged reference
+/// for a provider Zest has is not silently forgotten.
+pub(crate) fn deserialize_saved_session<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<ProviderSessionRef>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let Some(value) = Option::<Value>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let kind = value.get("kind").and_then(Value::as_str);
+    if kind.is_some_and(|kind| RETIRED_SESSION_KINDS.contains(&kind)) {
+        return Ok(None);
+    }
+    serde_json::from_value(value)
+        .map(Some)
+        .map_err(D::Error::custom)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1378,10 +1394,8 @@ model = "deepseek-v4-flash"
             ("claude-fable-5-1", CLAUDE_WINDOW),
             ("gemini-3.1-pro", GEMINI_WINDOW),
             ("gemini-3.8-flash", GEMINI_WINDOW),
-            ("composer-2.5", COMPOSER_WINDOW),
-            ("composer-2.5-fast", COMPOSER_WINDOW),
-            ("cursor-grok-4.6", GROK_WINDOW),
-            ("cursor-grok-4.6-fast", GROK_WINDOW),
+            ("grok-4.6", GROK_WINDOW),
+            ("grok-4.6-fast", GROK_WINDOW),
             ("gpt-5.6-sol", GPT_LONG_WINDOW),
             ("gpt-6.1-sol", GPT_LONG_WINDOW),
             ("gpt-6-astra", GPT_LONG_WINDOW),

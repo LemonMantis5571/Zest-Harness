@@ -55,7 +55,7 @@ struct CachedCatalogue {
     upgrades: BTreeMap<String, String>,
 }
 
-/// `<data dir>/zest/codex-models.json`, beside `cursor-models.json`.
+/// `<data dir>/zest/codex-models.json`.
 pub fn cache_path() -> Option<PathBuf> {
     dirs::data_dir().map(|dir| dir.join("zest").join("codex-models.json"))
 }

@@ -239,12 +239,6 @@ fn window_in_map(windows: &BTreeMap<String, u64>, model_id: &str) -> Option<u64>
     if let Some(window) = windows.get(&key) {
         return Some(*window);
     }
-    let stripped = key.strip_prefix("cursor-").unwrap_or(key.as_str());
-    if stripped != key {
-        if let Some(window) = windows.get(stripped) {
-            return Some(*window);
-        }
-    }
     for suffix in [
         "-fast",
         "-thinking",
@@ -252,13 +246,13 @@ fn window_in_map(windows: &BTreeMap<String, u64>, model_id: &str) -> Option<u64>
         "-thinking-fast",
         "-none-fast",
     ] {
-        if let Some(base) = stripped.strip_suffix(suffix) {
+        if let Some(base) = key.strip_suffix(suffix) {
             if let Some(window) = windows.get(base) {
                 return Some(*window);
             }
         }
     }
-    windows.get(&format!("{stripped}-preview")).copied()
+    windows.get(&format!("{key}-preview")).copied()
 }
 
 struct ProjectedCatalog {
@@ -549,7 +543,6 @@ mod tests {
         assert_eq!(catalog.context_window("gpt-5.2"), Some(272_000));
         assert_eq!(catalog.context_window("gpt-5.2-fast"), Some(272_000));
         assert_eq!(catalog.context_window("gemini-3.1-pro"), Some(1_048_576));
-        assert_eq!(catalog.context_window("cursor-gpt-5.2"), Some(272_000));
         assert_eq!(catalog.context_window("unknown-model"), None);
     }
 

@@ -30,7 +30,7 @@ connected provider actually serves turns is in
 
 - Customize > Providers lists the configured providers (the one new chats use
   first, marked "New chats"), then the standard providers not added yet: Claude
-  Code, Codex CLI, ChatGPT, Cursor, Anthropic API and an OpenAI-compatible API.
+  Code, Codex CLI, ChatGPT, Anthropic API and an OpenAI-compatible API.
   Each row has a status (Ready, Needs sign-in, Needs a key, Unverified, Not
   added) and a line with the signed-in account, what is missing, or "Already
   signed in. Add it to use it." when the vendor CLI is signed in but the project
@@ -39,13 +39,17 @@ connected provider actually serves turns is in
   with "Add a provider to start chatting." **Add** writes the entry to the
   project's `zest.toml` when it has one, otherwise to the user's (the page says
   which): CLI kinds and ChatGPT in one click with Zest's defaults (Claude Code
-  in `auto` permission mode, Cursor in `agent` mode, no model allow-lists), API
+  in `auto` permission mode, no model allow-lists), API
   kinds through a form (API key, and for an OpenAI-compatible endpoint its URL
   and model). The first provider added becomes the one new chats use.
 - **Use for new chats** sets `[default] provider`, dropping a default model and
   effort chosen for another provider. A chat uses its saved provider
   (`Thread.provider_id`); a new chat uses that default, else the first
   configured provider. The offline demo uses the built-in `demo` provider.
+- Cursor is no longer a provider. A `kind = "cursor_acp"` entry left in
+  `zest.toml` is dropped when the config loads (with a notice in the CLI's
+  config warnings), so it is not listed here, and a `[default]` that named it
+  is ignored, so new chats use the first configured provider.
 - With no provider configured, Customize > Models says "Add a provider in
   Customize > Providers to start a turn." and a turn fails with "Choose a
   configured provider. '<id>' is unavailable."
@@ -58,8 +62,8 @@ connected provider actually serves turns is in
   it is a `codex_oauth`, `codex_cli` or `claude_code` entry. It runs the vendor
   login (`claude auth login`, `codex login`) in its own console window, or an
   in-process ChatGPT PKCE sign-in on `localhost:1455` stored under the entry's
-  `credential` account (else the provider id). There is no Cursor sign-in and
-  no ChatGPT risk confirmation.
+  `credential` account (else the provider id). There is no ChatGPT risk
+  confirmation.
 - While a sign-in runs the workspace note shows the login's browser text and
   the button becomes **Cancel sign-in**, which kills the login ("Sign-in
   cancelled."). The status is polled every 500 ms until it reports "Signed
@@ -96,10 +100,9 @@ connected provider actually serves turns is in
    0. `Drop for Workspace` kills a login still running.
 3. `auth::detect_all` checks sign-in state without reading or returning
    secrets: it checks that a credentials file exists and parses
-   (`~/.claude/.credentials.json`, `$CODEX_HOME/auth.json`), reads only
-   `authInfo.email` from `~/.cursor/cli-config.json`, and treats "can't tell"
-   as `Unknown`. `zest auth` (CLI) prints these rows; the desktop app does not
-   use them.
+   (`~/.claude/.credentials.json`, `$CODEX_HOME/auth.json`), and treats
+   "can't tell" as `Unknown`. `zest auth` (CLI) prints these rows; the desktop
+   app does not use them.
 4. `credentials.rs`: keyring service `zest`, per-process result cache, secrets of
    1280+ UTF-16 units chunked on Windows (`zest-chunked:N` manifest), every write
    read back through a fresh entry; macOS uses an owner-only
