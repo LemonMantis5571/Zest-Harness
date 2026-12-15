@@ -88,12 +88,12 @@ fn control(command: MediaCommand) -> Result<NowPlayingView, String> {
         MediaCommand::Previous => session
             .TrySkipPreviousAsync()
             .map_err(|error| format!("could not skip back: {error}"))?
-            .get()
+            .join()
             .map_err(|error| format!("could not skip back: {error}"))?,
         MediaCommand::Next => session
             .TrySkipNextAsync()
             .map_err(|error| format!("could not skip forward: {error}"))?
-            .get()
+            .join()
             .map_err(|error| format!("could not skip forward: {error}"))?,
         MediaCommand::Toggle => {
             let status = playback_info
@@ -103,13 +103,13 @@ fn control(command: MediaCommand) -> Result<NowPlayingView, String> {
                 session
                     .TryPauseAsync()
                     .map_err(|error| format!("could not pause: {error}"))?
-                    .get()
+                    .join()
                     .map_err(|error| format!("could not pause: {error}"))?
             } else {
                 session
                     .TryPlayAsync()
                     .map_err(|error| format!("could not play: {error}"))?
-                    .get()
+                    .join()
                     .map_err(|error| format!("could not play: {error}"))?
             }
         }
@@ -143,7 +143,7 @@ fn current_session(
 
     GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
         .map_err(|error| format!("could not access media controls: {error}"))?
-        .get()
+        .join()
         .map_err(|error| format!("could not access media controls: {error}"))?
         .GetCurrentSession()
         .map_err(|error| format!("no music app is active: {error}"))
@@ -159,7 +159,7 @@ fn read_windows_now_playing() -> NowPlayingView {
     let result: Result<NowPlayingView, String> = (|| {
         let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
             .map_err(|error| error.to_string())?
-            .get()
+            .join()
             .map_err(|error| error.to_string())?;
         let session = manager
             .GetCurrentSession()
@@ -174,7 +174,7 @@ fn read_windows_now_playing() -> NowPlayingView {
         let properties = session
             .TryGetMediaPropertiesAsync()
             .map_err(|error| error.to_string())?
-            .get()
+            .join()
             .map_err(|error| error.to_string())?;
         let timeline = session.GetTimelineProperties().ok();
         let status = match playback_status {
@@ -300,13 +300,13 @@ fn read_thumbnail(
     use windows::Storage::Streams::DataReader;
 
     const MAX_ARTWORK_BYTES: u64 = 1_500_000;
-    let stream = reference.OpenReadAsync().ok()?.get().ok()?;
+    let stream = reference.OpenReadAsync().ok()?.join().ok()?;
     let size = stream.Size().ok()?.min(MAX_ARTWORK_BYTES);
     if size == 0 {
         return None;
     }
     let reader = DataReader::CreateDataReader(&stream).ok()?;
-    let loaded = reader.LoadAsync(size as u32).ok()?.get().ok()?;
+    let loaded = reader.LoadAsync(size as u32).ok()?.join().ok()?;
     if loaded == 0 {
         return None;
     }
