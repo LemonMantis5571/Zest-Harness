@@ -281,6 +281,35 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Takes the open project out of the sidebar and the recent list, then shows the next recent
+    /// project in this window, or the start screen when none is left. Its folder and chats stay.
+    fn forget_open_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.project.path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let next = match launcher::forget_open_project(&self.project.registry_dir, &self.project.path) {
+            Ok(next) => next,
+            Err(e) => {
+                self.toast(ToastKind::Error, e, cx);
+                return;
+            }
+        };
+        let note = format!("Removed {name} from Zest. Its folder and chats are still on disk.");
+        let registry = self.project.registry_dir.clone();
+        let current_window = window.window_handle();
+        cx.defer(move |cx| {
+            let project = next.and_then(|path| Project::open(path, false).ok());
+            let _ = current_window.update(cx, |_, w, cx| match project {
+                Some(project) => {
+                    launcher::record_recent_project(&registry, &project.path);
+                    let ws = w.replace_root(cx, |w, cx| Workspace::new(project, w, cx));
+                    ws.update(cx, |ws, cx| ws.toast(ToastKind::Success, note, cx));
+                }
+                None => {
+                    w.replace_root(cx, |_, cx| launcher::Launcher::new(cx));
+                }
+            });
+        });
+    }
+
     fn open_other_project_chat(
         &mut self,
         path: PathBuf,
@@ -632,7 +661,7 @@ impl Workspace {
                             .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(theme::muted_foreground()))
-                            .child(project_name),
+                            .child(project_name.clone()),
                     )
                     .on_click(cx.listener(|ws, _, _, cx| {
                         ws.project_open = !ws.project_open;
@@ -644,7 +673,16 @@ impl Workspace {
                 Icon::Plus,
                 "New chat in this project",
                 cx.listener(|ws, _, w, cx| ws.new_chat(w, cx)),
-            ));
+            ))
+            // Quick chats and the offline demo are not recent projects, so there is nothing to remove.
+            .when(!self.is_free_chats_window() && !self.project.demo, |d| {
+                d.child(ui::icon_button_xs(
+                    "project-forget",
+                    Icon::X,
+                    SharedString::from(format!("Remove {project_name} from Zest")),
+                    cx.listener(|ws, _, w, cx| ws.forget_open_project(w, cx)),
+                ))
+            });
         // Compact list: the project name is the only heading tier, with New chat always visible.
         let compact_heading = div()
             .px(px(6.))
