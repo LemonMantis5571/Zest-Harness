@@ -5,6 +5,11 @@ a replacement for the commit history.
 
 ## Unreleased
 
+### Added
+
+- Recent projects in the sidebar have a **Remove from Zest** button. It takes
+  the project out of Zest's list and leaves its folder and chats on disk.
+
 ## 0.5.0 stable - 2026-12-15
 
 ### Changed

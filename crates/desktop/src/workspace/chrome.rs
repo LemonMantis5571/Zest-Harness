@@ -211,6 +211,22 @@ impl Workspace {
         .detach();
     }
 
+    /// Takes another project out of the sidebar and the recent list. Its folder and chats stay.
+    fn forget_project(&mut self, path: PathBuf, name: String, cx: &mut Context<Self>) {
+        match launcher::forget_recent_project(&self.project.registry_dir, &path) {
+            Ok(()) => {
+                self.other_projects.retain(|(p, _, _)| *p != path);
+                self.toast(
+                    ToastKind::Success,
+                    format!("Removed {name} from Zest. Its folder and chats are still on disk."),
+                    cx,
+                );
+            }
+            Err(e) => self.toast(ToastKind::Error, e, cx),
+        }
+        cx.notify();
+    }
+
     fn open_other_project_chat(
         &mut self,
         path: PathBuf,
@@ -242,6 +258,8 @@ impl Workspace {
         for (p_idx, (path, name, chats)) in self.other_projects.iter().enumerate() {
             let open_path = path.clone();
             let new_chat_path = path.clone();
+            let forget_path = path.clone();
+            let forget_name = name.clone();
             let mut group = div().flex_none().flex().flex_col().gap(px(2.)).child(
                 div()
                     .flex()
@@ -283,6 +301,14 @@ impl Workspace {
                         SharedString::from(format!("New chat in {name}")),
                         cx.listener(move |ws, _, w, cx| {
                             ws.open_other_project_chat(new_chat_path.clone(), None, w, cx);
+                        }),
+                    ))
+                    .child(ui::icon_button_xs(
+                        SharedString::from(format!("other-proj-forget-{p_idx}")),
+                        Icon::X,
+                        SharedString::from(format!("Remove {name} from Zest")),
+                        cx.listener(move |ws, _, _, cx| {
+                            ws.forget_project(forget_path.clone(), forget_name.clone(), cx);
                         }),
                     )),
             );
