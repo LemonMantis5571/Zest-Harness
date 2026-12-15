@@ -200,6 +200,21 @@ pub(super) fn record_recent_project(registry_dir: &Path, path: &Path) {
     );
 }
 
+/// Take a project out of `<registry_dir>/known-workspaces.json`, and hide it from Workbench >
+/// Worktrees when it is a Zest worktree. Its folder and chats are left as they are; opening it
+/// again brings it back.
+pub(super) fn forget_recent_project(registry_dir: &Path, path: &Path) -> Result<(), String> {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let key = normalize_project_key(&canonical);
+    let mut existing = load_recent_projects(registry_dir);
+    existing.retain(|p| normalize_project_key(p) != key);
+    zest_core::fsutil::atomic_write_json(&registry_dir.join(KNOWN_WORKSPACES_FILE), &existing)
+        .map_err(|e| format!("Could not update the recent projects: {e}"))?;
+    // Only a worktree with a saved record is listed there; for any other folder this is a no-op.
+    let _ = zest_core::worktree_registry::set_visibility(registry_dir, &canonical, false);
+    Ok(())
+}
+
 /// Same short folder format as pre-GPUI `ProviderPicker.tsx`: last two path segments.
 fn short_root(path: &Path) -> String {
     let cleaned = zest_core::display_path(path);
@@ -1497,6 +1512,25 @@ mod tests {
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0], std::fs::canonicalize(&p1).unwrap());
         assert_eq!(loaded[1], std::fs::canonicalize(&p2).unwrap());
+    }
+
+    #[::core::prelude::v1::test]
+    fn forgetting_a_recent_project_keeps_its_folder_and_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let p1 = dir.path().join("alpha");
+        let p2 = dir.path().join("beta");
+        std::fs::create_dir_all(p1.join(".zest/threads")).unwrap();
+        std::fs::create_dir_all(&p2).unwrap();
+        record_recent_project(dir.path(), &p1);
+        record_recent_project(dir.path(), &p2);
+
+        forget_recent_project(dir.path(), &p1).unwrap();
+        assert_eq!(load_recent_projects(dir.path()), [std::fs::canonicalize(&p2).unwrap()]);
+        assert!(p1.join(".zest/threads").is_dir(), "the folder and its chats stay");
+
+        // A folder that is not listed changes nothing.
+        forget_recent_project(dir.path(), &p1).unwrap();
+        assert_eq!(load_recent_projects(dir.path()).len(), 1);
     }
 
     #[::core::prelude::v1::test]

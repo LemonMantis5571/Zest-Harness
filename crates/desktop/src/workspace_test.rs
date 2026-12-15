@@ -152,7 +152,14 @@ pub(super) async fn check(handle: WindowHandle<Workspace>, cx: &mut AsyncApp) {
             ws.open(&third, w, cx);
             assert!(ws.layout.as_ref().unwrap().visible(&third));
             ws.close_pane(&third, w, cx);
-            assert_eq!(ws.layout.as_ref().unwrap().ids(), [first.clone(), second]);
+            assert_eq!(ws.layout.as_ref().unwrap().ids(), [first.clone(), second.clone()]);
+            let saved_splits = ws.saved_layouts.len();
+            ws.split(w, cx);
+            assert_eq!(ws.saved_layouts.len(), saved_splits + 1);
+            ws.forget_group(saved_splits, cx);
+            assert_eq!(ws.saved_layouts.len(), saved_splits);
+            assert!(ws.layout.is_none());
+            assert!(ws.chats.contains_key(&second), "removing a split view keeps its chats");
             ws.open(&first, w, cx);
             assert_eq!(ws.active, first);
             ws.fork(Some(&saved.checkpoints[1].id), w, cx);

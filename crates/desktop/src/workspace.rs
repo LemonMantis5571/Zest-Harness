@@ -195,6 +195,8 @@ pub struct Workspace {
     workspace_check: Option<String>,
     /// Auto-detected and `.zest/actions.toml` check/run actions for this project.
     project_actions: Vec<zest_core::jobs::ProjectAction>,
+    /// The project action Workbench > Activity is asking to remove.
+    remove_action_confirm: Option<String>,
     /// Selected job id in `Workbench > Jobs` for live output inspection.
     selected_job: Option<String>,
     changes: ChangesState,
@@ -359,6 +361,7 @@ impl Workspace {
             advisor_draft: advisor::AdvisorDraft::default(),
             workspace_check: None,
             project_actions,
+            remove_action_confirm: None,
             selected_job: None,
             changes: ChangesState {
                 snapshot: None,
@@ -1010,6 +1013,8 @@ impl Workspace {
             Panel::Extras => self.load_extras(cx),
             Panel::Mcp => self.load_mcp(cx),
             Panel::Providers => self.load_providers(cx),
+            // Models offers Sign in only for a provider that is not signed in.
+            Panel::Settings => self.check_sign_ins(),
             Panel::Advisor => self.load_advisor(cx),
             Panel::Delegation => self.load_board(true, cx),
             Panel::Activity => {
@@ -1371,7 +1376,8 @@ impl Workspace {
                             ws.select_model(&pick_id, None, None, w, cx);
                         }));
 
-                    if is_current && can_login {
+                    let offer_login = self.login.is_some() || self.needs_sign_in(id);
+                    if is_current && can_login && offer_login {
                         if self.login.is_some() {
                             row = row.child(
                                 div()
@@ -2786,6 +2792,25 @@ impl Workspace {
         page.into_any_element()
     }
 
+    /// Removes a project action from the list: deletes it from `.zest/actions.toml`, or hides a
+    /// detected one there.
+    pub(super) fn remove_project_action(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.remove_action_confirm = None;
+        match zest_core::jobs::remove_project_action(&self.project.path, name) {
+            Ok(zest_core::jobs::RemovedAction::Deleted) => {
+                self.toast(ToastKind::Success, format!("Removed {name} from .zest/actions.toml."), cx)
+            }
+            Ok(zest_core::jobs::RemovedAction::Hidden) => self.toast(
+                ToastKind::Success,
+                format!("Hid {name}. Take it out of hidden in .zest/actions.toml to bring it back."),
+                cx,
+            ),
+            Err(e) => self.toast(ToastKind::Error, e, cx),
+        }
+        self.project_actions = zest_core::jobs::discover_project_actions(&self.project.path);
+        cx.notify();
+    }
+
     /// Starts a project check/run action as a tracked background job and switches to Jobs.
     pub(super) fn run_project_action(
         &mut self,
@@ -3884,7 +3909,7 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.track_navigation();
         let main = if self.panel == Panel::Chat {
-            let chat = chrome::canvas_frame(self.panes(cx));
+            let chat = chrome::canvas_frame(self.panes(cx), self.surfaces().canvas);
             match self.dock {
                 Some(tool) => {
                     // Keep the panel inside a window that got smaller since it was sized.
@@ -3899,6 +3924,7 @@ impl Render for Workspace {
             self.page_frame(self.panel_body(cx), cx)
         };
         let toasts = self.toast_stack(cx);
+        let backdrop = self.extras.backdrop();
         div()
             .id("workspace")
             .key_context("Workspace")
@@ -3922,20 +3948,19 @@ impl Render for Workspace {
                     ws.page(Panel::Chat, w, cx);
                 }
             }))
-            .bg(rgb(crate::theme::header()))
+            .bg(rgb(if backdrop.is_some() { crate::theme::background() } else { crate::theme::header() }))
             .font_family(sans())
             .text_color(rgb(fg()))
             .text_size(px(14.))
             .relative()
-            .when_some(self.extras.image.clone(), |d, image| {
-                d.child(
-                    img(image)
-                        .absolute()
-                        .inset_0()
-                        .size_full()
-                        .object_fit(ObjectFit::Cover)
-                        .opacity(0.25),
-                )
+            .when_some(self.extras.image.clone().zip(backdrop), |d, (image, backdrop)| {
+                d.child(img(image).absolute().inset_0().size_full().object_fit(ObjectFit::Cover))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bg(crate::theme::alpha(crate::theme::background(), backdrop.scrim)),
+                    )
             })
             .child(self.sidebar(cx))
             .child(

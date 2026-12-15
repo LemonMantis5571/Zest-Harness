@@ -28,7 +28,7 @@ verify:
 - A pane whose chat has a pending approval or question cannot be minimized, and the last visible pane cannot be minimized; both requests do nothing.
 - Closing a pane removes it from the tree and from zoom and the minimized set. If the active pane was closed, a visible pane becomes active. Closing the second-to-last pane returns to single view.
 - **Restore all panes** clears zoom and every minimized pane.
-- **Single view** keeps the group in the sidebar as "Split view with N chats" and shows the active chat alone. Clicking that row reopens the group; a group that was open at the time is saved in its place. Saved groups, zoom and minimized panes last for the window's session and are not saved across a restart.
+- **Single view** keeps the group in the sidebar as "Split view with N chats" and shows the active chat alone. Clicking that row reopens the group; a group that was open at the time is saved in its place. The row's **Remove split view** button (`forget_group` in `panes.rs`) takes the group out of the sidebar and keeps its chats. Saved groups, zoom and minimized panes last for the window's session and are not saved across a restart.
 - A pane counts as on screen for alerts only while it is visible: a minimized or zoomed-away chat that needs input or finishes shows an "Open · …" banner.
 - The desktop app does not have several features the old split view had: forking into another pane, an empty pane with a chat chooser, dragging a pane to another edge, a stacked layout for narrow windows, a "Continue in single view" action for one pane, and rebindable pane shortcuts.
 
@@ -42,7 +42,7 @@ verify:
 
 ## Verify
 - `cargo test ... -- workspace::panes::` checks nested splits, the ratio clamp, minimize moving to a sibling, zoom hiding the others, revealing a pane, replacing the active pane's chat, and removing a pane.
-- `npm run gpui:test` (and the same scenario under `cargo test ... -- workspace::`) opens a split, adds a pane below, zooms and unzooms, minimizes, leaves and reopens the saved group, reveals a minimized pane by opening its chat, and closes a pane. After a commit it opens a fresh split and checks that its Changes report is clean while the first chat still shows the committed edit.
+- `npm run gpui:test` (and the same scenario under `cargo test ... -- workspace::`) opens a split, adds a pane below, zooms and unzooms, minimizes, leaves and reopens the saved group, reveals a minimized pane by opening its chat, closes a pane, and saves and removes a group (its chats stay). After a commit it opens a fresh split and checks that its Changes report is clean while the first chat still shows the committed edit.
 
 ## Pitfalls
 - Zoom and minimize must stay overrides. Never write a strip's size into `fraction`, and never drop a hidden pane from the tree: its place in the tree keeps its view, draft and live turn.
