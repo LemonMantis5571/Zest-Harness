@@ -7,6 +7,9 @@ a replacement for the commit history.
 
 ### Fixed
 
+- A Claude Code chat whose saved session is gone could still fail with
+  "provider stdin failed: Broken pipe" instead of starting a new session, when
+  the CLI exited before Zest sent the message.
 - Customize > Models no longer shows **Sign in** for ChatGPT, the Codex CLI or
   Claude Code when you are already signed in.
 - The wallpaper add-on is visible again in the desktop app. With a wallpaper
