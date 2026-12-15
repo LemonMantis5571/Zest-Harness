@@ -1724,6 +1724,110 @@ mod tests {
         }
     }
 
+    /// Explicitly opt-in: consumes the signed-in Claude Code subscription.
+    ///
+    /// Stop asks the CLI to interrupt the turn rather than killing it, so its
+    /// saved session is closed properly and the next turn can resume it. A
+    /// session the CLI could not close would fail on `--resume`, or come back
+    /// as a fresh session without the first turn.
+    #[tokio::test]
+    #[ignore = "live Claude Code turn; requires `claude auth login`"]
+    async fn live_claude_code_stop_leaves_a_session_the_next_turn_resumes() {
+        let root = std::env::var("ZEST_LIVE_ROOT").unwrap_or_else(|_| ".".into());
+        let provider = ClaudeCodeProvider::new(
+            "claude",
+            root,
+            "claude",
+            Some("haiku".into()),
+            Vec::new(),
+            false,
+            ClaudeCodePermissionMode::Auto,
+            Vec::new(),
+            120,
+        )
+        .unwrap();
+        let request =
+            |messages: Vec<Message>,
+             session: Option<ProviderSessionRef>,
+             cancel: Option<crate::cancel::CancelToken>| TurnRequest {
+                model: "haiku".into(),
+                system: Some("You are being driven by an automated test.".into()),
+                messages,
+                tools: Vec::new(),
+                allow_tool_use: false,
+                max_tokens: 1024,
+                effort: None,
+                thinking: false,
+                provider_session: session,
+                interaction: None,
+                cancel,
+            };
+        let first_question =
+            Message::user_text("Remember the code word PELICAN. Reply with exactly the word OK.");
+        let first = provider
+            .stream_turn(
+                &request(vec![first_question.clone()], None, None),
+                &mut |_| {},
+            )
+            .await
+            .expect("the first turn runs");
+        let session = first.provider_session.clone();
+        assert!(
+            matches!(session, Some(ProviderSessionRef::ClaudeCode { .. })),
+            "{session:?}"
+        );
+        let mut messages = vec![
+            first_question,
+            Message::assistant(first.content.clone()),
+            Message::user_text("Count from 1 to 400, one number per line, with no other text."),
+        ];
+
+        let cancel = crate::cancel::CancelToken::new();
+        let stopped_at = std::time::Instant::now();
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            provider.stream_turn(
+                &request(messages.clone(), session.clone(), Some(cancel.clone())),
+                &mut |event| {
+                    if let StreamEvent::Text(_) = event {
+                        cancel.cancel();
+                    }
+                },
+            ),
+        )
+        .await
+        .expect("a stop does not hang")
+        .expect_err("a stopped turn is not a completed one");
+        assert!(
+            matches!(error, crate::error::HarnessError::Cancelled),
+            "{error:?}"
+        );
+        println!("stop took {:?}", stopped_at.elapsed());
+
+        messages.push(Message::user_text(
+            "Stop counting. What was the code word? Reply with the code word only.",
+        ));
+        let mut rows = Vec::new();
+        let next = provider
+            .stream_turn(&request(messages, session.clone(), None), &mut |event| {
+                if let StreamEvent::ProviderActivity { title, status, .. } = event {
+                    rows.push(format!("{status}: {title}"));
+                }
+            })
+            .await
+            .expect("the turn after a stop runs");
+        let answer = next.content[0]["text"].as_str().unwrap_or_default();
+        println!(
+            "after stop: session={:?} answer={answer:?} rows={rows:?}",
+            next.provider_session
+        );
+        assert!(answer.contains("PELICAN"), "{answer}");
+        assert_eq!(
+            next.provider_session, session,
+            "the turn after a stop must resume the same session, not start a new one"
+        );
+    }
+
     /// The reported failure: once the CLI lost the saved session (deleted,
     /// expired, another machine), every turn failed on `--resume` with
     /// "No conversation found with session ID" until the user started a
