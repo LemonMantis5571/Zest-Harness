@@ -180,6 +180,8 @@ pub struct Workspace {
     rewind_confirm: Option<String>,
     /// The chat whose Delete is waiting for confirmation.
     delete_confirm: Option<String>,
+    /// The chat whose sidebar-row Delete is waiting for confirmation in the "Delete chat?" dialog.
+    row_delete: Option<String>,
     /// Chats whose turn finished or failed while they were not on screen, until opened.
     unread: std::collections::HashSet<String>,
     /// Delegation card statuses at the last check, for alerting on changes; `None` before the first.
@@ -347,6 +349,7 @@ impl Workspace {
             toasts: toasts::Toasts::default(),
             rewind_confirm: None,
             delete_confirm: None,
+            row_delete: None,
             unread: Default::default(),
             delegation_seen: None,
             palette: None,
@@ -746,8 +749,9 @@ impl Workspace {
     /// layout, and the newest remaining chat (or a new one) opens. Refused while its turn runs.
     fn delete_chat(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.delete_confirm = None;
-        if self.chats.get(id).is_some_and(|chat| chat.read(cx).turn_active) {
-            self.toast(ToastKind::Info, "Stop the running turn before deleting this chat.", cx);
+        self.row_delete = None;
+        if self.turn_running(id, cx) {
+            self.toast(ToastKind::Info, DELETE_WHILE_RUNNING, cx);
             return;
         }
         let title = self.history.iter().find(|row| row.id == id).map(chat_title);
@@ -777,6 +781,43 @@ impl Workspace {
         let name = title.unwrap_or_else(|| "the chat".into());
         self.toast(ToastKind::Success, format!("Deleted {name}."), cx);
         cx.notify();
+    }
+
+    fn turn_running(&self, id: &str, cx: &App) -> bool {
+        self.chats.get(id).is_some_and(|chat| chat.read(cx).turn_active)
+    }
+
+    /// A chat row's Delete: opens the "Delete chat?" dialog, or refuses at once while that
+    /// chat's turn runs. Confirming calls `delete_chat`, as the header's Delete does.
+    fn ask_delete_chat(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.turn_running(id, cx) {
+            self.toast(ToastKind::Info, DELETE_WHILE_RUNNING, cx);
+            return;
+        }
+        self.row_delete = Some(id.to_string());
+        // Off the row's button, so Enter cannot reopen the dialog and Escape closes it.
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Pins or unpins a saved chat from its sidebar row or the header menu. An open chat
+    /// changes through its live thread, so a later save keeps the pin; any other chat
+    /// changes in its file. The row moves at once (pinned chats come first).
+    fn set_chat_pinned(&mut self, id: &str, pinned: bool, cx: &mut Context<Self>) {
+        let live = self.chats.get(id).and_then(|chat| chat.read(cx).native.clone());
+        let result = match live {
+            Some(chat) => chat
+                .edit(|thread| {
+                    thread.set_pinned(pinned);
+                    Ok(thread.summary())
+                })
+                .map_err(|e| e.to_string()),
+            None => self.project.store.set_pinned(id, pinned).map_err(|e| e.to_string()),
+        };
+        match result {
+            Ok(summary) => self.update_history(summary, cx),
+            Err(e) => self.toast(ToastKind::Error, e, cx),
+        }
     }
 
     /// Restores the active chat to a checkpoint in place, after the user confirmed it.
@@ -3221,6 +3262,8 @@ fn chat_title(row: &ThreadSummary) -> String {
     row.title.clone().unwrap_or_else(|| "Untitled chat".into())
 }
 
+const DELETE_WHILE_RUNNING: &str = "Stop the running turn before deleting this chat.";
+
 pub(super) fn provider_display_name(id: &str, cfg: &zest_core::ProviderConfig) -> String {
     match cfg {
         zest_core::ProviderConfig::ClaudeCode { .. } => "Claude Code".into(),
@@ -3435,12 +3478,10 @@ impl Workspace {
                 if pinned { Icon::PinOff } else { Icon::Pin },
                 if pinned { "Unpin chat" } else { "Pin chat" },
                 false,
-                Box::new(cx.listener(|ws, _, _, cx| {
+                Box::new(cx.listener(move |ws, _, _, cx| {
                     ws.popover = None;
-                    if let Err(e) = ws.chat(cx).edit(|t| Ok(t.set_pinned(!t.pinned))) {
-                        ws.toast(ToastKind::Error, e.to_string(), cx);
-                    }
-                    ws.refresh(cx);
+                    let id = ws.active.clone();
+                    ws.set_chat_pinned(&id, !pinned, cx);
                 })),
             ))
             .child(item(
@@ -3872,7 +3913,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|ws, _: &ToggleSplit, w, cx| ws.split(w, cx)))
             .on_action(cx.listener(|ws, _: &ToggleWorkbench, w, cx| ws.toggle_dock(w, cx)))
             .on_action(cx.listener(|ws, _: &ClosePanel, w, cx| {
-                if ws.popover.is_some() {
+                if ws.row_delete.take().is_some() {
+                    cx.notify();
+                } else if ws.popover.is_some() {
                     ws.popover = None;
                     cx.notify();
                 } else if ws.panel != Panel::Chat {
@@ -3907,6 +3950,7 @@ impl Render for Workspace {
             .children(toasts)
             .children(self.composer_popover_overlay(cx))
             .children(self.palette_overlay(cx))
+            .children(self.delete_chat_dialog(cx))
     }
 }
 

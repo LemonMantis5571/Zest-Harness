@@ -49,8 +49,16 @@ pub(super) fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Row action buttons are `ui::icon_button_xs`, 24 px with 2 px between them.
+const ROW_ACTION: f32 = 24.;
+const ROW_ACTION_GAP: f32 = 2.;
+
 /// One chat in the sidebar list — clean typography, rounded pill when selected,
 /// glowing primary dot for unread, and subtle right-aligned age.
+///
+/// `actions` (a saved chat's Pin and Delete) take the age's place at the right end: shown
+/// while the row is hovered or one of them has keyboard focus, and always on the selected
+/// row. They sit beside the row's button, not inside it, so each is its own control.
 pub(super) fn chat_row(
     id: SharedString,
     glyph: Icon,
@@ -59,8 +67,14 @@ pub(super) fn chat_row(
     selected: bool,
     busy: bool,
     unread: bool,
+    actions: Vec<Stateful<Div>>,
     click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let group = SharedString::from(format!("chat-row-{id}"));
+    let slot = (!actions.is_empty()).then(|| {
+        let count = actions.len() as f32;
+        count * ROW_ACTION + (count - 1.) * ROW_ACTION_GAP
+    });
     let label = if unread { format!("{title}, unread") } else { title.clone() };
     let show_icon = theme::compact_sidebar()
         || matches!(
@@ -72,9 +86,49 @@ pub(super) fn chat_row(
                 | Icon::LoaderCircle
         );
     let spin_id = SharedString::from(format!("chat-spin-{id}"));
+    let mark = if unread {
+        Some(
+            div()
+                .flex_none()
+                .size(px(16.))
+                .rounded_full()
+                .bg(alpha(theme::primary(), 0.22))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().size(px(7.)).rounded_full().bg(rgb(theme::primary()))),
+        )
+    } else if !age.is_empty() {
+        Some(
+            div()
+                .flex_none()
+                .text_size(px(11.))
+                .text_color(rgb(theme::faint()))
+                .child(age),
+        )
+    } else {
+        None
+    };
+    let trailing = match slot {
+        // The age or unread dot gives way to the actions drawn over the same width.
+        Some(width) => Some(
+            div()
+                .flex_none()
+                .w(px(width))
+                .flex()
+                .items_center()
+                .justify_end()
+                .when(selected, |d| d.opacity(0.))
+                .group_hover(group.clone(), |s| s.opacity(0.))
+                .children(mark),
+        ),
+        None => mark,
+    };
     div()
         .h(px(32.))
         .py(px(1.))
+        .relative()
+        .group(group.clone())
         .child(
             div()
                 .id(id)
@@ -120,35 +174,35 @@ pub(super) fn chat_row(
                         .when(selected || unread, |d| d.font_weight(FontWeight::MEDIUM))
                         .child(title),
                 )
-                .when(unread, |d| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .size(px(16.))
-                            .rounded_full()
-                            .bg(alpha(theme::primary(), 0.22))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .size(px(7.))
-                                    .rounded_full()
-                                    .bg(rgb(theme::primary())),
-                            ),
-                    )
-                })
-                .when(!unread && !age.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .text_size(px(11.))
-                            .text_color(rgb(theme::faint()))
-                            .child(age),
-                    )
-                })
+                .children(trailing)
                 .on_click(click),
         )
+        .when_some(slot, |d, width| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(1.))
+                    .h(px(30.))
+                    // The row's 1 px border and 10 px padding, so the actions cover the slot.
+                    .right(px(11.))
+                    .w(px(width))
+                    .flex()
+                    .items_center()
+                    .gap(px(ROW_ACTION_GAP))
+                    // A press here belongs to an action, not to the row under it.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .children(actions.into_iter().map(|action| {
+                        action
+                            .when(!selected, |b| b.opacity(0.))
+                            .group_hover(group.clone(), |s| s.opacity(1.))
+                            .focus_visible(|s| {
+                                s.opacity(1.)
+                                    .bg(rgb(theme::accent()))
+                                    .text_color(rgb(theme::foreground()))
+                            })
+                    })),
+            )
+        })
         .into_any_element()
 }
 
@@ -303,6 +357,7 @@ impl Workspace {
                         false,
                         false,
                         false,
+                        Vec::new(),
                         cx.listener(move |ws, _, w, cx| {
                             ws.open_other_project_chat(chat_path.clone(), Some(tid.clone()), w, cx);
                         }),
@@ -384,11 +439,12 @@ impl Workspace {
             cx.processor(move |ws, range: std::ops::Range<usize>, _, cx| {
                 range
                     .filter_map(|index| {
-                        let (id, title, glyph, when, busy) = if let Some(id) = ws.draft_ids.get(index) {
+                        // `pinned` is `None` for a draft, which has no file to pin or delete.
+                        let (id, title, glyph, when, busy, pinned) = if let Some(id) = ws.draft_ids.get(index) {
                             let chat = ws.chats.get(id)?.read(cx);
                             let line = first_line(&chat.composer.read(cx).text);
                             let title = if line.is_empty() { "New chat".into() } else { format!("Draft · {line}") };
-                            (id, title, Icon::SquarePen, "draft".to_string(), false)
+                            (id, title, Icon::SquarePen, "draft".to_string(), false, None)
                         } else {
                             let row = ws.history.get(index - ws.draft_ids.len())?;
                             let busy = ws.chats.get(&row.id).is_some_and(|c| c.read(cx).turn_active);
@@ -414,10 +470,30 @@ impl Workspace {
                             } else {
                                 Icon::MessageSquare
                             };
-                            (&row.id, chat_title(row), glyph, age(row.updated_at, now), busy)
+                            (&row.id, chat_title(row), glyph, age(row.updated_at, now), busy, Some(row.pinned))
                         };
                         let selected = &ws.active == id && ws.panel == Panel::Chat;
                         let target = id.clone();
+                        let actions = match pinned {
+                            Some(pinned) => {
+                                let (pin_target, delete_target) = (id.clone(), id.clone());
+                                vec![
+                                    ui::icon_button_xs(
+                                        SharedString::from(format!("pin-{id}")),
+                                        if pinned { Icon::PinOff } else { Icon::Pin },
+                                        SharedString::from(format!("{} {title}", if pinned { "Unpin" } else { "Pin" })),
+                                        cx.listener(move |ws, _, _, cx| ws.set_chat_pinned(&pin_target, !pinned, cx)),
+                                    ),
+                                    ui::icon_button_xs(
+                                        SharedString::from(format!("delete-{id}")),
+                                        Icon::Trash2,
+                                        SharedString::from(format!("Delete {title}")),
+                                        cx.listener(move |ws, _, w, cx| ws.ask_delete_chat(&delete_target, w, cx)),
+                                    ),
+                                ]
+                            }
+                            None => Vec::new(),
+                        };
                         Some(chat_row(
                             SharedString::from(id.clone()),
                             glyph,
@@ -426,6 +502,7 @@ impl Workspace {
                             selected,
                             busy,
                             !selected && ws.unread.contains(id),
+                            actions,
                             cx.listener(move |ws, _, w, cx| ws.open(&target, w, cx)),
                         ))
                     })
@@ -571,6 +648,7 @@ impl Workspace {
                 false,
                 false,
                 false,
+                Vec::new(),
                 cx.listener(move |ws, _, w, cx| ws.reopen_group(index, w, cx)),
             )
         }));
@@ -850,6 +928,89 @@ impl Workspace {
                     ),
             )
             .child(actions)
+    }
+
+    /// Asks before a chat row's Delete: "Delete chat?", the title, then Delete or Cancel.
+    /// Clicking outside the card or pressing Escape cancels.
+    pub(super) fn delete_chat_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let id = self.row_delete.clone()?;
+        let title = self
+            .history
+            .iter()
+            .find(|row| row.id == id)
+            .map(chat_title)
+            .unwrap_or_else(|| "Untitled chat".into());
+        let card = div()
+            .id("delete-chat-dialog")
+            .role(Role::AlertDialog)
+            .aria_label("Delete chat?")
+            .w(px(380.))
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgb(theme::border()))
+            .bg(rgb(theme::popover()))
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Delete chat?"),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(rgb(theme::muted_foreground()))
+                    .child(format!("“{title}” will be permanently removed.")),
+            )
+            .child(
+                div()
+                    .pt_2()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(ui::button(
+                        "row-delete-cancel",
+                        ui::Variant::Ghost,
+                        None,
+                        "Cancel",
+                        cx.listener(|ws, _, _, cx| {
+                            ws.row_delete = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(ui::button(
+                        "row-delete-confirm",
+                        ui::Variant::Destructive,
+                        Some(Icon::Trash2),
+                        "Delete",
+                        cx.listener(move |ws, _, w, cx| ws.delete_chat(&id, w, cx)),
+                    )),
+            );
+        Some(
+            div()
+                .id("delete-chat-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::rgba(0x0000_0055))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|ws, _, _, cx| {
+                        ws.row_delete = None;
+                        cx.notify();
+                    }),
+                )
+                .child(card)
+                .into_any_element(),
+        )
     }
 
     /// A page such as Customize: centered column, title, optional tabs, then the panel body.

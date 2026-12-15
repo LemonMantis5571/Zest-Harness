@@ -106,6 +106,7 @@ impl Workspace {
                                 false,
                                 false,
                                 false,
+                                Vec::new(),
                                 cx.listener(move |ws, _, w, cx| ws.open_free_chat(id.clone(), w, cx)),
                             )
                         })),

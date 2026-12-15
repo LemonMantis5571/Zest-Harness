@@ -5,6 +5,13 @@ a replacement for the commit history.
 
 ## Unreleased
 
+### Added
+
+- Chats in the desktop sidebar have Pin and Delete buttons again, shown when
+  you hover a row and always on the open chat. They work on any chat in the
+  project without opening it. Delete asks first ("Delete chat?") and, like
+  the header's Delete, is refused while that chat's turn runs.
+
 ## 0.5.0 stable - 2026-12-15
 
 ### Changed
