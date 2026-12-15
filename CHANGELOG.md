@@ -5,6 +5,12 @@ a replacement for the commit history.
 
 ## Unreleased
 
+### Added
+
+- Workbench > Worktrees can delete a worktree chat. It asks first, refuses
+  while the checkout has uncommitted changes, deletes the folder with the chats
+  saved in it, and keeps the branch and its commits.
+
 ## 0.5.0 stable - 2026-12-15
 
 ### Changed
