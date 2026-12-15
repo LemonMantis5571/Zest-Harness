@@ -5,16 +5,22 @@
 //! form: every provider translates out of it. Rig models the same conversation
 //! as a typed enum. This module is the seam.
 //!
-//! # Why the tool-call identifiers get two fields
+//! # Why the tool-call identifiers are provider ids
 //!
-//! Rig splits a call identifier in two. [`ToolCallId`] is rig's own correlation
-//! handle, minted when a provider issued none, and [`ProviderCallId`] is what
-//! the provider actually sent. Only the second may travel back upstream, and
-//! `ToolResult::wire_call_id` prefers it. Zest's ids always come from a real
-//! provider round trip, so both are set from the same string: rig correlates on
-//! its handle and the wire still sees the id the provider minted. Setting only
-//! the rig handle would put a synthetic id on the wire and the API would reject
-//! the `tool_result` as answering a call that does not exist.
+//! Rig gives a call one identity, [`CallId`]: the id the provider issued, or a
+//! local handle Rig minted when the provider issued none. Only a provider id
+//! may travel back upstream. Zest's ids always come from a real provider round
+//! trip, so they convert to [`CallId::Provider`]: the wire still sees the id the
+//! provider minted. A minted handle would put a synthetic id on the wire and
+//! the API would reject the `tool_result` as answering a call that does not
+//! exist.
+//!
+//! # Where provider data rides
+//!
+//! Rig keeps signatures, redacted payloads and encrypted reasoning in a block's
+//! provider item ([`AssistantContent::native_item`]) rather than in typed
+//! fields. A Zest reasoning block is kept whole as that item, so it comes back
+//! out of [`from_rig_content`] exactly as it went in.
 //!
 //! # What this module refuses to do
 //!
@@ -24,16 +30,24 @@
 //! altering the middle of a history invalidates every later thinking block, and
 //! the resulting 400 arrives turns later with nothing pointing back here.
 
+use std::collections::HashMap;
+
 use base64::Engine;
 use rig_core::completion::message::{
-    AssistantContent, DocumentSourceKind, Image, ImageMediaType, Message as RigMessage,
-    ProviderCallId, Reasoning, ReasoningContent, Text, ToolCall, ToolCallId, ToolFunction,
+    AssistantContent, AssistantMessage, CallId, DocumentSourceKind, Image, ImageMediaType,
+    Message as RigMessage, ProviderCallId, Reasoning, Text, ToolCall, ToolFunction, ToolName,
     ToolResult, ToolResultContent, UserContent,
 };
 use serde_json::Value;
 
 use crate::anthropic::types::{Message, ToolDef};
 use crate::provider::SystemPrompt;
+
+/// The name a tool result carries when no call in the same history names its
+/// tool. Rig requires a name on every result, Zest's `tool_result` blocks do
+/// not record one, and Rig drops a result that answers no call before the
+/// request is encoded, so this name never reaches a provider.
+const UNPAIRED_RESULT_NAME: &str = "unknown_tool";
 
 /// A block that cannot be represented in Rig's model without losing something.
 ///
@@ -78,12 +92,16 @@ impl std::error::Error for ConvertError {}
 /// information a provider can act on. Every drop is a message that carried
 /// nothing convertible, never a message that carried something unrepresentable:
 /// that case is an error instead.
+///
+/// A tool result takes the name of the call it answers, which Rig requires and
+/// Zest's `tool_result` block does not repeat.
 pub fn to_rig_history(
     system: Option<&SystemPrompt>,
     messages: &[Message],
 ) -> Result<(Option<String>, Vec<RigMessage>), ConvertError> {
     let mut instructions = system.map(SystemPrompt::text).unwrap_or_default();
     let mut history = Vec::with_capacity(messages.len());
+    let mut names: HashMap<String, ToolName> = HashMap::new();
 
     for message in messages {
         match message.role.as_str() {
@@ -98,8 +116,13 @@ pub fn to_rig_history(
             }
             "assistant" => {
                 let content = assistant_content(&message.content)?;
+                for block in &content {
+                    if let AssistantContent::ToolCall(call) = block {
+                        names.insert(call.id.wire().into_owned(), call.function.name.clone());
+                    }
+                }
                 if !content.is_empty() {
-                    history.push(RigMessage::Assistant { id: None, content });
+                    history.push(RigMessage::Assistant(AssistantMessage::new(content)));
                 }
             }
             // Anything not assistant or system is a user turn. Zest only ever
@@ -107,7 +130,7 @@ pub fn to_rig_history(
             // safe direction: it keeps the content in the conversation instead
             // of silently deleting a turn.
             _ => {
-                let content = user_content(&message.content)?;
+                let content = user_content(&message.content, &names)?;
                 if !content.is_empty() {
                     history.push(RigMessage::User { content });
                 }
@@ -132,29 +155,21 @@ fn assistant_content(blocks: &[Value]) -> Result<Vec<AssistantContent>, ConvertE
                     out.push(AssistantContent::Text(Text::new(text)));
                 }
             }
-            "thinking" => out.push(AssistantContent::Reasoning(reasoning(block))),
-            "redacted_thinking" => {
-                let data = block
-                    .get("data")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                out.push(AssistantContent::Reasoning(Reasoning {
-                    id: None,
-                    content: vec![ReasoningContent::Redacted { data: data.into() }],
-                }));
-            }
+            "thinking" => out.push(reasoning(block)),
+            // The redacted payload has no typed field in Rig; it rides in the
+            // block's provider item, which is the block itself.
+            "redacted_thinking" => out.push(
+                AssistantContent::Reasoning(Reasoning {
+                    redacted: true,
+                    ..Reasoning::default()
+                })
+                .with_native(block.clone()),
+            ),
             // Written by `from_rig_content` for an OpenAI Responses encrypted
             // reasoning item. It exists only so that payload survives a round
             // trip through Zest's history, so it has to be read back here.
             "reasoning_encrypted" => {
-                let data = block
-                    .get("data")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                out.push(AssistantContent::Reasoning(Reasoning {
-                    id: None,
-                    content: vec![ReasoningContent::Encrypted(data.into())],
-                }));
+                out.push(AssistantContent::Reasoning(Reasoning::new("")).with_native(block.clone()))
             }
             "tool_use" => out.push(AssistantContent::ToolCall(tool_call(block)?)),
             // Anthropic's marker for where a refusal fallback took over. It
@@ -172,7 +187,10 @@ fn assistant_content(blocks: &[Value]) -> Result<Vec<AssistantContent>, ConvertE
     Ok(out)
 }
 
-fn user_content(blocks: &[Value]) -> Result<Vec<UserContent>, ConvertError> {
+fn user_content(
+    blocks: &[Value],
+    names: &HashMap<String, ToolName>,
+) -> Result<Vec<UserContent>, ConvertError> {
     let mut out = Vec::with_capacity(blocks.len());
     for block in blocks {
         match block_type(block) {
@@ -183,7 +201,13 @@ fn user_content(blocks: &[Value]) -> Result<Vec<UserContent>, ConvertError> {
                 }
             }
             "image" => out.push(UserContent::Image(user_image(block)?)),
-            "tool_result" => out.push(UserContent::ToolResult(tool_result(block)?)),
+            "tool_result" => {
+                let mut result = tool_result(block)?;
+                if let Some(name) = names.get(result.call.wire().as_ref()) {
+                    result.name = name.clone();
+                }
+                out.push(UserContent::ToolResult(result));
+            }
             other => {
                 return Err(ConvertError::new(
                     other,
@@ -233,34 +257,24 @@ fn user_image(block: &Value) -> Result<Image, ConvertError> {
         data: DocumentSourceKind::Base64(data.to_string()),
         media_type: Some(media_type),
         detail: None,
-        additional_params: None,
+        native: None,
     })
 }
 
 /// A thinking block, with its signature preserved.
 ///
-/// The signature is what the provider validates on replay, so it rides in
-/// [`ReasoningContent::Text`] rather than being reduced to prose. A block whose
-/// `thinking` text is empty is still emitted: on models where `display` is
-/// `"omitted"` the text is empty by design and only the signature is
-/// meaningful, and dropping the block there would remove it from the middle of
-/// the history.
-fn reasoning(block: &Value) -> Reasoning {
+/// The signature is what the provider validates on replay, so the whole block
+/// rides as the reasoning's provider item rather than being reduced to prose.
+/// A block whose `thinking` text is empty is still emitted: on models where
+/// `display` is `"omitted"` the text is empty by design and only the signature
+/// is meaningful, and dropping the block there would remove it from the middle
+/// of the history.
+fn reasoning(block: &Value) -> AssistantContent {
     let text = block
         .get("thinking")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let signature = block
-        .get("signature")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    Reasoning {
-        id: None,
-        content: vec![ReasoningContent::Text {
-            text: text.to_string(),
-            signature,
-        }],
-    }
+    AssistantContent::Reasoning(Reasoning::new(text)).with_native(block.clone())
 }
 
 fn tool_call(block: &Value) -> Result<ToolCall, ConvertError> {
@@ -271,34 +285,35 @@ fn tool_call(block: &Value) -> Result<ToolCall, ConvertError> {
         .unwrap_or_default();
     let arguments = block.get("input").cloned().unwrap_or(Value::Null);
 
-    // `ToolCallId::new` rejects an empty string. An id-less tool call cannot be
-    // answered, so this is a real error rather than something to paper over
+    // `ProviderCallId::new` rejects an empty string. An id-less tool call cannot
+    // be answered, so this is a real error rather than something to paper over
     // with a minted handle that no `tool_result` will ever match.
-    let call = ToolCallId::new(id).ok_or_else(|| {
+    let call = ProviderCallId::new(id).ok_or_else(|| {
         ConvertError::new(
             "tool_use",
             "tool call has no id, so no result can answer it",
         )
     })?;
+    // Rig names every call; a nameless one names no tool to run.
+    let name =
+        ToolName::new(name).map_err(|_| ConvertError::new("tool_use", "tool call has no name"))?;
 
-    Ok(ToolCall {
-        id: call,
-        provider: ProviderCallId::new(id),
-        function: ToolFunction {
-            name: name.to_string(),
-            arguments,
-        },
-        signature: None,
-        additional_params: None,
-    })
+    Ok(ToolCall::new(
+        CallId::Provider(call),
+        ToolFunction::new(name, arguments),
+    ))
 }
 
+/// A `tool_result` block as Rig's tool result.
+///
+/// The result is named [`UNPAIRED_RESULT_NAME`]; [`to_rig_history`] gives it the
+/// name of the call it answers.
 pub(super) fn tool_result(block: &Value) -> Result<ToolResult, ConvertError> {
     let id = block
         .get("tool_use_id")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let call = ToolCallId::new(id).ok_or_else(|| {
+    let call = ProviderCallId::new(id).ok_or_else(|| {
         ConvertError::new(
             "tool_result",
             "tool result has no tool_use_id, so it answers nothing",
@@ -337,10 +352,10 @@ pub(super) fn tool_result(block: &Value) -> Result<ToolResult, ConvertError> {
     };
 
     Ok(ToolResult {
-        call,
-        provider: ProviderCallId::new(id),
-        name: String::new(),
+        call: CallId::Provider(call),
+        name: ToolName::new(UNPAIRED_RESULT_NAME).expect("the placeholder name is not empty"),
         content,
+        is_error: block.get("is_error").and_then(Value::as_bool) == Some(true),
     })
 }
 
@@ -378,7 +393,7 @@ fn tool_result_image(block: &Value) -> Result<Image, ConvertError> {
         data: DocumentSourceKind::Base64(data.to_string()),
         media_type: Some(ImageMediaType::PNG),
         detail: None,
-        additional_params: None,
+        native: None,
     })
 }
 
@@ -386,14 +401,21 @@ fn tool_result_image(block: &Value) -> Result<Image, ConvertError> {
 ///
 /// `cache_control` is deliberately not carried across. It is a placement
 /// decision made against one provider's cache semantics, and re-deriving it on
-/// the Rig side is that provider's job, not this seam's.
-pub fn to_rig_tools(tools: &[ToolDef]) -> Vec<rig_core::completion::ToolDefinition> {
+/// the Rig side is that provider's job, not this seam's. A tool with no name
+/// is an error: Rig cannot declare it and the model could not call it.
+pub fn to_rig_tools(
+    tools: &[ToolDef],
+) -> Result<Vec<rig_core::completion::ToolDefinition>, ConvertError> {
     tools
         .iter()
-        .map(|tool| rig_core::completion::ToolDefinition {
-            name: tool.name.clone(),
-            description: tool.description.clone(),
-            parameters: tool.input_schema.clone(),
+        .map(|tool| {
+            let name = ToolName::new(tool.name.clone())
+                .map_err(|_| ConvertError::new("tool", "tool definition has no name"))?;
+            Ok(rig_core::completion::ToolDefinition::new(
+                name,
+                tool.description.clone(),
+                tool.input_schema.clone(),
+            ))
         })
         .collect()
 }
@@ -406,9 +428,10 @@ pub fn to_rig_tools(tools: &[ToolDef]) -> Vec<rig_core::completion::ToolDefiniti
 /// does not survive both directions would be dropped on the second trip, which
 /// is the failure this seam exists to prevent.
 ///
-/// Tool ids come back as the identifier the provider issued, never rig's minted
-/// handle. `agent.rs` matches `tool_result.tool_use_id` against these, and the
-/// provider matches them again on the wire, so a synthetic id would break both.
+/// Tool ids come back as the identifier the provider issued, never a handle
+/// Rig minted for its own bookkeeping. `agent.rs` matches
+/// `tool_result.tool_use_id` against these, and the provider matches them again
+/// on the wire, so a synthetic id would break both.
 pub fn from_rig_content(content: &[AssistantContent]) -> Vec<Value> {
     let mut out = Vec::with_capacity(content.len());
     for item in content {
@@ -417,56 +440,69 @@ pub fn from_rig_content(content: &[AssistantContent]) -> Vec<Value> {
                 out.push(serde_json::json!({ "type": "text", "text": text.text }))
             }
             AssistantContent::ToolCall(call) => {
-                let id = call
-                    .provider
-                    .as_ref()
-                    .map(|provider| provider.call_id.as_str())
-                    .unwrap_or_else(|| call.id.as_str());
                 out.push(serde_json::json!({
                     "type": "tool_use",
-                    "id": id,
-                    "name": call.function.name,
-                    "input": call.function.arguments,
+                    "id": call.id.wire(),
+                    "name": call.function.name.as_str(),
+                    "input": tool_input(&call.function),
                 }));
             }
             AssistantContent::Reasoning(reasoning) => {
-                for part in &reasoning.content {
-                    out.push(reasoning_block(part));
-                }
+                out.extend(reasoning_blocks(item, reasoning));
             }
-            // Rig models assistant images; Zest's history has no place for one
-            // and no provider it targets emits them. Skipping keeps the block
-            // out of a history that could not replay it anyway.
-            AssistantContent::Image(_) => {}
+            // Rig models assistant images and provider items with no meaning
+            // of their own; Zest's history has no place for either and no
+            // provider it targets emits them. Skipping keeps the block out of
+            // a history that could not replay it anyway.
+            _ => {}
         }
     }
     out
 }
 
-fn reasoning_block(part: &ReasoningContent) -> Value {
-    match part {
-        ReasoningContent::Text { text, signature } => {
-            let mut block = serde_json::json!({ "type": "thinking", "thinking": text });
-            if let Some(signature) = signature {
-                block["signature"] = Value::String(signature.clone());
+/// A call's arguments as the `input` Zest records. Arguments that were not a
+/// JSON object come back as Rig kept them, rather than as an empty object.
+fn tool_input(function: &ToolFunction) -> Value {
+    match &function.invalid_arguments {
+        Some(raw) => serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.clone())),
+        None => function.arguments_value(),
+    }
+}
+
+/// The Zest blocks of one reasoning block.
+fn reasoning_blocks(block: &AssistantContent, reasoning: &Reasoning) -> Vec<Value> {
+    let thinking = |text: &str| serde_json::json!({ "type": "thinking", "thinking": text });
+    match block.native_item() {
+        // A block `assistant_content` wrote, or an Anthropic thinking item,
+        // which has the same shape: it goes back exactly as it came.
+        Some(item)
+            if matches!(
+                block_type(item),
+                "thinking" | "redacted_thinking" | "reasoning_encrypted"
+            ) =>
+        {
+            vec![item.clone()]
+        }
+        // An OpenAI Responses reasoning item. Its encrypted payload has no
+        // Anthropic equivalent, so it gets its own block type rather than
+        // being flattened into `thinking`: the payload is opaque and only
+        // round-trips if it stays whole and distinguishable.
+        Some(item) if block_type(item) == "reasoning" => {
+            let mut out = Vec::new();
+            if !reasoning.text.is_empty() {
+                out.push(thinking(&reasoning.text));
             }
-            block
+            if let Some(data) = item
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .filter(|data| !data.is_empty())
+            {
+                out.push(serde_json::json!({ "type": "reasoning_encrypted", "data": data }));
+            }
+            out
         }
-        ReasoningContent::Redacted { data } => {
-            serde_json::json!({ "type": "redacted_thinking", "data": data })
-        }
-        // An OpenAI Responses encrypted reasoning item. It has no Anthropic
-        // equivalent, so it gets its own block type rather than being flattened
-        // into `thinking`: the payload is opaque and only round-trips if it
-        // stays whole and distinguishable.
-        ReasoningContent::Encrypted(data) => {
-            serde_json::json!({ "type": "reasoning_encrypted", "data": data })
-        }
-        // A summary is provider-written prose about the reasoning, not the
-        // reasoning itself, so it carries no signature to preserve.
-        ReasoningContent::Summary(text) => {
-            serde_json::json!({ "type": "thinking", "thinking": text })
-        }
+        _ if reasoning.text.is_empty() => Vec::new(),
+        _ => vec![thinking(&reasoning.text)],
     }
 }
 
@@ -486,6 +522,9 @@ fn text_of(blocks: &[Value]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::codex_rig::capture::Capture;
+    use futures_util::StreamExt;
+    use rig_core::completion::CompletionRequest;
     use serde_json::json;
 
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZpVYAAAAASUVORK5CYII=";
@@ -500,6 +539,45 @@ mod tests {
 
     fn assistant(blocks: Vec<Value>) -> Message {
         Message::assistant(blocks)
+    }
+
+    fn assistant_blocks(message: &RigMessage) -> &[AssistantContent] {
+        let RigMessage::Assistant(turn) = message else {
+            panic!("expected an assistant turn");
+        };
+        &turn.content
+    }
+
+    /// `history` as the request body Rig sends, through `capture`. The request
+    /// is never answered; only what was sent matters.
+    async fn sent_body(
+        capture: &Capture,
+        stream: Result<rig_core::streaming::CompletionStream, rig_core::ProviderError>,
+    ) -> Value {
+        let mut stream = stream.expect("the request encodes");
+        while stream.next().await.is_some() {}
+        let sent = capture.sent();
+        assert_eq!(sent.len(), 1, "one request is sent");
+        sent[0].body.clone()
+    }
+
+    /// A request for `history` that declares `tools`: without tools Rig
+    /// sends calls and results as text.
+    fn request(history: Vec<RigMessage>, tools: &[&str]) -> CompletionRequest {
+        let mut history = history;
+        let prompt = history.pop().expect("a request needs a message");
+        let tools: Vec<ToolDef> = tools
+            .iter()
+            .map(|name| ToolDef {
+                name: (*name).into(),
+                description: String::new(),
+                input_schema: json!({"type":"object"}),
+                cache_control: None,
+            })
+            .collect();
+        CompletionRequest::new(prompt)
+            .messages(history)
+            .tools(to_rig_tools(&tools).unwrap())
     }
 
     /// A chat moved here after Anthropic's refusal fallback served a turn
@@ -527,7 +605,7 @@ mod tests {
         assert!(instructions.is_none());
         assert_eq!(history.len(), 2);
         assert!(matches!(history[0], RigMessage::User { .. }));
-        assert!(matches!(history[1], RigMessage::Assistant { .. }));
+        assert!(matches!(history[1], RigMessage::Assistant(_)));
     }
 
     #[test]
@@ -560,21 +638,19 @@ mod tests {
         ];
         let (_, history) = to_rig_history(None, &messages).unwrap();
 
-        let RigMessage::Assistant { content, .. } = &history[0] else {
-            panic!("expected an assistant turn");
-        };
+        let content = assistant_blocks(&history[0]);
         assert_eq!(content.len(), 2, "text and tool call both survive");
         let AssistantContent::ToolCall(call) = &content[1] else {
             panic!("expected a tool call");
         };
-        assert_eq!(call.id.as_str(), "toolu_42");
+        assert_eq!(call.id.wire(), "toolu_42");
         assert_eq!(
-            call.provider.as_ref().map(|p| p.call_id.as_str()),
+            call.id.provider().map(|provider| provider.as_str()),
             Some("toolu_42"),
             "the provider id must be set or a minted handle reaches the wire"
         );
         assert_eq!(call.function.name, "read_file");
-        assert_eq!(call.function.arguments, json!({"path":"a.rs"}));
+        assert_eq!(call.function.arguments_value(), json!({"path":"a.rs"}));
 
         let RigMessage::User { content } = &history[1] else {
             panic!("expected a user turn");
@@ -582,15 +658,60 @@ mod tests {
         let UserContent::ToolResult(result) = &content[0] else {
             panic!("expected a tool result");
         };
-        assert_eq!(result.wire_call_id(), "toolu_42");
+        assert_eq!(result.call.wire(), "toolu_42");
+        assert_eq!(
+            result.call.provider().map(|provider| provider.as_str()),
+            Some("toolu_42")
+        );
+        assert_eq!(result.name, "read_file", "a result takes its call's name");
         assert_eq!(
             result.content,
             vec![ToolResultContent::Text(Text::new("fn main() {}"))]
         );
     }
 
+    /// Rig requires a result's tool name, which Zest's block does not record.
+    /// It comes from the call it answers, and a failed result says so.
     #[test]
-    fn png_tool_results_keep_parallel_ids_text_and_native_image_blocks() {
+    fn a_tool_result_takes_its_calls_name_and_error_flag() {
+        let messages = vec![
+            assistant(vec![
+                json!({"type":"tool_use","id":"call_a","name":"read_file","input":{}}),
+                json!({"type":"tool_use","id":"call_b","name":"bash","input":{}}),
+            ]),
+            user(vec![
+                json!({"type":"tool_result","tool_use_id":"call_b","content":"boom","is_error":true}),
+                json!({"type":"tool_result","tool_use_id":"call_a","content":"ok"}),
+                json!({"type":"tool_result","tool_use_id":"call_gone","content":"late"}),
+            ]),
+        ];
+        let (_, history) = to_rig_history(None, &messages).unwrap();
+        let RigMessage::User { content } = &history[1] else {
+            panic!("expected a user turn");
+        };
+        let results: Vec<_> = content
+            .iter()
+            .map(|part| match part {
+                UserContent::ToolResult(result) => (
+                    result.call.wire().into_owned(),
+                    result.name.to_string(),
+                    result.is_error,
+                ),
+                other => panic!("expected tool results, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            results,
+            vec![
+                ("call_b".into(), "bash".into(), true),
+                ("call_a".into(), "read_file".into(), false),
+                ("call_gone".into(), UNPAIRED_RESULT_NAME.into(), false),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn png_tool_results_keep_parallel_ids_text_and_native_image_blocks() {
         let blocks = vec![
             json!({"type":"text", "text":"before\n"}),
             screenshot(),
@@ -619,9 +740,12 @@ mod tests {
         let UserContent::ToolResult(preview) = &content[1] else {
             panic!("expected the preview result");
         };
-        assert_eq!(read.wire_call_id(), "call_read");
-        assert_eq!(preview.call.as_str(), "call_preview");
-        assert_eq!(preview.wire_call_id(), "call_preview");
+        assert_eq!(read.call.wire(), "call_read");
+        assert_eq!(preview.call.wire(), "call_preview");
+        assert_eq!(
+            preview.call.provider().map(|provider| provider.as_str()),
+            Some("call_preview")
+        );
         assert_eq!(preview.content.len(), 4);
         assert_eq!(
             preview.content[0],
@@ -639,10 +763,28 @@ mod tests {
             assert_eq!(image.media_type, Some(ImageMediaType::PNG));
         }
 
-        let items: Vec<rig_core::providers::openai::responses_api::InputItem> =
-            history[1].clone().try_into().unwrap();
+        // Rig 0.46 encodes whole requests only, and a request opens with a
+        // user turn, so the history goes out after one.
+        let mut sent = vec![RigMessage::user("lee los archivos")];
+        sent.extend(history);
+
+        let capture = Capture::replying(&[]);
+        let body = sent_body(
+            &capture,
+            rig_core::providers::openai::OpenAIConfig::new("test-key")
+                .connect(capture.clone())
+                .responses("gpt-5")
+                .stream(request(sent.clone(), &["read_file", "html_preview"])),
+        )
+        .await;
+        let outputs: Vec<&Value> = body["input"]
+            .as_array()
+            .expect("input items")
+            .iter()
+            .filter(|item| item["type"] == "function_call_output")
+            .collect();
         assert_eq!(
-            serde_json::to_value(items).unwrap(),
+            serde_json::to_value(outputs).unwrap(),
             json!([
                 {"type":"function_call_output", "call_id":"call_read", "output":"read text", "status":"completed"},
                 {"type":"function_call_output", "call_id":"call_preview", "status":"completed", "output":[
@@ -654,22 +796,49 @@ mod tests {
             ])
         );
 
-        let native: rig_core::providers::anthropic::completion::Message =
-            history[1].clone().try_into().unwrap();
-        let wire = serde_json::to_value(native).unwrap();
-        assert_eq!(wire["content"][0]["tool_use_id"], "call_read");
-        assert_eq!(wire["content"][1]["tool_use_id"], "call_preview");
-        assert_eq!(wire["content"][1]["content"], json!(blocks));
+        let capture = Capture::replying(&[]);
+        let wire = sent_body(
+            &capture,
+            rig_core::providers::anthropic::AnthropicConfig::new("test-key")
+                .connect(capture.clone())
+                .completion("claude-sonnet-4-5")
+                .stream(request(sent, &["read_file", "html_preview"])),
+        )
+        .await;
+        let results = &wire["messages"][2];
+        assert_eq!(results["content"][0]["tool_use_id"], "call_read");
+        assert_eq!(results["content"][1]["tool_use_id"], "call_preview");
+        assert_eq!(results["content"][1]["content"], json!(blocks));
     }
 
-    #[test]
-    fn text_only_tool_output_keeps_its_exact_responses_wire_shape() {
-        let messages = vec![user(vec![json!({
-            "type":"tool_result", "tool_use_id":"call_text", "content":"{\"ok\":true}\n"
-        })])];
+    #[tokio::test]
+    async fn text_only_tool_output_keeps_its_exact_responses_wire_shape() {
+        // Rig 0.46 sends a result only after the call it answers.
+        let messages = vec![
+            user(vec![json!({"type":"text","text":"comprueba"})]),
+            assistant(vec![
+                json!({"type":"tool_use", "id":"call_text", "name":"check", "input":{}}),
+            ]),
+            user(vec![json!({
+                "type":"tool_result", "tool_use_id":"call_text", "content":"{\"ok\":true}\n"
+            })]),
+        ];
         let (_, history) = to_rig_history(None, &messages).unwrap();
-        let items: Vec<rig_core::providers::openai::responses_api::InputItem> =
-            history[0].clone().try_into().unwrap();
+        let capture = Capture::replying(&[]);
+        let body = sent_body(
+            &capture,
+            rig_core::providers::openai::OpenAIConfig::new("test-key")
+                .connect(capture.clone())
+                .responses("gpt-5")
+                .stream(request(history, &["check"])),
+        )
+        .await;
+        let items: Vec<&Value> = body["input"]
+            .as_array()
+            .expect("input items")
+            .iter()
+            .filter(|item| item["type"] == "function_call_output")
+            .collect();
         let expected = json!([{
             "type":"function_call_output", "call_id":"call_text", "output":"{\"ok\":true}\n", "status":"completed"
         }]);
@@ -748,18 +917,17 @@ mod tests {
             json!({"type":"text","text":"listo"}),
         ])];
         let (_, history) = to_rig_history(None, &messages).unwrap();
-        let RigMessage::Assistant { content, .. } = &history[0] else {
-            panic!("expected an assistant turn");
-        };
+        let content = assistant_blocks(&history[0]);
         let AssistantContent::Reasoning(reasoning) = &content[0] else {
             panic!("expected reasoning");
         };
+        assert_eq!(reasoning.text, "hmm");
         assert_eq!(
-            reasoning.content,
-            vec![ReasoningContent::Text {
-                text: "hmm".into(),
-                signature: Some("sig-abc".into()),
-            }]
+            content[0]
+                .native_item()
+                .and_then(|item| item.get("signature")),
+            Some(&json!("sig-abc")),
+            "the signature rides in the provider item"
         );
     }
 
@@ -773,15 +941,12 @@ mod tests {
             json!({"type":"text","text":"listo"}),
         ])];
         let (_, history) = to_rig_history(None, &messages).unwrap();
-        let RigMessage::Assistant { content, .. } = &history[0] else {
-            panic!("expected an assistant turn");
-        };
+        let content = assistant_blocks(&history[0]);
         assert_eq!(content.len(), 2, "the signature-only block was dropped");
     }
 
-    /// This is the migration's load-bearing guarantee. Rig's `AssistantContent`
-    /// has four variants and no passthrough, so a block type it does not model
-    /// must surface here rather than vanish.
+    /// This is the migration's load-bearing guarantee. A block type Rig's
+    /// `AssistantContent` does not model must surface here rather than vanish.
     #[test]
     fn an_unmodelled_assistant_block_is_an_error_not_a_silent_drop() {
         let messages = vec![assistant(vec![
@@ -800,6 +965,18 @@ mod tests {
         ])];
         let error = to_rig_history(None, &messages).unwrap_err();
         assert_eq!(error.block_type, "tool_use");
+    }
+
+    /// Rig names every call, so a nameless one is refused rather than sent
+    /// under a made-up name.
+    #[test]
+    fn a_tool_call_without_a_name_is_refused() {
+        let messages = vec![assistant(vec![
+            json!({"type":"tool_use","id":"call_1","name":"","input":{}}),
+        ])];
+        let error = to_rig_history(None, &messages).unwrap_err();
+        assert_eq!(error.block_type, "tool_use");
+        assert!(error.reason.contains("no name"), "{error}");
     }
 
     #[test]
@@ -829,19 +1006,32 @@ mod tests {
             json!({"type":"tool_use","id":"call_7","name":"grep","input":{"pattern":"fn"}}),
         ];
         let (_, history) = to_rig_history(None, &[assistant(original.clone())]).unwrap();
-        let RigMessage::Assistant { content, .. } = &history[0] else {
-            panic!("expected an assistant turn");
-        };
-        let back = from_rig_content(content);
+        let back = from_rig_content(assistant_blocks(&history[0]));
         assert_eq!(back, original);
 
         // And a second trip changes nothing, which is what makes it safe to
         // replay a history that has already been through the seam once.
         let (_, again) = to_rig_history(None, &[assistant(back.clone())]).unwrap();
-        let RigMessage::Assistant { content, .. } = &again[0] else {
-            panic!("expected an assistant turn");
-        };
-        assert_eq!(from_rig_content(content), original);
+        assert_eq!(from_rig_content(assistant_blocks(&again[0])), original);
+    }
+
+    /// A Responses reasoning item from the decoder keeps its summary as
+    /// thinking and its encrypted payload as Zest's own block.
+    #[test]
+    fn a_responses_reasoning_item_keeps_its_text_and_encrypted_payload() {
+        let item = json!({"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"pensando"}],"encrypted_content":"cifrado"});
+        let decoded = AssistantContent::Reasoning(Reasoning::new("pensando")).with_native(item);
+        assert_eq!(
+            from_rig_content(&[decoded]),
+            vec![
+                json!({"type":"thinking","thinking":"pensando"}),
+                json!({"type":"reasoning_encrypted","data":"cifrado"}),
+            ]
+        );
+        assert!(
+            from_rig_content(&[AssistantContent::Reasoning(Reasoning::new(""))]).is_empty(),
+            "empty reasoning with no payload carries nothing"
+        );
     }
 
     #[test]
@@ -853,10 +1043,7 @@ mod tests {
             ])],
         )
         .unwrap();
-        let RigMessage::Assistant { content, .. } = &history[0] else {
-            panic!("expected an assistant turn");
-        };
-        let back = from_rig_content(content);
+        let back = from_rig_content(assistant_blocks(&history[0]));
         assert_eq!(back[0]["id"], "call_9");
     }
 
@@ -868,7 +1055,7 @@ mod tests {
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"}}}),
             cache_control: None,
         }];
-        let converted = to_rig_tools(&tools);
+        let converted = to_rig_tools(&tools).unwrap();
         assert_eq!(converted.len(), 1);
         assert_eq!(converted[0].name, "read_file");
         assert_eq!(converted[0].description, "Read a file");
