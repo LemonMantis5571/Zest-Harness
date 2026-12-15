@@ -5,6 +5,15 @@ a replacement for the commit history.
 
 ## Unreleased
 
+### Fixed
+
+- The wallpaper add-on is visible again in the desktop app. With a wallpaper
+  set, the sidebar, chat header and chat canvas are see-through over the
+  image, with a scrim weighted per look, and muted text and borders are lifted
+  so they stay readable in light and dark themes. Before, the image showed
+  only in the header strip and the thin margins. With no wallpaper, nothing
+  changes.
+
 ## 0.5.0 stable - 2026-12-15
 
 ### Changed
