@@ -313,8 +313,11 @@ pub(super) fn model_supports_vision(model_id: &str) -> bool {
         || bare.starts_with("gpt-6")
         || bare.starts_with("gpt-4o")
         || bare.starts_with("gemini-")
+        // DeepSeek V4 Pro takes no images; the retired V4 Flash names are
+        // served by V4.1 Flash, which does.
         || bare == "deepseek-flash"
-        || bare.starts_with("deepseek-v4")
+        || bare.starts_with("deepseek-v4-flash")
+        || bare.starts_with("deepseek-v4.1-flash")
         || bare.starts_with("grok-4")
 }
 
@@ -411,8 +414,13 @@ pub const ANTHROPIC_KNOWN_MODELS: &[&str] = &[
 
 /// Built-in Codex catalogue used when `zest.toml` omits `models` for provider `codex`.
 ///
-/// Mirrors the desktop picker (`CODEX_MODELS` in the UI). Keep these in sync.
+/// Mirrors what `codex app-server` lists in `model/list` without hidden models,
+/// newest first. The ChatGPT sign-in has no such list, so this is its whole
+/// catalogue; the Codex CLI's own answer replaces it once the CLI has replied.
+/// GPT-5.6 Sol and Terra are hidden there and upgrade to GPT-6.2 Sol and
+/// GPT-6.1 Terra (see `codex_models::fallback`).
 pub const CODEX_KNOWN_MODELS: &[&str] = &[
+    "gpt-6.3-astra",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
     "gpt-6.1-terra",
@@ -420,8 +428,6 @@ pub const CODEX_KNOWN_MODELS: &[&str] = &[
     "gpt-6-astra",
     "gpt-6-sol",
     "gpt-6-luna",
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
     "gpt-5.6-luna",
 ];
 
@@ -459,7 +465,8 @@ pub(super) fn default_efforts_for_model(model_id: &str) -> Vec<String> {
     levels.extend(STANDARD_EFFORTS.iter().map(|level| (*level).to_string()));
     if matches!(
         lower.as_str(),
-        "gpt-6.2-sol"
+        "gpt-6.3-astra"
+            | "gpt-6.2-sol"
             | "gpt-6.2-astra"
             | "gpt-6-astra"
             | "gpt-6.1-sol"
@@ -1177,14 +1184,13 @@ mod tests {
     #[test]
     fn codex_builtin_catalogue_includes_luna() {
         let cat = catalogue(
-            "gpt-5.6-sol",
+            "gpt-6.3-astra",
             &[],
             CODEX_KNOWN_MODELS,
             EffortPolicy::Standard(&[]),
         );
+        assert!(cat.iter().any(|m| m.id == "gpt-6-luna"));
         assert!(cat.iter().any(|m| m.id == "gpt-5.6-luna"));
-        assert!(cat.iter().any(|m| m.id == "gpt-5.6-terra"));
-        assert!(cat.iter().any(|m| m.id == "gpt-5.6-sol"));
     }
 
     #[test]
@@ -1437,8 +1443,7 @@ model = "deepseek-v4-flash"
         assert_eq!(window("gpt-6.2-astra"), GPT_LONG_WINDOW);
         assert_eq!(window("gpt-6-astra"), GPT_LONG_WINDOW);
         assert_eq!(window("gpt-6.1-terra"), GPT_LONG_WINDOW);
-        assert_eq!(window("gpt-5.6-sol"), GPT_LONG_WINDOW);
-        assert_eq!(window("gpt-5.6-terra"), GPT_LONG_WINDOW);
+        assert_eq!(window("gpt-6.3-astra"), GPT_LONG_WINDOW);
         assert_eq!(window("gpt-5.6-luna"), GPT_LONG_WINDOW);
     }
 
@@ -1449,7 +1454,9 @@ model = "deepseek-v4-flash"
                 crate::config::Config::parse(&format!("[providers.openai]\nkind = \"{kind}\"\n"))
                     .unwrap();
             let descriptor = descriptor_from_config("openai", &config.providers["openai"]);
+            assert_eq!(descriptor.default_model, "gpt-6.3-astra");
             for id in [
+                "gpt-6.3-astra",
                 "gpt-6.2-sol",
                 "gpt-6.2-astra",
                 "gpt-6.1-terra",
@@ -1479,6 +1486,13 @@ model = "deepseek-v4-flash"
             );
             assert!(validate_against(&descriptor.models, "openai", "gpt-5.4", "high").is_err());
             assert!(validate_against(&descriptor.models, "openai", "gpt-5.5", "high").is_err());
+            // Hidden in the Codex CLI's list, with an upgrade to a current model.
+            for hidden in ["gpt-5.6-sol", "gpt-5.6-terra"] {
+                assert!(
+                    validate_against(&descriptor.models, "openai", hidden, "high").is_err(),
+                    "{hidden}"
+                );
+            }
         }
     }
 
@@ -1501,5 +1515,10 @@ model = "deepseek-v4-flash"
             assert!(model_supports_vision(vision_model), "{vision_model}");
         }
         assert!(!model_supports_vision("deepseek-reasoner"));
+        assert!(model_supports_vision("deepseek-v4-flash"));
+        assert!(
+            !model_supports_vision("deepseek-v4-pro"),
+            "DeepSeek lists V4 Pro as taking no images"
+        );
     }
 }

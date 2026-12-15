@@ -20,6 +20,16 @@ a replacement for the commit history.
 - Delegated reviewers are told the acceptance checks already ran, and an
   unattended worker whose command was refused is told the run is unattended,
   not that a user said no.
+- Codex's default model is now GPT-6.3 Astra, the Codex CLI's current default.
+  It is offered on both Codex transports, with `ultra` effort. GPT-5.6 Sol and
+  Terra leave the built-in list; the Codex CLI hides them and moves them to
+  GPT-6.2 Sol and GPT-6.1 Terra.
+- The starter config's DeepSeek example lists `deepseek-flash` and
+  `deepseek-v4-pro`, the two ids DeepSeek's API currently names.
+
+### Fixed
+
+- DeepSeek V4 Pro is no longer treated as taking images.
 
 ### Added
 
