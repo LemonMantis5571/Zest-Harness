@@ -314,15 +314,72 @@ impl CursorAcpProvider {
             Value::Null
         };
 
-        // A CLI that has never been signed in answers session/new with
-        // "Authentication required", which is a sign-in problem rather than a
-        // protocol one. Say so with the command that fixes it.
-        let needs_login = matches!(self.auth, AuthStatus::NotLoggedIn { .. })
-            && initialized.get("authMethods").is_some();
+        // A stored session this process does not hold (after a restart, a
+        // model change, or another chat's turn) is loaded rather than replaced,
+        // when Cursor says it can load sessions.
+        let stored_session = match req.provider_session.as_ref() {
+            Some(super::ProviderSessionRef::CursorAcp { session_id }) if !reused_session => {
+                Some(session_id.clone())
+            }
+            _ => None,
+        };
+        let can_load = initialized
+            .pointer("/agentCapabilities/loadSession")
+            .and_then(Value::as_bool)
+            == Some(true);
+        let loaded = match stored_session.filter(|_| can_load) {
+            Some(session_id) => {
+                state.replaying = true;
+                let response = rpc_request(
+                    &mut process,
+                    &mut next_id,
+                    "session/load",
+                    json!({
+                        "sessionId": session_id,
+                        "cwd": self.root.display().to_string(),
+                        "mcpServers": []
+                    }),
+                    self,
+                    req,
+                    &mut state,
+                    on_event,
+                )
+                .await;
+                state.replaying = false;
+                match response {
+                    Ok(response) => {
+                        state.mark("session_loaded");
+                        let mut response = if response.is_object() {
+                            response
+                        } else {
+                            json!({})
+                        };
+                        response["sessionId"] = json!(session_id);
+                        Some(response)
+                    }
+                    Err(HarnessError::Cancelled) => return Err(HarnessError::Cancelled),
+                    // Cursor no longer has it: start a fresh session and replay
+                    // the transcript, as before, and say so.
+                    Err(_) => {
+                        on_event(StreamEvent::ProviderActivity {
+                            id: "cursor-session",
+                            title:
+                                "Started a new Cursor session: the saved one could not be loaded",
+                            status: "restarted",
+                        });
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        let continues_session = reused_session || loaded.is_some();
 
         let session = if reused_session {
             state.mark("session_reused");
             json!({"sessionId": previous_session, "models": {"currentModelId": previous_model}})
+        } else if let Some(loaded) = loaded {
+            loaded
         } else {
             rpc_request(
                 &mut process,
@@ -334,17 +391,7 @@ impl CursorAcpProvider {
                 &mut state,
                 on_event,
             )
-            .await
-            .map_err(|error| {
-                if needs_login {
-                    super::cli_failure(
-                        "cursor_not_signed_in",
-                        "Cursor is not signed in. Run `cursor-agent login`, then send your message again.",
-                    )
-                } else {
-                    error
-                }
-            })?
+            .await?
         };
 
         let session_id = session
@@ -365,14 +412,17 @@ impl CursorAcpProvider {
 
         // Mode is the only lever that stops edits, so a failure to set it is a
         // failure of the turn's safety contract, not a cosmetic one. A new
-        // session starts in `agent`; a reused one is in whatever the last turn set.
+        // session starts in `agent`; a reused one is in whatever the last turn
+        // set; a loaded one could be in any mode, so it is always set.
         let mode = self.mode_for(req);
         let current_mode = if reused_session {
-            previous_mode
+            Some(previous_mode)
+        } else if continues_session {
+            None
         } else {
-            CursorMode::Agent
+            Some(CursorMode::Agent)
         };
-        if mode != current_mode {
+        if current_mode != Some(mode) {
             rpc_request(
                 &mut process,
                 &mut next_id,
@@ -397,13 +447,14 @@ impl CursorAcpProvider {
         } else {
             None
         };
+        let prompt_id = next_id;
         let result = rpc_request(
             &mut process,
             &mut next_id,
             "session/prompt",
             json!({
                 "sessionId": session_id,
-                "prompt": [{"type": "text", "text": if reused_session { prompt_for_turn(req) } else { prompt_for_fresh_session(req) }}]
+                "prompt": [{"type": "text", "text": if continues_session { prompt_for_turn(req) } else { prompt_for_fresh_session(req) }}]
             }),
             self,
             req,
@@ -423,20 +474,35 @@ impl CursorAcpProvider {
             )
             .await;
         }
-        let result = result?;
-
-        let stop_reason = result
-            .get("stopReason")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let result = match result {
+            Err(HarnessError::Cancelled) => {
+                if cancel_prompt(&mut process, prompt_id, &session_id, req, CANCEL_GRACE).await {
+                    // The prompt ended the way ACP defines, so the process and
+                    // its session are still good for the next turn.
+                    *cached = Some(CursorConnection {
+                        process,
+                        next_id,
+                        wire_model,
+                        session_id,
+                        served_model,
+                        mode,
+                    });
+                }
+                return Err(HarnessError::Cancelled);
+            }
+            other => other?,
+        };
 
         let text = state.text.trim().to_string();
-        if text.is_empty() {
-            return Err(super::cli_failure(
-                "cursor_empty_answer",
-                "Cursor ended the turn without an answer.",
-            ));
+        let ending = turn_ending(result.get("stopReason").and_then(Value::as_str), &text)?;
+        if let Some(title) = &ending.row {
+            on_event(StreamEvent::ProviderActivity {
+                id: "cursor-stop",
+                title,
+                status: "stopped",
+            });
         }
+        let stop_reason = Some(ending.stop_reason.to_string());
         state.mark("completed");
         *cached = Some(CursorConnection {
             process,
@@ -515,6 +581,10 @@ struct TurnState {
     /// Tool-call titles by id. Cursor names a call once, then sends status-only
     /// updates for it, so the name has to be held here to survive them.
     titles: std::collections::HashMap<String, String>,
+    /// Set while `session/load` replays a stored conversation. The replay is
+    /// history Zest already shows, not this turn's answer, so its updates are
+    /// dropped.
+    replaying: bool,
 }
 
 impl TurnState {
@@ -580,6 +650,65 @@ impl Drop for AcpTiming {
             let _ = writeln!(file, "{row}");
         }
     }
+}
+
+/// How long a stopped prompt gets to end after `session/cancel` before its
+/// process is dropped.
+const CANCEL_GRACE: Duration = Duration::from_secs(10);
+
+/// ACP's Stop: send `session/cancel` and wait up to `grace` for the prompt's
+/// own response.
+///
+/// A Stop used to drop the process, and with it the warm session. `true`
+/// when the prompt answered in time, so both can be kept. A permission request
+/// that arrives meanwhile is answered `cancelled`, as the protocol asks; any
+/// other request is answered as if nobody is there.
+async fn cancel_prompt(
+    process: &mut JsonlProcess,
+    prompt_id: u64,
+    session_id: &str,
+    req: &TurnRequest,
+    grace: Duration,
+) -> bool {
+    let cancel =
+        json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}});
+    if process.send(&cancel).await.is_err() {
+        return false;
+    }
+    let unattended = TurnRequest {
+        interaction: None,
+        cancel: None,
+        ..req.clone()
+    };
+    let wind_down = async {
+        loop {
+            let Ok(Some(message)) = process.next(grace, None).await else {
+                return false;
+            };
+            let method = message.get("method").and_then(Value::as_str);
+            if method.is_none() && message.get("id").and_then(Value::as_u64) == Some(prompt_id) {
+                return true;
+            }
+            let (Some(method), Some(request)) = (method, message.get("id")) else {
+                continue;
+            };
+            let answer = if method == "session/request_permission" {
+                Ok(json!({"outcome": {"outcome": "cancelled"}}))
+            } else {
+                server_request_result(method, message.get("params"), &unattended, &mut |_| {}).await
+            };
+            let reply = match answer {
+                Ok(result) => json!({"jsonrpc": "2.0", "id": request, "result": result}),
+                Err(error) => json!({"jsonrpc": "2.0", "id": request, "error": error}),
+            };
+            if process.send(&reply).await.is_err() {
+                return false;
+            }
+        }
+    };
+    tokio::time::timeout(grace, wind_down)
+        .await
+        .unwrap_or(false)
 }
 
 /// Send one request and pump everything that arrives until its response does.
@@ -652,7 +781,7 @@ fn absorb_notification(
     state: &mut TurnState,
     on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
 ) {
-    if method != "session/update" {
+    if method != "session/update" || state.replaying {
         return;
     }
     let Some(update) = params.and_then(|params| params.get("update")) else {
@@ -1099,14 +1228,193 @@ fn protocol_error(method: &str, error: &Value) -> HarnessError {
         .or_else(|| error.get("message"))
         .and_then(Value::as_str)
         .unwrap_or("unknown error");
+    // ACP's -32000 is "authentication required". Whatever Zest read from
+    // Cursor's files when it started, the CLI's answer is what is true now, on
+    // any request: a session that expired mid-chat fails `session/prompt`.
+    if error.get("code").and_then(Value::as_i64) == Some(-32000)
+        || message
+            .to_ascii_lowercase()
+            .contains("authentication required")
+    {
+        return super::cli_failure(
+            "cursor_not_signed_in",
+            "Cursor is not signed in. Run `cursor-agent login`, then send your message again.",
+        );
+    }
     super::cli_failure(
         "cursor_rejected",
         &format!("Cursor rejected `{method}`: {message}"),
     )
 }
 
+/// How a Cursor turn that answered `session/prompt` ends, for the agent loop.
+#[derive(Debug, PartialEq)]
+struct TurnEnding {
+    /// `end_turn`, `refusal` or `max_tokens`, the stops the agent loop acts on.
+    stop_reason: &'static str,
+    /// Why Cursor stopped early, shown as a row when the turn keeps its text.
+    row: Option<String>,
+}
+
+/// Map ACP's `stopReason` and the streamed text to how the turn ends.
+///
+/// The agent loop answers a stop it does not know by asking for more, up to
+/// three times. For Cursor, which runs its own loop, that would spend requests
+/// nobody asked for after Cursor chose to stop, so only the stops the loop
+/// handles on purpose are passed on; the others end the turn with what Cursor
+/// wrote and a row that says why.
+fn turn_ending(stop_reason: Option<&str>, text: &str) -> Result<TurnEnding> {
+    if is_lost_connection(text) {
+        return Err(super::cli_failure(
+            "cursor_connection_lost",
+            &format!("Cursor could not reach its server, so the turn did not finish: {text}"),
+        ));
+    }
+    let stopped = match stop_reason {
+        None | Some("end_turn") => None,
+        // The loop turns these into "The model declined this request." and a
+        // continuation; both work without text.
+        Some("refusal") => {
+            return Ok(TurnEnding {
+                stop_reason: "refusal",
+                row: None,
+            })
+        }
+        Some("max_tokens") => {
+            return Ok(TurnEnding {
+                stop_reason: "max_tokens",
+                row: None,
+            })
+        }
+        Some("max_turn_requests") => {
+            Some("Cursor reached its limit of model requests for one turn".to_string())
+        }
+        Some("cancelled") => Some("Cursor cancelled the turn".to_string()),
+        Some(other) => Some(format!("Cursor stopped the turn ({other})")),
+    };
+    if text.is_empty() {
+        let message = match &stopped {
+            Some(why) => format!("{why} before it answered."),
+            None => "Cursor ended the turn without an answer.".to_string(),
+        };
+        let kind = if stopped.is_some() {
+            "cursor_stopped"
+        } else {
+            "cursor_empty_answer"
+        };
+        return Err(super::cli_failure(kind, &message));
+    }
+    Ok(TurnEnding {
+        stop_reason: "end_turn",
+        row: stopped,
+    })
+}
+
+/// Whether the whole answer is Cursor saying it lost its connection to its
+/// own servers. Cursor streams that as ordinary answer text; t3code reports
+/// these lines from Cursor's SDK, which talks to the same backend.
+fn is_lost_connection(text: &str) -> bool {
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    std::iter::once(first).chain(lines).all(|line| {
+        line.starts_with("Error: ConnectError: [")
+            || line.starts_with("Error: RetriableError:")
+            || line == "Something went wrong communicating with the server. Please try again."
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    /// The reported failure: Cursor streamed its lost-connection message as
+    /// the answer, Zest saved it as the reply, and the next turn built on it.
+    #[test]
+    fn a_lost_connection_is_a_failed_turn_not_an_answer() {
+        for text in [
+            "Error: ConnectError: [unavailable] upstream connect error",
+            "Error: RetriableError: stream closed\nError: ConnectError: [deadline_exceeded] timed out",
+            "Something went wrong communicating with the server. Please try again.",
+        ] {
+            let error = super::turn_ending(Some("end_turn"), text).unwrap_err();
+            assert_eq!(
+                error.turn_message(),
+                format!("Cursor could not reach its server, so the turn did not finish: {text}")
+            );
+        }
+        // An answer that mentions such an error is still an answer.
+        let quoted = "The log says:\nError: ConnectError: [unavailable] upstream connect error";
+        assert_eq!(
+            super::turn_ending(Some("end_turn"), quoted).unwrap(),
+            super::TurnEnding {
+                stop_reason: "end_turn",
+                row: None
+            }
+        );
+    }
+
+    /// `max_turn_requests` went to the agent loop as an unknown stop, which
+    /// asked Cursor to continue three more times without the user saying so.
+    #[test]
+    fn a_stop_the_loop_does_not_handle_ends_the_turn_with_a_row() {
+        assert_eq!(
+            super::turn_ending(Some("max_turn_requests"), "Half done.").unwrap(),
+            super::TurnEnding {
+                stop_reason: "end_turn",
+                row: Some("Cursor reached its limit of model requests for one turn".into())
+            }
+        );
+        assert_eq!(
+            super::turn_ending(Some("cancelled"), "Partial.").unwrap(),
+            super::TurnEnding {
+                stop_reason: "end_turn",
+                row: Some("Cursor cancelled the turn".into())
+            }
+        );
+        assert_eq!(
+            super::turn_ending(Some("paused"), "Partial.").unwrap(),
+            super::TurnEnding {
+                stop_reason: "end_turn",
+                row: Some("Cursor stopped the turn (paused)".into())
+            }
+        );
+        assert_eq!(
+            super::turn_ending(Some("max_turn_requests"), "")
+                .unwrap_err()
+                .turn_message(),
+            "Cursor reached its limit of model requests for one turn before it answered."
+        );
+    }
+
+    /// A refusal without text used to fail as "Cursor ended the turn without
+    /// an answer." instead of reaching the loop as a refusal.
+    #[test]
+    fn refusal_and_max_tokens_reach_the_loop_with_or_without_text() {
+        for (reason, text) in [
+            ("refusal", ""),
+            ("refusal", "I can't help with that."),
+            ("max_tokens", ""),
+            ("max_tokens", "The first half"),
+        ] {
+            assert_eq!(
+                super::turn_ending(Some(reason), text).unwrap(),
+                super::TurnEnding {
+                    stop_reason: if reason == "refusal" {
+                        "refusal"
+                    } else {
+                        "max_tokens"
+                    },
+                    row: None
+                },
+                "{reason} with {text:?}"
+            );
+        }
+        assert_eq!(
+            super::turn_ending(None, "").unwrap_err().turn_message(),
+            "Cursor ended the turn without an answer."
+        );
+    }
+
     #[tokio::test]
     #[ignore = "offline ACP fixture requires Node.js"]
     async fn reused_connection_isolates_sessions_and_discards_failed_turns() {
@@ -1736,17 +2044,41 @@ mod tests {
     fn a_rejection_reaches_the_chat_in_cursor_s_words() {
         let error = protocol_error(
             "session/new",
-            &json!({"code": -32000, "message": "Internal error", "data": {"message": "Authentication required"}}),
+            &json!({"code": -32602, "message": "Invalid params", "data": {"message": "cwd must be absolute"}}),
         );
         assert_eq!(
             error.turn_message(),
-            "Cursor rejected `session/new`: Authentication required"
+            "Cursor rejected `session/new`: cwd must be absolute"
         );
-        let empty = super::super::cli_failure(
-            "cursor_not_signed_in",
-            "Cursor is not signed in. Run `cursor-agent login`, then send your message again.",
-        );
-        assert!(empty.turn_message().contains("cursor-agent login"));
+    }
+
+    /// The reported failure: the sign-in hint fired only when Zest's snapshot
+    /// of Cursor's files, taken at start-up, said signed out, and only on
+    /// `session/new`. A sign-in that expired later read "Cursor rejected …".
+    #[test]
+    fn auth_required_means_sign_in_whatever_the_snapshot_said() {
+        let signed_out =
+            "Cursor is not signed in. Run `cursor-agent login`, then send your message again.";
+        for (method, error) in [
+            (
+                "session/new",
+                json!({"code": -32000, "message": "Internal error", "data": {"message": "Authentication required"}}),
+            ),
+            (
+                "session/prompt",
+                json!({"code": -32000, "message": "Authentication required"}),
+            ),
+            (
+                "session/load",
+                json!({"code": -32603, "message": "Internal error", "data": {"message": "authentication required: token expired"}}),
+            ),
+        ] {
+            assert_eq!(
+                protocol_error(method, &error).turn_message(),
+                signed_out,
+                "{method}: {error}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1930,5 +2262,157 @@ mod tests {
             events,
             vec!["think:hmm", "text:hello", "activity:`ls`:pending"]
         );
+    }
+
+    /// The reported failure: Stop dropped the Cursor process, and the warm
+    /// session went with it.
+    #[tokio::test]
+    async fn a_stopped_prompt_is_cancelled_and_the_session_is_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let provider = CursorAcpProvider::new(
+            "cursor",
+            temp.path(),
+            crate::tools::external_agent::fixture_binary().to_string_lossy(),
+            None,
+            vec!["cursor-stop".into()],
+            false,
+            CursorMode::Agent,
+            60,
+        )
+        .unwrap();
+        let cancel = crate::cancel::CancelToken::new();
+        let req = TurnRequest {
+            model: "cursor-stop".into(),
+            system: None,
+            messages: vec![Message::user_text("long task")],
+            tools: Vec::new(),
+            allow_tool_use: true,
+            max_tokens: 64,
+            effort: None,
+            thinking: false,
+            provider_session: None,
+            interaction: None,
+            cancel: Some(cancel.clone()),
+        };
+        let mut text = String::new();
+        let error = tokio::time::timeout(
+            Duration::from_secs(60),
+            provider.run_turn(&req, &mut |event| {
+                if let StreamEvent::Text(delta) = event {
+                    text.push_str(delta);
+                    cancel.cancel();
+                }
+            }),
+        )
+        .await
+        .expect("a stop does not hang")
+        .expect_err("a stopped prompt is not a completed one");
+
+        assert!(matches!(error, HarnessError::Cancelled), "{error:?}");
+        assert_eq!(text, "working");
+        let mut slot = provider.connection.lock().await;
+        let kept = slot.as_mut().expect("the process and session are kept");
+        assert!(kept.process.is_running());
+        assert_eq!(kept.session_id, "s-1");
+    }
+
+    /// The reported failure: after a restart, a model change or another chat's
+    /// turn, Cursor opened `session/new` and Zest replayed the transcript as
+    /// text, though Cursor still had the session.
+    #[tokio::test]
+    async fn a_stored_session_is_loaded_and_its_replay_is_not_the_answer() {
+        let (answer, streamed, rows, session) = continue_stored_session("cursor-load").await;
+        assert_eq!(answer, "loaded answer");
+        assert_eq!(
+            streamed, "loaded answer",
+            "the replayed history is not shown again"
+        );
+        assert!(rows.is_empty(), "{rows:?}");
+        assert_eq!(
+            session,
+            Some(super::super::ProviderSessionRef::CursorAcp {
+                session_id: "stored-1".into()
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_that_cannot_be_loaded_falls_back_to_a_fresh_one() {
+        let (answer, _, rows, session) = continue_stored_session("cursor-load-fails").await;
+        assert_eq!(answer, "fresh answer");
+        assert_eq!(
+            rows,
+            ["restarted: Started a new Cursor session: the saved one could not be loaded"]
+        );
+        assert_eq!(
+            session,
+            Some(super::super::ProviderSessionRef::CursorAcp {
+                session_id: "s-new".into()
+            })
+        );
+    }
+
+    /// Runs one turn on a fresh fixture process that was asked to continue
+    /// session `stored-1`, and returns the answer, the streamed text, the rows
+    /// and the session carried forward.
+    async fn continue_stored_session(
+        scenario: &str,
+    ) -> (
+        String,
+        String,
+        Vec<String>,
+        Option<super::super::ProviderSessionRef>,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let provider = CursorAcpProvider::new(
+            "cursor",
+            temp.path(),
+            crate::tools::external_agent::fixture_binary().to_string_lossy(),
+            None,
+            vec![scenario.to_string()],
+            false,
+            CursorMode::Agent,
+            60,
+        )
+        .unwrap();
+        let req = TurnRequest {
+            model: scenario.into(),
+            system: None,
+            messages: vec![
+                Message::user_text("earlier question"),
+                Message::assistant(vec![json!({"type": "text", "text": "earlier answer"})]),
+                Message::user_text("new question"),
+            ],
+            tools: Vec::new(),
+            allow_tool_use: true,
+            max_tokens: 64,
+            effort: None,
+            thinking: false,
+            provider_session: Some(super::super::ProviderSessionRef::CursorAcp {
+                session_id: "stored-1".into(),
+            }),
+            interaction: None,
+            cancel: None,
+        };
+        let mut streamed = String::new();
+        let mut rows = Vec::new();
+        let completion = tokio::time::timeout(
+            Duration::from_secs(60),
+            provider.run_turn(&req, &mut |event| match event {
+                StreamEvent::Text(text) => streamed.push_str(text),
+                StreamEvent::ProviderActivity { title, status, .. } => {
+                    rows.push(format!("{status}: {title}"))
+                }
+                _ => {}
+            }),
+        )
+        .await
+        .expect("the turn does not hang")
+        .expect("the turn completes");
+        let answer = completion.content[0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        (answer, streamed, rows, completion.provider_session)
     }
 }

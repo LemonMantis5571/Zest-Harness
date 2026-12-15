@@ -17,6 +17,7 @@ paths:
   - crates/core/src/secret_guard.rs
   - scripts/acp-probe.mjs
   - scripts/acp-timing-report.mjs
+  - scripts/record-cli-traffic.mjs
 verify:
   - cargo test -p zest-core --lib provider::claude_aliases
   - cargo test -p zest-core --lib provider::claude_cli_version
@@ -41,6 +42,18 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
 ## Behavior
 - Desktop chats accept complete `zest-html` assistant fences as offline interactive cards. These CLI-owned loops do not receive Zest's native screenshot-preview tools and must not claim automatic preview feedback. See [Interactive HTML artifacts](html-artifacts.md).
 
+- Recorded CLI traffic is replayed in tests. `npm run cli:record -- codex --model <id> --out <file>`
+  (`scripts/record-cli-traffic.mjs`) runs one short read-only, `ephemeral` Codex
+  turn, sending Zest's requests in Zest's order (including the `account/read`
+  sign-in check), and writes `{"expect":…}` / `{"send":…}` steps. Project,
+  home and user names, emails and ids are scrubbed, every string in the
+  `account/read` answer except the account's `type` becomes a placeholder, and
+  `account/*`, `mcpServer/*` and `remoteControl/*` notifications are left out. The fixture CLI replays a `zest-replay.jsonl` it
+  finds in its working directory. Requests outside the recording are answered
+  "method not found", and recorded response ids are mapped to Zest's.
+  `a_recorded_codex_turn_replays_into_an_answer_usage_and_a_thread` runs
+  `crates/core/tests/fixtures/replay/codex-turn.jsonl` (codex-cli 0.172.0). Re-record
+  after a Codex update. Cursor traffic is not recorded in this format yet.
 - All three return `owns_agent_loop() = true`: the vendor CLI owns the session,
   model and tool loop, so Zest registers no local tools for them and never offers
   them as native delegated workers. Zest never reads their credentials.
@@ -144,6 +157,7 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   before killing it. A CLI that does not answer the interrupt is killed after
   the 10 s.
 - After a user Stop, the agent keeps the CLI provider's session (`keeps_session_after` in `agent.rs`), and the next turn resumes the same Codex thread, Claude Code session or Cursor session. Any other failure still starts a fresh one.
+- When Claude Code no longer has the saved session, `--resume` fails with "No conversation found with session ID: …" before the model runs (2.1.302 exits 1). `stream_turn` then runs once more without `--resume`, with the transcript in the prompt (`is_missing_session`), and shows a "restarted" row: "Started a new Claude Code session: the saved one was not found". The new session id is carried forward.
 - Claude permission requests (`can_use_tool`) become Zest approval cards; every
   path that cannot reach a human answers deny. A file the user allows on a card
   is remembered for the turn, so the secret guard does not ask about it again.
@@ -162,6 +176,12 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   (`APP_SERVER_ARGS`, no `--listen`) (`initialize`, `thread/start|resume|fork`, `turn/start`), keeping a
   warm app-server connection across turns and discarding/respawning on cancel or
   transport EOF. Zest supplies project guidance via `developerInstructions`
+  warm app-server connection across turns and respawning after transport EOF.
+  A Stop sends `turn/interrupt` (`interrupt_turn`) and waits up to 10 s
+  (`INTERRUPT_GRACE`) for that turn's `turn/completed`. Meanwhile every
+  request is answered as if nobody is there, so approvals are declined without
+  a card. If the turn ends in time, the process is kept warm; otherwise it is
+  killed. Zest supplies project guidance via `developerInstructions`
   (using `PROVIDER_OWNED_PARENT_SYSTEM`, never Claude Code wording) instead of
   overwriting Codex's native cached `baseInstructions`, and `JsonlProcess`
   drains child `stderr` to EOF while keeping only its last 64 KiB, so chatty
@@ -234,8 +254,13 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   discovered as an effort, not a separate GPT model, and round-trips through
   fast variants. Composer and Gemini fallback choices have no invented effort
   control.
+- A stored Cursor session that the warm process does not hold (after a restart, a model change, a Stop or another chat's turn) is loaded with `session/load` when `initialize` advertises `agentCapabilities.loadSession`. While it loads, the history Cursor replays is dropped (`TurnState::replaying`). The mode is then always set, and the prompt carries only the newest message. If the load fails, Zest opens `session/new` and replays the transcript as before, with a "restarted" row.
 - Cursor reuses one warm process per provider while the wire model is unchanged;
-  cancel or error discards it. Side conversations get a separate `Ask`-mode
+  an error discards it. A Stop sends `session/cancel` (`cancel_prompt`) and
+  waits up to 10 s (`CANCEL_GRACE`) for the prompt's own response,
+  answering a permission request meanwhile with `cancelled`. If the prompt
+  ends in time, the process and its session are kept; otherwise they are
+  dropped. Side conversations get a separate `Ask`-mode
   instance so they do not evict the parent session.
 - A CLI that stops mid-turn is named with its cause. When Codex's or Cursor's
   stdout ends before the protocol finished, `JsonlProcess::exited_error` waits
@@ -253,6 +278,20 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   clipped to 400 characters because Codex answers an unknown method with its
   whole method list. Cursor's sign-in hint and an empty Codex or Cursor answer
   are tagged the same way, so none of them turns into "Try again."
+- Codex answers a method, field or value it does not know with -32600
+  "Invalid request: unknown variant …" or "missing field …". That means Zest
+  and the installed Codex are out of step, so the message leads with the
+  version from `initialize`'s `userAgent` (`cli_version`) and says that
+  updating the Codex CLI (or Zest) usually fixes it: "Codex 0.140.0 did not
+  understand `turn/start` as Zest sent it, …". Zest refuses no version up
+  front; no floor has been verified.
+- How a Cursor turn ends is decided by `turn_ending` in `cursor_acp.rs`:
+  - An answer that is only Cursor's lost-connection lines (`Error: ConnectError: [`, `Error: RetriableError:`, "Something went wrong communicating with the server") fails the turn with that text and is not saved as the reply.
+  - `refusal` and `max_tokens` go to the agent loop, with or without text.
+  - `max_turn_requests`, `cancelled` and any other stop end the turn with what Cursor wrote and a "stopped" row, instead of the loop asking for more on its own. With no text they fail with the same reason.
+- Sign-in comes from the CLI, not only from Zest's start-up look at its files:
+  - A fresh Codex app-server is asked `account/read` after `initialize`. `account: null` with `requiresOpenaiAuth: true` fails the turn before any thread starts: "Codex is not signed in. Run `codex login`, …" (`is_signed_out`). Only those two fields are read. An older Codex without the method goes on as before.
+  - Any Cursor request answered with ACP's -32000 or "Authentication required" gives "Cursor is not signed in. Run `cursor-agent login`, …", on `session/prompt` and `session/load` too.
 - Claude Code and Codex report token usage into `Completion.usage`; Cursor ACP
   carries none (`usage_available: false`). Claude Code rate-limit events become
   `Completion.limits`.

@@ -19,6 +19,7 @@
     "features:test": "node --test ./scripts/feature-map.test.mjs",
     "hooks:install": "node ./scripts/install-git-hooks.mjs",
     "acp:probe": "node ./scripts/acp-probe.mjs",
+    "cli:record": "node ./scripts/record-cli-traffic.mjs",
     "plugin:install": "node ./scripts/install-plugin.mjs",
     "release:version": "node ./scripts/check-release-version.mjs",
     "release:checksums": "node ./scripts/release-checksums.mjs"
