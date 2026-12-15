@@ -29,6 +29,9 @@ pub(super) struct ProjectPanels {
         Option<worktree_chat::ChatWorktreeStatus>,
     )>,
     creating: bool,
+    /// The worktree Workbench > Worktrees is asking to delete.
+    delete_confirm: Option<PathBuf>,
+    deleting: bool,
     linked: Vec<LinkedChat>,
     review: Option<Review>,
     status_filter: usize,
@@ -241,6 +244,7 @@ impl Workspace {
         for (i, (record, status)) in self.projects.worktrees.iter().enumerate() {
             let path = record.path.clone();
             let hide = path.clone();
+            let ask = path.clone();
             body = body.child(
                 div()
                     .flex()
@@ -263,10 +267,99 @@ impl Workspace {
                                 Err(e) => ws.toast(ToastKind::Error, e, cx),
                             }
                         }),
+                    ))
+                    .child(button(
+                        ("delete-worktree", i),
+                        "Delete worktree",
+                        cx.listener(move |ws, _, _, cx| {
+                            ws.projects.delete_confirm = Some(ask.clone());
+                            cx.notify();
+                        }),
                     )),
             );
+            if self.projects.delete_confirm.as_ref() == Some(&record.path) {
+                let target = record.path.clone();
+                body = body.child(
+                    crate::ui::card()
+                        .p_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(format!("Delete worktree {}?", record.branch)),
+                        )
+                        .child(crate::ui::hint(format!(
+                            "Deletes its folder and the chats saved in it. The branch {} and its commits stay in the project. Zest refuses while it has uncommitted changes.",
+                            record.branch
+                        )))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(crate::ui::button(
+                                    "delete-worktree-yes",
+                                    crate::ui::Variant::Destructive,
+                                    self.projects.deleting.then_some(crate::theme::Icon::LoaderCircle),
+                                    if self.projects.deleting { "Deleting…" } else { "Delete" },
+                                    cx.listener(move |ws, _, _, cx| ws.delete_worktree(target.clone(), cx)),
+                                ))
+                                .child(crate::ui::button(
+                                    "delete-worktree-no",
+                                    crate::ui::Variant::Outline,
+                                    None,
+                                    "Cancel",
+                                    cx.listener(|ws, _, _, cx| {
+                                        ws.projects.delete_confirm = None;
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                );
+            }
         }
         body
+    }
+
+    /// Deletes a worktree chat's checkout (and the chats saved in it), keeping its branch.
+    fn delete_worktree(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.projects.deleting {
+            return;
+        }
+        if path == self.project.path {
+            self.projects.delete_confirm = None;
+            self.toast(
+                ToastKind::Error,
+                "This window has the worktree open. Open another project first.",
+                cx,
+            );
+            return;
+        }
+        self.projects.deleting = true;
+        let dir = self.project.registry_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { worktree_registry::delete(&dir, &path) })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.projects.deleting = false;
+                ws.projects.delete_confirm = None;
+                match result {
+                    Ok(branch) => ws.toast(
+                        ToastKind::Success,
+                        format!("Deleted the worktree. Its branch {branch} is still in the project."),
+                        cx,
+                    ),
+                    Err(e) => ws.toast(ToastKind::Error, e, cx),
+                }
+                ws.load_worktrees(cx);
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(super) fn load_pull_requests(&mut self, cx: &mut Context<Self>) {

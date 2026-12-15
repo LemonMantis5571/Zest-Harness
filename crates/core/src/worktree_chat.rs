@@ -186,6 +186,51 @@ pub fn create_chat_worktree(source: &Path, storage: &Path) -> Result<ChatWorktre
     })
 }
 
+/// Delete a chat worktree's checkout with `git worktree remove`, run in `source`. Its branch
+/// stays, with every commit on it. Refused while the checkout has changes Git would lose; Zest's
+/// own `.zest/` folder (the chats saved in the worktree) does not count and goes with it.
+pub fn remove_chat_worktree(source: &Path, worktree: &Path) -> Result<(), String> {
+    let porcelain = query(
+        worktree,
+        &["status", "--porcelain", "--untracked-files=normal"],
+    )
+    .ok_or_else(|| "Git could not read this worktree, so it was left as it is.".to_string())?;
+    let changes = porcelain
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !is_zest_entry(line))
+        .count();
+    if changes > 0 {
+        return Err(format!(
+            "It has {changes} uncommitted {}. Commit or discard {} first.",
+            if changes == 1 { "change" } else { "changes" },
+            if changes == 1 { "it" } else { "them" },
+        ));
+    }
+    // `--force` lets the untracked `.zest/` go; nothing else is left to lose, as checked above.
+    let output = Command::new("git")
+        .hide_console_window()
+        .args(["worktree", "remove", "--force", "--"])
+        .arg(worktree)
+        .current_dir(source)
+        .output()
+        .map_err(|error| format!("could not start Git: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Could not delete the worktree: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// A `git status --porcelain` line for Zest's own `.zest` folder or a file in it.
+fn is_zest_entry(line: &str) -> bool {
+    line.trim_start()
+        .split_once(' ')
+        .map(|(_, path)| path.trim().trim_matches('"'))
+        .is_some_and(|path| path == ".zest" || path.starts_with(".zest/"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,5 +441,70 @@ mod tests {
             chat_worktree_status(&chat.path, &source, Some(&chat.base_commit)),
             None
         );
+    }
+
+    fn committed_source(temp: &Path) -> PathBuf {
+        let source = temp.join("source");
+        std::fs::create_dir(&source).unwrap();
+        run(&source, &["init", "-q"]);
+        std::fs::write(source.join("shared.txt"), "base\n").unwrap();
+        run(&source, &["add", "shared.txt"]);
+        run(
+            &source,
+            &[
+                "-c",
+                "user.name=Zest Test",
+                "-c",
+                "user.email=zest@example.invalid",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        );
+        source
+    }
+
+    #[test]
+    fn removing_a_chat_worktree_deletes_its_checkout_and_chats_but_keeps_the_branch() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = committed_source(temp.path());
+        let chat = create_chat_worktree(&source, &temp.path().join("worktrees")).unwrap();
+        std::fs::create_dir_all(chat.path.join(".zest/threads")).unwrap();
+        std::fs::write(chat.path.join(".zest/threads/chat.json"), "{}").unwrap();
+
+        remove_chat_worktree(&source, &chat.path).unwrap();
+
+        assert!(!chat.path.exists());
+        assert_eq!(
+            git(&source, &["branch", "--list", &chat.branch]).unwrap(),
+            chat.branch
+        );
+    }
+
+    #[test]
+    fn a_chat_worktree_with_uncommitted_changes_is_not_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = committed_source(temp.path());
+        let chat = create_chat_worktree(&source, &temp.path().join("worktrees")).unwrap();
+        std::fs::write(chat.path.join("shared.txt"), "edited\n").unwrap();
+        std::fs::write(chat.path.join("new.txt"), "new\n").unwrap();
+
+        let error = remove_chat_worktree(&source, &chat.path).unwrap_err();
+
+        assert!(error.contains("2 uncommitted changes"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(chat.path.join("shared.txt")).unwrap(),
+            "edited\n"
+        );
+    }
+
+    #[test]
+    fn zest_entries_in_git_status_are_recognised() {
+        assert!(is_zest_entry("?? .zest/"));
+        assert!(is_zest_entry("?? .zest/threads/a.json"));
+        assert!(is_zest_entry("?? \".zest/a b.json\""));
+        assert!(!is_zest_entry(" M src/.zest.rs"));
+        assert!(!is_zest_entry("?? .zesty/"));
+        assert!(!is_zest_entry(" M shared.txt"));
     }
 }
