@@ -5,6 +5,11 @@ a replacement for the commit history.
 
 ## Unreleased
 
+### Fixed
+
+- Customize > Models no longer shows **Sign in** for ChatGPT, the Codex CLI or
+  Claude Code when you are already signed in.
+
 ### Added
 
 - Workbench > Worktrees can delete a worktree chat. It asks first, refuses
