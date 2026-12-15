@@ -193,6 +193,8 @@ pub struct Workspace {
     workspace_check: Option<String>,
     /// Auto-detected and `.zest/actions.toml` check/run actions for this project.
     project_actions: Vec<zest_core::jobs::ProjectAction>,
+    /// The project action Workbench > Activity is asking to remove.
+    remove_action_confirm: Option<String>,
     /// Selected job id in `Workbench > Jobs` for live output inspection.
     selected_job: Option<String>,
     changes: ChangesState,
@@ -356,6 +358,7 @@ impl Workspace {
             advisor_draft: advisor::AdvisorDraft::default(),
             workspace_check: None,
             project_actions,
+            remove_action_confirm: None,
             selected_job: None,
             changes: ChangesState {
                 snapshot: None,
@@ -2746,6 +2749,25 @@ impl Workspace {
             ));
         }
         page.into_any_element()
+    }
+
+    /// Removes a project action from the list: deletes it from `.zest/actions.toml`, or hides a
+    /// detected one there.
+    pub(super) fn remove_project_action(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.remove_action_confirm = None;
+        match zest_core::jobs::remove_project_action(&self.project.path, name) {
+            Ok(zest_core::jobs::RemovedAction::Deleted) => {
+                self.toast(ToastKind::Success, format!("Removed {name} from .zest/actions.toml."), cx)
+            }
+            Ok(zest_core::jobs::RemovedAction::Hidden) => self.toast(
+                ToastKind::Success,
+                format!("Hid {name}. Take it out of hidden in .zest/actions.toml to bring it back."),
+                cx,
+            ),
+            Err(e) => self.toast(ToastKind::Error, e, cx),
+        }
+        self.project_actions = zest_core::jobs::discover_project_actions(&self.project.path);
+        cx.notify();
     }
 
     /// Starts a project check/run action as a tracked background job and switches to Jobs.
