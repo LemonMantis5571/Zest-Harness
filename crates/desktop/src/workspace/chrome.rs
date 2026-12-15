@@ -386,7 +386,7 @@ impl Workspace {
                 .items_center()
                 .gap(px(2.))
                 .py(px(6.))
-                .bg(rgb(theme::sidebar()))
+                .bg(self.surfaces().sidebar)
                 .border_r_1()
                 .border_color(rgb(theme::sidebar_line()))
                 .child(ui::icon_button("expand-sidebar", Icon::PanelLeft, "Show sidebar", cx.listener(|ws, _, _, cx| {
@@ -718,7 +718,7 @@ impl Workspace {
             .flex_none()
             .flex()
             .flex_col()
-            .bg(rgb(theme::sidebar()))
+            .bg(self.surfaces().sidebar)
             .border_r_1()
             .border_color(rgb(theme::sidebar_line()))
             .child(top)
@@ -849,7 +849,7 @@ impl Workspace {
             .flex()
             .items_center()
             .gap_2()
-            .bg(rgb(theme::header()))
+            .bg(self.surfaces().header)
             .border_b_1()
             .border_color(rgb(crate::theme::canvas_line()))
             .child(
@@ -965,7 +965,7 @@ impl Workspace {
             .min_h_0()
             .flex()
             .justify_center()
-            .bg(rgb(theme::canvas()))
+            .bg(self.surfaces().canvas)
             .child(
                 div()
                     .w_full()
@@ -1511,8 +1511,8 @@ impl Workspace {
     }
 }
 
-/// The chat area as a rounded, bordered canvas inset below the header.
-pub(super) fn canvas_frame(content: AnyElement) -> Div {
+/// The chat area as a rounded, bordered canvas inset below the header, filled with `fill`.
+pub(super) fn canvas_frame(content: AnyElement, fill: Hsla) -> Div {
     div()
         .flex_1()
         .min_h_0()
@@ -1524,7 +1524,7 @@ pub(super) fn canvas_frame(content: AnyElement) -> Div {
         .rounded(px(12.))
         .border_1()
         .border_color(alpha(theme::foreground(), 0.14))
-        .bg(rgb(theme::canvas()))
+        .bg(fill)
         .overflow_hidden()
         .child(content)
 }

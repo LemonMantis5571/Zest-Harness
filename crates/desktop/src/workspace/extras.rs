@@ -74,12 +74,26 @@ fn image_from_url(url: &str) -> Option<Arc<Image>> {
 }
 
 impl Extras {
-    fn set_wallpaper(&mut self, mut wallpaper: Option<plugins::WallpaperView>) {
+    /// Returns whether the window started or stopped showing a wallpaper.
+    fn set_wallpaper(&mut self, mut wallpaper: Option<plugins::WallpaperView>) -> bool {
+        let had = self.image.is_some();
         self.image = wallpaper
             .as_mut()
             .and_then(|w| w.image_data_url.take())
             .and_then(|url| image_from_url(&url));
         self.wallpaper = wallpaper;
+        let changed = had != self.image.is_some();
+        if changed {
+            crate::theme::wallpaper_shown(!had);
+        }
+        changed
+    }
+
+    /// How the window sits over its wallpaper, or `None` without one.
+    pub(super) fn backdrop(&self) -> Option<crate::theme::Backdrop> {
+        self.image.as_ref()?;
+        let look = self.wallpaper.as_ref().map_or("none", |w| w.filter.as_str());
+        Some(crate::theme::Backdrop::for_look(look))
     }
 
     pub(super) fn track_label(&self) -> Option<String> {
@@ -89,9 +103,22 @@ impl Extras {
     }
 }
 
+impl Drop for Extras {
+    fn drop(&mut self) {
+        if self.image.is_some() {
+            crate::theme::wallpaper_shown(false);
+        }
+    }
+}
+
 impl Workspace {
     pub(super) fn load_extras(&mut self, cx: &mut Context<Self>) {
         self.apply_extra(Action::Refresh, cx);
+    }
+
+    /// Fills for the sidebar, header and canvas: see-through while a wallpaper shows.
+    pub(super) fn surfaces(&self) -> crate::theme::Surfaces {
+        crate::theme::Surfaces::new(crate::theme::palette(), self.extras.backdrop())
     }
 
     fn apply_extra(&mut self, action: Action, cx: &mut Context<Self>) {
@@ -107,15 +134,25 @@ impl Workspace {
                 .await;
             let _ = this.update(cx, |ws, cx| {
                 ws.extras.busy = false;
-                match result {
+                let wallpaper_changed = match result {
                     Ok(Update::List(rows, media, wallpaper)) => {
                         ws.extras.rows = rows;
                         ws.extras.media = media;
-                        ws.extras.set_wallpaper(wallpaper);
+                        ws.extras.set_wallpaper(wallpaper)
                     }
-                    Ok(Update::Media(media)) => ws.extras.media = Some(media),
+                    Ok(Update::Media(media)) => {
+                        ws.extras.media = Some(media);
+                        false
+                    }
                     Ok(Update::Wallpaper(wallpaper)) => ws.extras.set_wallpaper(Some(wallpaper)),
-                    Err(error) => ws.toast(ToastKind::Error, error, cx),
+                    Err(error) => {
+                        ws.toast(ToastKind::Error, error, cx);
+                        false
+                    }
+                };
+                // Muted text and lines are lifted app-wide, so every window repaints.
+                if wallpaper_changed {
+                    cx.refresh_windows();
                 }
                 if ws.extras.media.is_some() {
                     ws.poll_music(cx);
@@ -454,12 +491,39 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::image_from_url;
+    use super::{Extras, image_from_url};
+    use crate::plugins::WallpaperView;
+    use crate::theme::Backdrop;
+
     #[test]
     fn wallpaper_accepts_only_the_host_image_formats() {
         assert!(image_from_url("data:image/png;base64,AA==").is_some());
         assert!(image_from_url("data:image/jpeg;base64,AA==").is_some());
         assert!(image_from_url("data:image/png;base64,%").is_none());
         assert!(image_from_url("data:text/html;base64,AA==").is_none());
+    }
+
+    #[test]
+    fn a_wallpaper_makes_the_window_see_through_until_it_is_cleared() {
+        let view = |image: Option<&str>| WallpaperView {
+            status: if image.is_some() { "ready" } else { "empty" }.into(),
+            source_name: None,
+            filter: "frosted".into(),
+            image_data_url: image.map(Into::into),
+            detail: String::new(),
+            observed_at: 0,
+        };
+        let mut extras = Extras::default();
+        assert_eq!(extras.backdrop(), None, "no wallpaper keeps every surface opaque");
+
+        assert!(extras.set_wallpaper(Some(view(Some("data:image/png;base64,AA==")))));
+        assert_eq!(extras.backdrop(), Some(Backdrop::for_look("frosted")));
+        assert!(!extras.set_wallpaper(Some(view(Some("data:image/png;base64,AA==")))));
+
+        assert!(extras.set_wallpaper(Some(view(None))), "Clear takes the wallpaper away");
+        assert_eq!(extras.backdrop(), None);
+        assert!(extras.set_wallpaper(Some(view(Some("data:image/png;base64,AA==")))));
+        assert!(extras.set_wallpaper(None), "turning the add-on off takes it away too");
+        assert_eq!(extras.backdrop(), None);
     }
 }
