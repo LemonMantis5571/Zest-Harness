@@ -149,6 +149,23 @@ pub fn set_visibility(config_dir: &Path, root: &Path, visible: bool) -> Result<(
     Ok(())
 }
 
+/// Delete a Zest worktree chat: its checkout, with the chats saved in it, and its record. Its
+/// branch stays in the source repository. Refused while the checkout has uncommitted changes.
+/// Returns the branch name.
+pub fn delete(config_dir: &Path, root: &Path) -> Result<String, String> {
+    let record = load_worktree_chat_records_from(config_dir)
+        .into_iter()
+        .find(|record| record.path == root)
+        .ok_or_else(|| format!("Zest has no worktree chat at {}", display_path(root)))?;
+    crate::worktree_chat::remove_chat_worktree(&record.source_root, &record.path)?;
+    match std::fs::remove_file(worktree_record_path(config_dir, &record.path)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("cannot update worktree chat registry: {error}")),
+    }
+    Ok(record.branch)
+}
+
 pub fn config_root(config_dir: &Path, root: &Path) -> Result<PathBuf, String> {
     let storage = worktree_storage_root(config_dir);
     if !root.starts_with(&storage) {
@@ -177,4 +194,50 @@ pub fn create(config_dir: &Path, source: &Path) -> Result<WorktreeChatRecord, St
         )
     })?;
     Ok(record)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(root: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn deleting_a_worktree_chat_drops_its_checkout_and_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("config");
+        let source = temp.path().join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        git(&source, &["init", "-q"]);
+        std::fs::write(source.join("a.txt"), "a\n").unwrap();
+        git(&source, &["add", "a.txt"]);
+        git(
+            &source,
+            &[
+                "-c",
+                "user.name=Zest Test",
+                "-c",
+                "user.email=zest@example.invalid",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        );
+        let record = create(&config, &source).unwrap();
+        assert_eq!(load_worktree_chat_records_from(&config).len(), 1);
+
+        assert_eq!(delete(&config, &record.path), Ok(record.branch.clone()));
+
+        assert!(!record.path.exists());
+        assert!(load_worktree_chat_records_from(&config).is_empty());
+        assert!(!worktree_record_path(&config, &record.path).exists());
+        assert!(delete(&config, &record.path).is_err());
+    }
 }
