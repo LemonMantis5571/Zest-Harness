@@ -5,6 +5,8 @@ a replacement for the commit history.
 
 ## Unreleased
 
+## 0.5.0 stable - 2026-12-15
+
 ### Changed
 
 - Fewer extra rounds per turn. The system prompt no longer orders the model to
@@ -26,9 +28,37 @@ a replacement for the commit history.
   GPT-6.2 Sol and GPT-6.1 Terra.
 - The starter config's DeepSeek example lists `deepseek-flash` and
   `deepseek-v4-pro`, the two ids DeepSeek's API currently names.
+- Starting a CLI on Windows reads your `PATH` through the registry API
+  instead of running `reg.exe` twice, which took about 35 ms per launch.
 
 ### Fixed
 
+- Stop on a Codex or Claude Code turn asks the CLI to interrupt the turn
+  instead of killing it, and the chat keeps the CLI's session, so the next
+  message resumes it rather than replaying the transcript into a new one.
+- A Codex turn finishes only on its own `turn/completed`. A Codex subagent
+  that finished no longer ended the parent turn early or put its words into
+  the answer.
+- Every question in a Codex request is asked, each on its own card. Questions
+  marked secret are not asked in the chat.
+- Zest answers every request a CLI sends in the shape that CLI expects, so a
+  CLI no longer waits on a request Zest does not handle.
+- A Claude Code chat whose saved session is gone (deleted, expired, or made on
+  another machine) starts a new session with the transcript instead of
+  failing every turn.
+- A line on a CLI's output that is not JSON, such as a wrapper's warning or an
+  npm notice, no longer ends a Codex turn, and a line read in part before a
+  timeout or Stop is kept.
+- Claude Code turns end after a period of silence, not on a fixed 15-minute
+  clock, and a CLI that does not finish starting within a minute says so.
+- When a CLI refuses a request, exits, or ends a turn with an error, the chat
+  shows the CLI's reason. A Codex CLI too old for a request is named with its
+  version.
+- Codex sign-in is read from the CLI (`account/read`) when it starts, so a
+  signed-out Codex fails the turn with "run `codex login`" before a thread
+  starts.
+- Model discovery stops the whole Codex process tree when it ends, so no
+  app-server is left running after a timeout.
 - DeepSeek V4 Pro is no longer treated as taking images.
 
 ### Added
