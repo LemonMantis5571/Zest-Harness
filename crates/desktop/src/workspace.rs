@@ -12,6 +12,7 @@ mod chrome;
 mod profile;
 mod recent;
 mod extras;
+mod wallpaper;
 mod projects;
 mod toasts;
 mod palette;
@@ -25,6 +26,7 @@ mod advisor;
 mod activity;
 mod review;
 mod dock;
+mod browser_bar;
 use toasts::ToastKind;
 #[path = "workspace_test.rs"]
 mod workspace_test;
@@ -56,6 +58,7 @@ enum Panel {
     Commands,
     Mcp,
     Activity,
+    Browser,
     Outline,
     Files,
     Changes,
@@ -156,6 +159,7 @@ pub struct Workspace {
     board: board::Board,
     projects: projects::ProjectPanels,
     extras: extras::Extras,
+    wallpaper: wallpaper::Background,
     chats: HashMap<String, Entity<Root>>,
     draft_ids: Vec<String>,
     active: String,
@@ -208,6 +212,8 @@ pub struct Workspace {
     entries: Vec<workspace_files::WorkspaceFileView>,
     preview: Option<workspace_files::WorkspaceFileContent>,
     preview_line: Option<usize>,
+    /// The Browser panel's address field.
+    address: browser_bar::AddressBar,
     /// Places visited, for the sidebar's back and forward arrows.
     nav: Vec<(Panel, String)>,
     nav_index: usize,
@@ -331,10 +337,12 @@ impl Workspace {
         let branch = zest_core::worktree_chat::chat_git_baseline(&project.path).and_then(|(_, b)| b);
         let project_actions = zest_core::jobs::discover_project_actions(&project.path);
         let model_picker = model_picker::Picker::new(window, cx);
+        let address = browser_bar::AddressBar::new(window, cx);
         let mut ws = Self {
             board,
             projects: projects::ProjectPanels::default(),
             extras: extras::Extras::default(),
+            wallpaper: wallpaper::Background::default(),
             project,
             chats: HashMap::new(),
             draft_ids: vec![],
@@ -383,6 +391,7 @@ impl Workspace {
             entries: vec![],
             preview: None,
             preview_line: None,
+            address,
             hits: vec![],
             search_term: String::new(),
             search_task: None,
@@ -413,6 +422,8 @@ impl Workspace {
         }
         (ws.profile.name, ws.profile.avatar) = profile::load_user();
         ws.load_extras(cx);
+        ws.watch_pages(cx);
+        ws.load_wallpaper(cx);
         ws
     }
 
@@ -627,6 +638,21 @@ impl Workspace {
             if matches!(ws.popover, Some(ComposerPopover::Model(_))) {
                 ws.open_model_picker(w, cx);
             }
+        })
+        .detach();
+        let owner = id.clone();
+        cx.subscribe(&view, move |ws, _, _: &native_view::ShowBrowser, cx| {
+            if ws.active == owner && browser_pane::EMBEDS && !ws.shows(Panel::Browser) {
+                ws.reveal_tool(Panel::Browser);
+                cx.notify();
+            }
+        })
+        .detach();
+        let owner = id.clone();
+        cx.subscribe(&view, move |ws, _, event: &native_view::OpenLink, cx| {
+            ws.select_chat(&owner);
+            ws.popover = None;
+            ws.open_in_browser(event.0.clone(), cx);
         })
         .detach();
         let owner = id.clone();
@@ -1187,7 +1213,99 @@ impl Workspace {
     }
 
     /// `panel`'s content: the page body, or the Workbench panel's beside the chat.
+    /// Whether the active chat's browser may show: its panel is on screen and
+    /// nothing floats over it. The browser is a native window drawn above
+    /// everything Zest draws, so a popover or the palette would sit under it.
+    fn browser_on_screen(&self) -> bool {
+        self.shows(Panel::Browser) && self.popover.is_none() && self.palette.is_none()
+    }
+
+    /// Hides every chat's browser except the one the panel shows this frame.
+    fn hide_other_browsers(&self, cx: &App) {
+        let shown = self.browser_on_screen();
+        for (id, view) in &self.chats {
+            if shown && *id == self.active {
+                continue;
+            }
+            if let Some(chat) = view.read(cx).native.as_ref() {
+                chat.browser().place(None);
+            }
+        }
+    }
+
+    /// The Browser panel: the chat's browser window, placed over this area.
+    fn browser_body(&self, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        let modifier = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+        let chat_browser = self.chat(cx).browser();
+        let note = match chat_browser.error() {
+            Some(error) => format!("The Zest Browser could not start: {error}"),
+            None if !browser_pane::EMBEDS => {
+                "On this system the Zest Browser opens in its own window.".to_owned()
+            }
+            None => format!(
+                "Type an address above, or click a link in the chat.                  {modifier}+click a link in the chat to open it in your own browser."
+            ),
+        };
+        let browser = self.browser_on_screen().then_some(chat_browser);
+        div()
+            .id(id)
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(self.browser_bar(cx))
+            .child(
+                div()
+                    .id("browser-page")
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(
+                        div()
+                            .p_3()
+                            .text_size(px(13.))
+                            .text_color(rgb(theme::muted_foreground()))
+                            .child(note),
+                    )
+            .when_some(browser.filter(|_| browser_pane::EMBEDS), |d, browser| {
+                d.child(
+                    canvas(
+                        move |bounds, window, _| {
+                            let place = browser_pane::host_of(window).and_then(|host| {
+                                browser_pane::Place::new(
+                                    host,
+                                    (f32::from(bounds.origin.x), f32::from(bounds.origin.y)),
+                                    (f32::from(bounds.size.width), f32::from(bounds.size.height)),
+                                    window.scale_factor(),
+                                )
+                            });
+                            browser.place(place);
+                        },
+                        |_, _, window, _| {
+                            // A click anywhere on Zest's own controls takes the
+                            // keyboard back from the page.
+                            window.on_mouse_event(|_: &MouseDownEvent, phase, window, cx| {
+                                if phase == DispatchPhase::Capture
+                                    && let Some(host) = browser_pane::host_of(window)
+                                {
+                                    cx.spawn(async move |_| browser_pane::take_keyboard(host)).detach();
+                                }
+                            });
+                        },
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                )
+            }))
+            .into_any_element()
+    }
+
     fn panel_body_for(&self, panel: Panel, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        if panel == Panel::Browser {
+            return self.browser_body(id, cx);
+        }
         let chat = self.chat(cx);
         let mut body = div()
             .id(id)
@@ -3928,6 +4046,8 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.track_navigation();
+        self.hide_other_browsers(cx);
+        self.sync_address(window, cx);
         let main = if self.panel == Panel::Chat {
             let chat = chrome::canvas_frame(self.panes(cx), self.surfaces().canvas);
             match self.dock {
@@ -3944,7 +4064,7 @@ impl Render for Workspace {
             self.page_frame(self.panel_body(cx), cx)
         };
         let toasts = self.toast_stack(cx);
-        let backdrop = self.extras.backdrop();
+        let backdrop = self.wallpaper.backdrop();
         div()
             .id("workspace")
             .key_context("Workspace")
@@ -3982,7 +4102,7 @@ impl Render for Workspace {
                     .flex_1()
                     .min_w_0()
                     .relative()
-                    .when_some(self.extras.image.clone().zip(backdrop), |d, (image, backdrop)| {
+                    .when_some(self.wallpaper.image.clone().zip(backdrop), |d, (image, backdrop)| {
                         d.child(img(image).absolute().inset_0().size_full().object_fit(ObjectFit::Cover)).child(
                             div()
                                 .absolute()

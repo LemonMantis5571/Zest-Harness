@@ -20,6 +20,7 @@ pub(super) const CUSTOMIZE: &[(Panel, &str, Icon)] = &[
 /// Project tools, shown as tabs under Workbench.
 pub(super) const WORKBENCH: &[(Panel, &str, Icon)] = &[
     (Panel::Activity, "Activity", Icon::Activity),
+    (Panel::Browser, "Browser", Icon::Globe),
     (Panel::Outline, "Outline", Icon::Layers),
     (Panel::Changes, "Changes", Icon::FileDiff),
     (Panel::Files, "Files", Icon::Files),
@@ -1477,6 +1478,13 @@ impl Workspace {
                     .gap_3()
                     .child(font_header)
                     .child(faces),
+            )
+            .child(
+                div()
+                    .border_t_1()
+                    .border_color(alpha(theme::border(), 0.6))
+                    .pt_5()
+                    .child(self.wallpaper_section(cx)),
             )
             .into_any_element()
     }

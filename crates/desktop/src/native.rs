@@ -168,6 +168,11 @@ pub fn provider_failure(err: HarnessError) -> HarnessError {
 }
 
 impl Chat {
+    /// This chat's browser, which the Workbench's Browser panel shows.
+    pub fn browser(&self) -> Arc<crate::web_content::Browser> {
+        self.browser.clone()
+    }
+
     pub fn new(project: Project, thread: Thread) -> Self {
         let provider = thread
             .provider_id
@@ -416,6 +421,7 @@ impl Chat {
             let mut tools = ToolRegistry::new();
             register_write_tools(&mut tools, &self.project.path).map_err(error)?;
             register_question_tool(&mut tools);
+            tools.register(Arc::new(zest_core::tools::browser::BrowserTool::new(self.browser.clone())));
             (
                 Agent::new(Arc::new(Demo), tools)
                     .with_approver(host.clone())
@@ -1246,6 +1252,12 @@ impl Provider for Demo {
                 "write_file",
                 serde_json::json!({"path":"demo.txt","content":"Approved in GPUI"}),
             )),
+            // Opens a real page in the chat's browser, so the Browser panel has
+            // something to show. Needs the network, unlike the other triggers.
+            Some("Demo: browse") => Some((
+                "browser",
+                serde_json::json!({"action": "open", "url": "https://example.com"}),
+            )),
             Some("Demo: question") => Some((
                 "ask_user",
                 serde_json::json!({"question":"Which file?","choices":["First","Second"]}),
@@ -1269,10 +1281,14 @@ impl Provider for Demo {
                 provider_session: None,
             });
         }
-        let answer = format!(
-            "Offline reply. This conversation has {} wire messages.",
-            req.messages.len()
-        );
+        // Links to click: a plain click opens the Zest Browser, Ctrl+click your own.
+        let answer = if prompt == Some("Demo: link") {
+            "Two pages to try: [example.com](https://example.com) and \
+             [the IANA page](https://www.iana.org/help/example-domains)."
+                .to_owned()
+        } else {
+            format!("Offline reply. This conversation has {} wire messages.", req.messages.len())
+        };
         f(StreamEvent::Thinking("Checking conversation history."));
         for word in answer.split_inclusive(' ') {
             f(StreamEvent::Text(word));

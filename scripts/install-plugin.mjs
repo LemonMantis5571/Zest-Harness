@@ -13,12 +13,6 @@ const PLUGINS = {
     source: "crates/plugins/now-playing",
     windowsOnly: true,
   },
-  wallpaper: {
-    package: "zest-wallpaper-plugin",
-    bin: "zest-wallpaper",
-    source: "crates/plugins/wallpaper",
-    windowsOnly: false,
-  },
 };
 
 function usage() {
@@ -30,7 +24,6 @@ Usage:
 
 Add-ons:
   now-playing   Music controls (Windows)
-  wallpaper     App background image
 
 Needs Cargo on PATH. After install, open Customize > Extras, press Refresh,
 then Turn on.

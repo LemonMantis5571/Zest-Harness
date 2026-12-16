@@ -3695,14 +3695,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "zest-wallpaper-plugin"
+name = "zest-wallpaper"
 version = "0.6.0"
 dependencies = [
  "image",
  "serde",
  "serde_json",
  "tempfile",
- "zest-plugin-api",
 ]
 
 [[package]]

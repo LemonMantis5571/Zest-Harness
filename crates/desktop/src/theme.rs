@@ -275,7 +275,7 @@ pub const WARNING: u32 = 0xedb200;
 /// Text on primary buttons.
 pub const ON_PRIMARY: u32 = 0xffffff;
 
-pub const SIDEBAR_WIDTH: f32 = 260.;
+pub const SIDEBAR_WIDTH: f32 = 224.;
 pub const CHAT_MAX: f32 = 720.;
 
 pub const MONO: &str = "Consolas";
@@ -737,7 +737,7 @@ mod tests {
         for palette in &THEMES {
             // The photo at its worst for reading: white under a dark theme, black under a light one.
             let photo = if palette.dark { 0xffffff } else { 0x000000 };
-            for look in zest_plugin_api::WALLPAPER_FILTERS {
+            for look in zest_wallpaper::LOOKS {
                 let backdrop = Backdrop::for_look(look);
                 let scrimmed = mix(palette.background, photo, backdrop.scrim);
                 let fills = Surfaces::new(palette, Some(backdrop));
