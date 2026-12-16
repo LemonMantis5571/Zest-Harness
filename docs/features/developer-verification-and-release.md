@@ -22,9 +22,11 @@ paths:
 tests:
   - scripts/check-output-artifacts.test.mjs
   - scripts/feature-map.test.mjs
+  - scripts/installer-shortcuts.test.mjs
 verify:
   - npm run output-policy:test
   - npm run features:test
+  - node --test scripts/installer-shortcuts.test.mjs
   - npm run features:check
   - npm run verify
 ---
@@ -51,6 +53,7 @@ verify:
 ## Release
 - Tags `v*` drive `.github/workflows/release.yml` (see `docs/RELEASING.md`). `check-release-version.mjs <tag>` requires that the tag and the root `Cargo.toml` `version` match semver; `crates/desktop/build.rs` stamps that same version into the app and installers. Plain SemVer tags create stable GitHub Releases; tags with a prerelease suffix add `--prerelease`. The workflow publishes only after platform verification and all package jobs pass. Its desktop package jobs test and package the native GPUI app with `npm run gpui:package -- --out release-bundle`; on Windows, `install-installer-tools.ps1` first installs any missing WiX Toolset 3 or NSIS with Chocolatey and puts WiX on the job `PATH`.
 - `release-checksums.mjs --root <dir> --out <file>` writes `sha256  name` lines for `.msi .exe .deb .rpm .appimage .dmg` and a bare `zest` binary. It fails when nothing is found or two artifacts share a basename. `release-checksums.ps1` wraps it for `target/gpui/bundle`, where `npm run gpui:package` writes by default.
+- Both Windows installers tag their shortcuts with `System.AppUserModel.ID = dev.zest.app`, the ID the app's windows set (`set_app_identity` in `workspace.rs`). The MSI uses `ShortcutProperty`; NSIS uses `SetZestAppId` from `packaging/gpui/windows/app-id.nsh`, built on NSIS's own `Win\COM.nsh`. Windows groups the running app with a shortcut, and with taskbar pins made from it, only when the IDs match. The MSI's shortcuts are plain, not advertised, so their icon comes from `Program Files\Zest\zest-desktop.exe`, a path every release keeps. They sit in a `Shortcuts` component whose key path is an HKCU value, which ICE43 requires.
 - The installers are not code-signed yet. The former Tauri signing script was removed with the Tauri app.
 - `make-installer-art.ps1` regenerates the 24-bit WiX/NSIS BMPs in `crates/desktop/installer/` from `icons/zest-icon-512.png`.
 
@@ -60,6 +63,7 @@ verify:
 - `npm run features:check`; look things up with `npm run features -- where <path>`.
 
 ## Pitfalls
+- Through v0.6.0 the MSI made advertised shortcuts with `Icon="ZestIcon.exe"`. Windows Installer keeps that icon in `C:\Windows\Installer\{ProductCode}\`, and every release has a new product code, so the upgrade deletes the folder. A taskbar pin made from such a shortcut then shows a blank page, and Zest's windows group under it because they share its ID. Unpinning it and pinning the running app again repairs a machine that has one. Change the ID in the app and in both installers together.
 - Local `verify` runs only `--lib` Rust tests; integration tests under `crates/*/tests/` run only in the release gate (`--all-targets`).
 - The release gate does not build the desktop crate. A change to `zest-core` that breaks the desktop shows up in `gpui-windows.yml` (or in local `npm run verify`), not in the verify workflows.
 - In `release-verify.sh`, every step goes through `step`, which captures the exit code with `set +e`; an `if cmd; then` wrapper once let a failing `cargo test` pass.
