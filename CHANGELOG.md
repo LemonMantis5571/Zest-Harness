@@ -7,6 +7,14 @@ a replacement for the commit history.
 
 ### Fixed
 
+- Codex CLI replies come sooner. Every message took about 7 s, and a chat's
+  first one about 10; now a short reply takes about 3–4 s for a chat's first
+  message and 2–3 s after that. Zest started Codex again for every message and
+  reopened the chat's thread. It now keeps Codex running while the project is
+  open, and starts it and opens the chat's thread when you open the chat.
+- The model picker and the model chip say whether a model runs through the
+  Codex CLI or your ChatGPT account. Both list the same GPT models, and the
+  rows looked the same once their heading scrolled away.
 - The project a window has open can be removed from Zest too. Its row in the
   sidebar has the same **Remove from Zest** button as the other projects; the
   window then opens your next recent project, or the start screen.
@@ -16,9 +24,9 @@ a replacement for the commit history.
 - Customize > Models no longer shows **Sign in** for ChatGPT, the Codex CLI or
   Claude Code when you are already signed in.
 - The wallpaper add-on is visible again in the desktop app. With a wallpaper
-  set, the sidebar, chat header and chat canvas are see-through over the
-  image, with a scrim weighted per look, and muted text and borders are lifted
-  so they stay readable in light and dark themes. Before, the image showed
+  set, the chat header and chat canvas are see-through over the image, with a
+  scrim weighted per look, and their muted text and borders are lifted so they
+  stay readable in light and dark themes. The sidebar stays as it is. Before, the image showed
   only in the header strip and the thin margins. With no wallpaper, nothing
   changes.
 
