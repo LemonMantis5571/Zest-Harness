@@ -1463,14 +1463,19 @@ pub(super) fn launch_picker(cx: &mut App) -> Result<(), String> {
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            focus: !NO_FOCUS.load(std::sync::atomic::Ordering::Relaxed),
+            focus: !no_focus(),
             titlebar: Some(TitlebarOptions {
                 title: Some("Zest".into()),
                 ..Default::default()
             }),
             ..Default::default()
         },
-        |_, cx| cx.new(Launcher::new),
+        |w, cx| {
+            if no_focus() {
+                super::no_focus::keep_in_background(w);
+            }
+            cx.new(Launcher::new)
+        },
     )
     .map_err(|e| e.to_string())?;
     Ok(())

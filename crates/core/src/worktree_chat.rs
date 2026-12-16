@@ -34,6 +34,7 @@ pub struct ChatWorktreeStatus {
 
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
+        .hide_console_window()
         .args(args)
         .current_dir(root)
         .output()

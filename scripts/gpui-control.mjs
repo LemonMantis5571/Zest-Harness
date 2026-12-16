@@ -33,7 +33,10 @@ const USAGE = `Usage: node scripts/gpui-control.mjs <command>
   send TEXT [--timeout S]     type and send, then wait for the reply or a card
   wait-settle [--timeout S]   wait until no turn is running
   screenshot FILE             capture the window
-  errors [--clear]            panics and errors from the app's output since start (or last --clear)`;
+  errors [--clear]            panics and errors from the app's output since start (or last --clear)
+
+Replies from commands that reach the window include "foreground": kept is true when the window
+in front never changed, and the command fails when Zest took the foreground.`;
 
 function reply(value, code = 0) {
   console.log(JSON.stringify(value, null, 2));
@@ -82,21 +85,55 @@ function flag(args, name) {
   return true;
 }
 
-function drive(state, command, extra = {}) {
+function requireWindows() {
   if (process.platform !== "win32") {
     fail("gpui-control drives the app through Windows UI Automation. On Linux, use the GPUI tests: npm run gpui:test and cargo test --manifest-path crates/desktop/Cargo.toml.");
   }
-  const params = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", driver, "-Command", command, "-AppPid", String(state.pid)];
+}
+
+function driverParams(command, pid, extra = {}) {
+  const params = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", driver, "-Command", command, "-AppPid", String(pid)];
   for (const [key, value] of Object.entries(extra)) if (value !== undefined) params.push(`-${key}`, String(value));
-  const result = spawnSync("powershell.exe", params, { encoding: "utf8", windowsHide: true });
-  const text = (result.stdout || "").trim().split(/\r?\n/).filter(Boolean).pop() ?? "";
+  return params;
+}
+
+// The driver prints one JSON line last. Every reply carries its foreground report.
+function driverReply(state, stdout, stderr) {
+  const text = (stdout || "").trim().split(/\r?\n/).filter(Boolean).pop() ?? "";
   try {
     const parsed = JSON.parse(text);
     return { ...parsed, newErrors: newErrors(state).slice(-5) };
   } catch {
-    const message = (result.stderr || result.stdout || "no output").trim().split(/\r?\n/).slice(0, 4).join(" ");
+    const message = (stderr || stdout || "no output").trim().split(/\r?\n/).slice(0, 4).join(" ");
     fail(`UI Automation failed: ${message}`);
   }
+}
+
+function drive(state, command, extra = {}) {
+  requireWindows();
+  const result = spawnSync("powershell.exe", driverParams(command, state.pid, extra), { encoding: "utf8", windowsHide: true });
+  return driverReply(state, result.stdout, result.stderr);
+}
+
+// Start the driver first, so its foreground watch covers the launch itself, then launch the app
+// and pass the driver its process id.
+async function launchWatched(launch) {
+  requireWindows();
+  const watcher = spawn("powershell.exe", driverParams("start", 0), { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+  let stdout = "";
+  let stderr = "";
+  watcher.stdout.setEncoding("utf8").on("data", (chunk) => (stdout += chunk));
+  watcher.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
+  const exited = new Promise((resolve) => watcher.on("close", resolve));
+  const watching = await Promise.race([
+    new Promise((resolve) => watcher.stdout.on("data", () => stdout.includes("watching") && resolve(true))),
+    exited.then(() => false),
+  ]);
+  if (!watching) fail(`UI Automation failed: ${(stderr || stdout || "no output").trim().split(/\r?\n/).slice(0, 4).join(" ")}`);
+  const state = launch();
+  watcher.stdin.end(`${state.pid}\n`);
+  await exited;
+  return { state, ready: driverReply(state, stdout, stderr) };
 }
 
 const ERROR_LINE = /panicked|\berror\b|\bfailed\b|exception/i;
@@ -141,17 +178,19 @@ switch (command) {
     }
     mkdirSync(stateDir, { recursive: true });
     const log = path.join(stateDir, `zest-${Date.now()}.log`);
-    const fd = openSync(log, "a");
-    // --no-focus keeps the window from taking focus away from whatever the user is doing.
+    // --no-focus opens the window behind the user's windows, and Windows never activates it.
     const appArgs = [...(project ? ["--project", path.resolve(project)] : ["--demo"]), "--no-focus"];
-    const child = spawn(binary, appArgs, { cwd: repo, detached: true, stdio: ["ignore", fd, fd], windowsHide: false });
-    child.unref();
-    closeSync(fd);
-    const state = { pid: child.pid, log, args: appArgs, startedAt: new Date().toISOString(), errorsOffset: 0 };
-    writeFileSync(stateFile, JSON.stringify(state, null, 2));
-    // Wait for the window, then report its first state.
-    const ready = drive(state, "inspect");
-    reply({ ...ready, session: state });
+    // The driver waits for the window, then reports its first state and the foreground window.
+    const { state, ready } = await launchWatched(() => {
+      const fd = openSync(log, "a");
+      const child = spawn(binary, appArgs, { cwd: repo, detached: true, stdio: ["ignore", fd, fd], windowsHide: false });
+      child.unref();
+      closeSync(fd);
+      const state = { pid: child.pid, log, args: appArgs, startedAt: new Date().toISOString(), errorsOffset: 0 };
+      writeFileSync(stateFile, JSON.stringify(state, null, 2));
+      return state;
+    });
+    reply({ ...ready, session: state }, ready.ok ? 0 : 1);
     break;
   }
   case "status": {

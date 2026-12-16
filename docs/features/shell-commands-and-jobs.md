@@ -105,10 +105,13 @@ run it explicitly with the command above.
 - On Windows, shell commands (and background jobs) run as `cmd /S /C "<command>"` through `raw_arg`. Plain `.arg()` let Rust escape inner quotes as `\"`, which cmd.exe does not understand, so any quoted pattern or path with a space arrived mangled and failed ("cannot find the path specified"). Keep `raw_arg`; `quoted_arguments_reach_cmd_as_typed` covers it.
 - The desktop app has no console, so on Windows every console program it starts
   without `CREATE_NO_WINDOW` gets a console window of its own (a Windows Terminal
-  window on Windows 11); one Codex turn used to open five. Every spawn in
-  `zest-core` calls `.hide_console_window()` (`process_job::HideConsoleWindow`) or
-  uses `windows_creation_flags`, and `every_spawn_hides_its_console_window` scans
-  the crate's source and fails on a spawn that does neither.
+  window on Windows 11); one Codex turn used to open five. That window takes the
+  foreground, and when it closes Windows can hand the foreground to Zest. Every
+  spawn in `zest-core`, `zest-coordinator` and `zest-desktop` calls
+  `.hide_console_window()` (`process_job::HideConsoleWindow`) or uses
+  `windows_creation_flags`. `every_spawn_hides_its_console_window` scans the three
+  crates' source and fails on a spawn that does neither within its own builder:
+  the scan for each spawn stops at the next spawn or function.
 - The metacharacter check is the whole safety argument for auto-run; any new
   allowlist path must still spawn from argv, never a shell.
 - Dropping the timed-out future does not stop the process; the explicit job /
