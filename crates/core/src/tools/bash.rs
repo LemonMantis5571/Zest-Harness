@@ -878,17 +878,17 @@ impl Tool for Bash {
         };
 
         let status = status.map_err(|e| format!("`{command}` failed to complete: {e}"))?;
-        let body = format!(
-            "cwd: `{}`\n{}",
-            display_path(&parsed.cwd),
-            render_output(&command, status.code(), &out, &err)
-        );
+        let rendered = render_output(&command, status.code(), &out, &err);
+        let summary = row_summary(&rendered);
+        let body = format!("cwd: `{}`\n{rendered}", display_path(&parsed.cwd));
 
         // A non-zero exit is information, not a harness failure: the model
         // asked what happens and this is what happened. Returning it as an
         // error would be equally fine on the wire, but `is_error` is reserved
         // for "the tool could not do its job".
-        Ok(super::ToolOutcome::text(body).with_failed(status.code() != Some(0)))
+        Ok(super::ToolOutcome::text(body)
+            .with_summary(summary)
+            .with_failed(status.code() != Some(0)))
     }
 }
 
@@ -950,7 +950,11 @@ impl Bash {
                     "$ {}\ncwd: `{}`\nbackground process started\nserver_id: {process_id}{pid}{ready}",
                     parsed.command,
                     display_path(&parsed.cwd)
-                )));
+                ))
+                .with_summary(row_summary(&format!(
+                    "$ {}\nbackground process started",
+                    parsed.command
+                ))));
             }
 
             if tokio::time::Instant::now() >= deadline {
@@ -1049,8 +1053,8 @@ async fn probe_ready_url(raw: &str) -> bool {
 /// the middle elided if it is long.
 fn render_output(command: &str, code: Option<i32>, stdout: &Captured, stderr: &Captured) -> String {
     let mut combined = String::new();
-    let out = String::from_utf8_lossy(&stdout.bytes);
-    let err = String::from_utf8_lossy(&stderr.bytes);
+    let out = stdout.to_lossy_string();
+    let err = stderr.to_lossy_string();
     if !out.trim().is_empty() {
         combined.push_str(&out);
     }
@@ -1081,6 +1085,23 @@ fn render_output(command: &str, code: Option<i32>, stdout: &Captured, stderr: &C
         return format!("$ {command}\n{status} (no output)");
     }
     format!("$ {command}\n{status}\n\n{}", clip_middle(&combined))
+}
+
+/// What the transcript row shows: the command on its own line, so the row is
+/// titled by it, then the status and the start of the output on one line.
+///
+/// Without it the row showed the model's copy squashed into one line, which
+/// starts with the working directory: `cwd: C:\\Users\\... $ ipconfig /all exit 0 ...`.
+fn row_summary(rendered: &str) -> String {
+    const MAX: usize = 160;
+    let (command, rest) = rendered.split_once('\n').unwrap_or((rendered, ""));
+    let flat = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = if flat.chars().count() > MAX {
+        format!("{}…", flat.chars().take(MAX - 1).collect::<String>())
+    } else {
+        flat
+    };
+    format!("{command}\n{flat}")
 }
 
 /// Keep both ends of long output. A build log's useful parts are the first
@@ -1480,6 +1501,44 @@ mod tests {
             .body;
         assert!(out.contains("hello"), "{out}");
         assert!(out.contains("exit 0"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_finished_command_row_is_titled_by_the_command_not_its_cwd() {
+        let dir = scratch("row");
+        let tool = Bash::new(&dir).unwrap();
+        let command = if cfg!(windows) {
+            "cmd /C echo hello"
+        } else {
+            "echo hello"
+        };
+        let outcome = tool
+            .run(json!({ "command": command, "cwd": "." }))
+            .await
+            .unwrap();
+        assert!(
+            outcome.body.starts_with("cwd: "),
+            "the model still gets the cwd"
+        );
+        let summary = outcome.summary.expect("a row summary");
+        let (first, rest) = summary.split_once('\n').unwrap();
+        assert_eq!(first, format!("$ {command}"));
+        assert!(rest.starts_with("exit 0 hello"), "{summary}");
+        assert!(!summary.contains("cwd"), "{summary}");
+    }
+
+    #[test]
+    fn a_row_summary_keeps_long_output_to_one_short_line() {
+        let rendered = format!("$ build\nexit 1\n\n{}", "error line\n".repeat(100));
+        let summary = row_summary(&rendered);
+        let (first, rest) = summary.split_once('\n').unwrap();
+        assert_eq!(first, "$ build");
+        assert!(!rest.contains('\n'));
+        assert_eq!(rest.chars().count(), 160);
+        assert!(
+            rest.starts_with("exit 1 error line") && rest.ends_with('…'),
+            "{rest}"
+        );
     }
 
     #[cfg(windows)]
