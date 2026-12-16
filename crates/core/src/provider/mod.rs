@@ -1090,6 +1090,13 @@ pub trait Provider: Send + Sync {
     /// picker and checked before starting a parent conversation here.
     fn auth_status(&self) -> AuthStatus;
 
+    /// Whether Auto has this provider's own model review a command or browser
+    /// action before asking the person, as Claude's Auto does. For endpoints
+    /// with no reviewer of their own, such as DeepSeek; see [`crate::auto_review`].
+    fn reviews_auto_approvals(&self) -> bool {
+        false
+    }
+
     /// Whether this provider owns the model/tool loop itself, as Claude Code
     /// does through its authenticated CLI runtime. Such a provider receives
     /// the parent conversation but must not be given Zest's local tool loop or

@@ -1617,7 +1617,7 @@ impl Agent {
                         .cloned()
                         .collect();
                     let mut ran = self
-                        .execute_tool_calls(&runnable, on_event, cancel)
+                        .execute_tool_calls(&runnable, staged.as_slice(), on_event, cancel)
                         .await
                         .into_iter();
                     let outcomes: Vec<ToolCallOutcome> = calls
@@ -1928,6 +1928,7 @@ impl Agent {
     async fn execute_tool_calls(
         &self,
         calls: &[crate::anthropic::types::ToolUse],
+        history: &[Message],
         on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
         cancel: Option<&CancelToken>,
     ) -> Vec<ToolCallOutcome> {
@@ -2086,7 +2087,7 @@ impl Agent {
                 .map(str::to_owned)
                 .collect();
             let outcome = self
-                .run_gated_call(&calls[index], prepared, on_event, cancel)
+                .run_gated_call(&calls[index], prepared, history, on_event, cancel)
                 .await;
             if !outcome.is_error {
                 for path in touched {
@@ -2217,11 +2218,57 @@ impl Agent {
         }
     }
 
+    /// Claude-style Auto for a provider that opts in: its own model reviews a
+    /// command or browser action that would otherwise ask, and a plain `ALLOW`
+    /// runs it. Any other reply, an error or a slow review asks the person.
+    /// Sensitive reads always ask.
+    async fn auto_review_allows(
+        &self,
+        call: &crate::anthropic::types::ToolUse,
+        prepared: &PreparedToolCall,
+        history: &[Message],
+        cancel: Option<&CancelToken>,
+    ) -> bool {
+        let auto = self
+            .policy
+            .lock()
+            .is_ok_and(|policy| policy.mode() == ApprovalMode::Auto);
+        if !auto || prepared.risk != ToolRisk::Exec || !self.provider.reviews_auto_approvals() {
+            return false;
+        }
+        let request = crate::auto_review::request(
+            &self.model,
+            history,
+            &call.name,
+            &prepared.preview.path,
+            &prepared.preview.summary,
+        );
+        let mut sink = |_event: StreamEvent<'_>| {};
+        let reply = tokio::select! {
+            biased;
+            _ = wait_cancel(cancel) => return false,
+            reply = tokio::time::timeout(
+                crate::auto_review::TIMEOUT,
+                self.provider.stream_turn(&request, &mut sink),
+            ) => reply,
+        };
+        let Ok(Ok(completion)) = reply else {
+            return false;
+        };
+        if let Some(ledger) = &self.ledger {
+            if let Ok(mut ledger) = ledger.lock() {
+                ledger.record(self.provider.id(), &self.model, &completion);
+            }
+        }
+        crate::auto_review::allows(&completion)
+    }
+
     /// One approval-gated call: prompt, wait, then execute if allowed.
     async fn run_gated_call(
         &self,
         call: &crate::anthropic::types::ToolUse,
         prepared: PreparedToolCall,
+        history: &[Message],
         on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
         cancel: Option<&CancelToken>,
     ) -> ToolCallOutcome {
@@ -2243,7 +2290,14 @@ impl Agent {
         match outcome {
             PolicyOutcome::Allow => return self.run_prepared(prepared, risk, cancel).await,
             PolicyOutcome::Block(reason) => return ToolCallOutcome::failed(reason, risk),
-            PolicyOutcome::Ask => {}
+            PolicyOutcome::Ask => {
+                if self
+                    .auto_review_allows(call, &prepared, history, cancel)
+                    .await
+                {
+                    return self.run_prepared(prepared, risk, cancel).await;
+                }
+            }
         }
 
         {
@@ -3076,7 +3130,9 @@ mod tests {
                 input: json!({"title":"Counter","html":source}),
             };
             let prepared = agent.tools.prepare(&call.name, call.input.clone()).unwrap();
-            let result = agent.run_gated_call(&call, prepared, &mut sink, None).await;
+            let result = agent
+                .run_gated_call(&call, prepared, &[], &mut sink, None)
+                .await;
             if index < 2 {
                 assert!(!result.is_error, "{}", result.body);
                 assert_eq!(result.images.len(), 1);
@@ -4767,6 +4823,206 @@ mod tests {
         assert_eq!(summary.usage.cache_creation_input_tokens, 42);
         assert_eq!(summary.usage.cache_read_input_tokens, 48);
         assert!(summary.usage_available);
+    }
+
+    mod auto_reviews {
+        use super::*;
+        use crate::tools::approval::ApprovalMode;
+        use crate::tools::{Tool, ToolOutcome};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// A chat model that calls `tool` once, then finishes; asked to review,
+        /// it answers `verdict`, or fails when the verdict is `None`.
+        struct Chat {
+            reviews: bool,
+            tool: &'static str,
+            verdict: Option<&'static str>,
+            rounds: AtomicUsize,
+            reviewed: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl Provider for Chat {
+            fn id(&self) -> &str {
+                "deepseek"
+            }
+            fn default_model(&self) -> &str {
+                "deepseek-chat"
+            }
+            fn auth_status(&self) -> AuthStatus {
+                AuthStatus::Ready { account: None }
+            }
+            fn reviews_auto_approvals(&self) -> bool {
+                self.reviews
+            }
+            async fn stream_turn(
+                &self,
+                request: &TurnRequest,
+                _on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
+            ) -> Result<Completion> {
+                let reply = |content: serde_json::Value, stop: &str| Completion {
+                    content: vec![content],
+                    stop_reason: Some(stop.into()),
+                    usage: Usage::default(),
+                    usage_available: true,
+                    limits: None,
+                    served_model: None,
+                    provider_session: None,
+                };
+                if request
+                    .system
+                    .as_ref()
+                    .is_some_and(|s| s.text() == crate::auto_review::SYSTEM)
+                {
+                    let asked = request.messages[0].content[0]["text"]
+                        .as_str()
+                        .unwrap_or_default();
+                    self.reviewed.lock().unwrap().push(asked.to_string());
+                    return match self.verdict {
+                        Some(verdict) => {
+                            Ok(reply(json!({"type": "text", "text": verdict}), "end_turn"))
+                        }
+                        None => Err(crate::error::HarnessError::Other(
+                            "review endpoint down".into(),
+                        )),
+                    };
+                }
+                Ok(match self.rounds.fetch_add(1, Ordering::SeqCst) {
+                    0 => reply(
+                        json!({"type":"tool_use","id":"c0","name":self.tool,"input":{}}),
+                        "tool_use",
+                    ),
+                    _ => reply(json!({"type": "text", "text": "done"}), "end_turn"),
+                })
+            }
+        }
+
+        struct Act(&'static str, ToolRisk, Arc<AtomicUsize>);
+
+        #[async_trait]
+        impl Tool for Act {
+            fn name(&self) -> &str {
+                self.0
+            }
+            fn description(&self) -> &str {
+                "test"
+            }
+            fn input_schema(&self) -> serde_json::Value {
+                json!({ "type": "object" })
+            }
+            fn risk(&self) -> ToolRisk {
+                self.1
+            }
+            async fn run(
+                &self,
+                _input: serde_json::Value,
+            ) -> std::result::Result<ToolOutcome, String> {
+                self.2.fetch_add(1, Ordering::SeqCst);
+                Ok(ToolOutcome::text("ran"))
+            }
+        }
+
+        /// Counts the cards it is shown and refuses each.
+        struct Cards(AtomicUsize);
+
+        #[async_trait]
+        impl Approver for Cards {
+            async fn decide(&self, _request: &ApprovalRequest) -> ApprovalDecision {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                ApprovalDecision::Deny
+            }
+        }
+
+        struct Run {
+            ran: usize,
+            cards: usize,
+            reviewed: Vec<String>,
+        }
+
+        async fn run(
+            reviews: bool,
+            mode: ApprovalMode,
+            tool: &'static str,
+            verdict: Option<&'static str>,
+        ) -> Run {
+            let chat = Arc::new(Chat {
+                reviews,
+                tool,
+                verdict,
+                rounds: AtomicUsize::new(0),
+                reviewed: Mutex::new(Vec::new()),
+            });
+            let ran = Arc::new(AtomicUsize::new(0));
+            let cards = Arc::new(Cards(AtomicUsize::new(0)));
+            let mut tools = ToolRegistry::new();
+            tools.register(Arc::new(Act("restart_dns", ToolRisk::Exec, ran.clone())));
+            tools.register(Arc::new(Act("read_env", ToolRisk::Sensitive, ran.clone())));
+            let mut agent = Agent::new(chat.clone(), tools)
+                .with_approver(cards.clone())
+                .with_policy(Arc::new(Mutex::new(ApprovalPolicy::new(mode))));
+            agent
+                .send("Find out why the internet is slow", &mut |_| {})
+                .await
+                .unwrap();
+            Run {
+                ran: ran.load(Ordering::SeqCst),
+                cards: cards.0.load(Ordering::SeqCst),
+                reviewed: {
+                    let reviewed = chat.reviewed.lock().unwrap().clone();
+                    reviewed
+                },
+            }
+        }
+
+        #[tokio::test]
+        async fn auto_runs_a_command_its_reviewer_allows_without_a_card() {
+            let done = run(true, ApprovalMode::Auto, "restart_dns", Some("ALLOW")).await;
+            assert_eq!((done.ran, done.cards), (1, 0));
+            assert_eq!(done.reviewed.len(), 1);
+            assert!(
+                done.reviewed[0].contains("Find out why the internet is slow"),
+                "{}",
+                done.reviewed[0]
+            );
+            assert!(
+                done.reviewed[0].contains("tool: restart_dns"),
+                "{}",
+                done.reviewed[0]
+            );
+        }
+
+        #[tokio::test]
+        async fn anything_but_allow_or_a_failed_review_shows_the_card() {
+            for verdict in [
+                Some("ASK: changes a system service"),
+                Some("allow it"),
+                None,
+            ] {
+                let done = run(true, ApprovalMode::Auto, "restart_dns", verdict).await;
+                assert_eq!(
+                    (done.ran, done.cards, done.reviewed.len()),
+                    (0, 1, 1),
+                    "{verdict:?}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn only_auto_on_an_opted_in_provider_reviews_and_secrets_always_ask() {
+            for (reviews, mode, tool) in [
+                (false, ApprovalMode::Auto, "restart_dns"),
+                (true, ApprovalMode::Manual, "restart_dns"),
+                (true, ApprovalMode::AcceptEdits, "restart_dns"),
+                (true, ApprovalMode::Auto, "read_env"),
+            ] {
+                let done = run(reviews, mode, tool, Some("ALLOW")).await;
+                assert_eq!(
+                    (done.ran, done.cards, done.reviewed.len()),
+                    (0, 1, 0),
+                    "{reviews} {mode:?} {tool}"
+                );
+            }
+        }
     }
 
     mod advisor_reviews {

@@ -5,6 +5,14 @@ a replacement for the commit history.
 
 ## Unreleased
 
+### Added
+
+- Auto on an OpenAI-compatible provider such as DeepSeek now works like
+  Claude's Auto: the chat's model reviews each command or browser action that
+  would ask, runs the safe steps toward what you asked without a card, and still
+  asks about deletions, uploads, credentials, system settings, logins and
+  router changes. If the review fails or is unsure, you get the card as before.
+
 ### Fixed
 
 - Dragging files or images from the file explorer onto a chat attaches them,
