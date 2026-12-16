@@ -72,11 +72,11 @@ impl Session {
         ] {
             cmd.env(name, profile.path());
         }
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000);
         if embedded {
             cmd.env(crate::browser_pane::EMBED_ENV, "1");
         }
-        #[cfg(windows)]
-        cmd.creation_flags(0x08000000);
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
