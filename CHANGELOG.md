@@ -5,6 +5,8 @@ a replacement for the commit history.
 
 ## Unreleased
 
+## 0.6.0 stable - 2026-12-15
+
 ### Fixed
 
 - Starting Zest on Windows no longer opens a console window. From the Start
