@@ -1,4 +1,5 @@
 //! A separate system webview process. Only the desktop's private stdin can issue typed actions.
+use crate::browser_pane::{Go, PageNote};
 use crate::visual::{self, Visual};
 use crate::web_content::{ARTIFACT, BROWSER, RENDER, Reply};
 use serde_json::{Value, json};
@@ -14,7 +15,7 @@ use std::{
 use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoopBuilder},
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
     window::{Window, WindowBuilder},
 };
 use wry::{
@@ -31,13 +32,20 @@ enum Command {
     Browser(BrowserRequest),
     /// Where the window goes inside Zest's window, or `None` to hide it.
     Place(Option<crate::browser_pane::Place>),
+    /// A step the person took, from Zest or from the page.
+    Go(Go),
+    /// The page's title, for the window's own.
+    Titled(String),
     Loaded(u64, String),
     Close,
 }
 
-/// One line from Zest: a placement (no reply) or a browser action.
+/// One line from Zest: a placement or a step (no reply), or a browser action.
 fn read_command(line: &[u8]) -> Result<Command, String> {
     let value = serde_json::from_slice::<Value>(line).map_err(|e| e.to_string())?;
+    if let Some(go) = value.get("go") {
+        return serde_json::from_value(go.clone()).map(Command::Go).map_err(|e| e.to_string());
+    }
     if let Some(place) = value.get("place") {
         return serde_json::from_value(place.clone())
             .map(Command::Place)
@@ -84,17 +92,24 @@ pub fn dispatch() -> bool {
     true
 }
 
-fn build(builder: WebViewBuilder<'_>, window: &Window) -> Result<WebView, String> {
+/// `browsing`: the Zest Browser, where the person uses the page, so its
+/// right-click menu (copy, paste, copy link) stays; the caller decides where a
+/// new window goes. Document windows get neither.
+fn build(builder: WebViewBuilder<'_>, window: &Window, browsing: bool) -> Result<WebView, String> {
     let builder = builder
         .with_devtools(false)
         .with_clipboard(false)
         .with_permission_handler(|_| wry::PermissionResponse::Deny)
-        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
         .with_download_started_handler(|_, _| false);
+    let builder = if browsing {
+        builder
+    } else {
+        builder.with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+    };
     #[cfg(windows)]
     let builder = {
         use wry::WebViewBuilderExtWindows;
-        builder.with_default_context_menus(false)
+        builder.with_default_context_menus(browsing)
     };
     #[cfg(target_os = "linux")]
     {
@@ -111,6 +126,47 @@ fn build(builder: WebViewBuilder<'_>, window: &Window) -> Result<WebView, String
 fn external_url(raw: &str) -> bool {
     url::Url::parse(raw)
         .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
+}
+
+/// Tells Zest about the page on stderr, which carries nothing else it reads.
+fn note(note: PageNote) {
+    let mut err = io::stderr().lock();
+    let _ = err.write_all(note.line().as_bytes());
+    let _ = err.flush();
+}
+
+/// The Zest Browser's view of `url`. Each load reports its address, and as
+/// `Loaded(id, ..)` when it finishes; a link that asks for a new window or
+/// tab opens here instead, as there is only the one.
+fn browse(
+    context: &mut WebContext,
+    window: &Window,
+    url: &str,
+    id: u64,
+    proxy: &EventLoopProxy<Command>,
+) -> Result<WebView, String> {
+    let (loaded, titled, popup) = (proxy.clone(), proxy.clone(), proxy.clone());
+    let builder = WebViewBuilder::new_with_web_context(context)
+        .with_url(url)
+        .with_navigation_handler(|url| external_url(&url))
+        .with_new_window_req_handler(move |url, _| {
+            if external_url(&url) {
+                let _ = popup.send_event(Command::Go(Go::Open(url)));
+            }
+            wry::NewWindowResponse::Deny
+        })
+        .with_document_title_changed_handler(move |title| {
+            note(PageNote { title: Some(title.clone()), ..Default::default() });
+            let _ = titled.send_event(Command::Titled(title));
+        })
+        .with_on_page_load_handler(move |event, url| {
+            let finished = matches!(event, wry::PageLoadEvent::Finished);
+            note(PageNote { url: Some(url.clone()), loading: Some(!finished), ..Default::default() });
+            if finished {
+                let _ = loaded.send_event(Command::Loaded(id, url));
+            }
+        });
+    build(builder, window, true)
 }
 
 #[derive(Clone, Copy)]
@@ -208,7 +264,7 @@ fn run(shown: Option<Shown>) -> Result<(), String> {
                 }
             })
             .with_url(&routes.wrapper_url);
-        webview = Some(build(builder, &window)?);
+        webview = Some(build(builder, &window, false)?);
     }
     let proxy = event_loop.create_proxy();
     let input_proxy = proxy.clone();
@@ -243,6 +299,34 @@ fn run(shown: Option<Shown>) -> Result<(), String> {
                     crate::browser_pane::apply(&window, place.as_ref(), &mut parent);
                 }
             }
+            Event::UserEvent(Command::Go(go)) => {
+                if let Go::Open(url) = &go
+                    && webview.is_none()
+                {
+                    // Opened from Zest before any page: nothing waits on it.
+                    if external_url(url) {
+                        epoch += 1;
+                        webview = browse(&mut context, &window, url, epoch, &proxy).ok();
+                    }
+                    return;
+                }
+                let Some(view) = &webview else { return };
+                let _ = match go {
+                    Go::Open(url) if external_url(&url) => view.load_url(&url).map_err(|e| e.to_string()),
+                    Go::Open(_) => Ok(()),
+                    Go::Back => view.evaluate_script("history.back()").map_err(|e| e.to_string()),
+                    Go::Forward => view.evaluate_script("history.forward()").map_err(|e| e.to_string()),
+                    Go::Reload => view.reload().map_err(|e| e.to_string()),
+                };
+            }
+            Event::UserEvent(Command::Titled(title)) => {
+                let title = title.trim();
+                window.set_title(&if title.is_empty() {
+                    "Zest Browser".to_owned()
+                } else {
+                    format!("{title} - Zest Browser")
+                });
+            }
             Event::UserEvent(Command::Close)
             | Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
@@ -267,16 +351,7 @@ fn run(shown: Option<Shown>) -> Result<(), String> {
                     epoch += 1;
                     let id = epoch;
                     opening = Some(id);
-                    let signal = proxy.clone();
-                    let builder = WebViewBuilder::new_with_web_context(&mut context)
-                        .with_url(url)
-                        .with_navigation_handler(|url| external_url(&url))
-                        .with_on_page_load_handler(move |event, url| {
-                            if matches!(event, wry::PageLoadEvent::Finished) {
-                                let _ = signal.send_event(Command::Loaded(id, url));
-                            }
-                        });
-                    match build(builder, &window) {
+                    match browse(&mut context, &window, url, id, &proxy) {
                         Ok(view) => webview = Some(view),
                         Err(e) => {
                             opening = None;
@@ -309,7 +384,12 @@ mod command_tests {
     use super::*;
 
     #[test]
-    fn a_placement_line_moves_the_window_and_a_request_acts() {
+    fn each_line_from_zest_is_a_placement_a_step_or_a_request() {
+        let back = read_command(br#"{"go":"back"}"#).unwrap();
+        assert!(matches!(back, Command::Go(Go::Back)));
+        let open = read_command(br#"{"go":{"open":"https://example.com/"}}"#).unwrap();
+        assert!(matches!(open, Command::Go(Go::Open(url)) if url == "https://example.com/"));
+        assert!(read_command(br#"{"go":"sideways"}"#).is_err());
         let place = read_command(br#"{"place":{"host":7,"x":1,"y":2,"width":3,"height":4}}"#).unwrap();
         assert!(matches!(place, Command::Place(Some(p)) if p.host == 7 && p.width == 3));
         assert!(matches!(read_command(br#"{"place":null}"#).unwrap(), Command::Place(None)));

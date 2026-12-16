@@ -1268,10 +1268,14 @@ impl Provider for Demo {
                 provider_session: None,
             });
         }
-        let answer = format!(
-            "Offline reply. This conversation has {} wire messages.",
-            req.messages.len()
-        );
+        // Links to click: a plain click opens the Zest Browser, Ctrl+click your own.
+        let answer = if prompt == Some("Demo: link") {
+            "Two pages to try: [example.com](https://example.com) and \
+             [the IANA page](https://www.iana.org/help/example-domains)."
+                .to_owned()
+        } else {
+            format!("Offline reply. This conversation has {} wire messages.", req.messages.len())
+        };
         f(StreamEvent::Thinking("Checking conversation history."));
         for word in answer.split_inclusive(' ') {
             f(StreamEvent::Text(word));

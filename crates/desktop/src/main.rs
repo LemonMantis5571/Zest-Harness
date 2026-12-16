@@ -199,6 +199,8 @@ struct Root {
     args: Args,
     window: AnyWindowHandle,
     last_link: Option<String>,
+    /// The web link under the pointer, shown at the transcript's foot.
+    hover_link: Option<String>,
     /// Line counts since the chat's start commit, for the strip above the composer.
     git_stats: Option<zest_core::workspace_changes::GitDiffStats>,
     /// The checkout's current branch, for chats that have not recorded one.
@@ -396,6 +398,7 @@ impl Root {
             args,
             window,
             last_link: None,
+            hover_link: None,
             git_stats: None,
             checkout_branch: None,
             strip_hidden: None,
@@ -809,7 +812,23 @@ impl Root {
         }
     }
 
-    fn click_link(&mut self, p: Point<Pixels>, cx: &mut Context<Self>) {
+    /// The web link under `p`, if any.
+    fn web_link_at(&self, p: Point<Pixels>) -> Option<String> {
+        let pos = self.shared.borrow().exact_pos_at(p)?;
+        let unit = self.msgs.get(pos.msg)?.doc.units.get(pos.unit)?;
+        unit.spans.iter().find_map(|(r, k)| match k {
+            md::SpanKind::Link(url)
+                if r.contains(&pos.off) && (url.starts_with("http://") || url.starts_with("https://")) =>
+            {
+                Some(url.clone())
+            }
+            _ => None,
+        })
+    }
+
+    /// `outside`: Ctrl+click (Cmd on macOS), for the person's own browser;
+    /// a plain click opens a web link in the Zest Browser.
+    fn click_link(&mut self, p: Point<Pixels>, outside: bool, cx: &mut Context<Self>) {
         let pos = self.shared.borrow().exact_pos_at(p);
         let Some(pos) = pos else { return };
         let Some(unit) = self.msgs.get(pos.msg).and_then(|m| m.doc.units.get(pos.unit)) else { return };
@@ -823,7 +842,11 @@ impl Root {
                     if url.starts_with("http://") || url.starts_with("https://") {
                         self.last_link = Some(url.clone());
                         if !self.args.selftest {
-                            cx.open_url(url);
+                            if outside || self.native.is_none() {
+                                cx.open_url(url);
+                            } else {
+                                cx.emit(native_view::OpenLink(url.clone()));
+                            }
                         }
                         return;
                     }
@@ -855,13 +878,70 @@ impl Root {
         }
     }
 
+    /// Where the link under the pointer goes and what a click does, at the
+    /// transcript's foot, as a browser's status bar shows it.
+    fn link_status(&self, url: String) -> impl IntoElement {
+        let modifier = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+        let hint = if self.native.is_some() {
+            format!("Click: Zest Browser · {modifier}+click: your browser")
+        } else {
+            "Click: your browser".to_owned()
+        };
+        div()
+            .id("link-status")
+            .role(Role::Status)
+            .aria_label(SharedString::from(format!("{url}. {hint}")))
+            .absolute()
+            .bottom_2()
+            .left_2()
+            .max_w(relative(0.9))
+            .px_2()
+            .py_1()
+            .flex()
+            .flex_col()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(theme::border()))
+            .bg(rgb(theme::popover()))
+            .text_size(px(11.5))
+            .child(div().min_w_0().truncate().text_color(rgb(theme::foreground())).child(url))
+            .child(div().truncate().text_color(rgb(theme::muted_foreground())).child(hint))
+    }
+
     fn mouse_layer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let shared = self.shared.clone();
         let root = cx.entity();
         let list = self.list.clone();
         canvas(
             |_, _, _| (),
-            move |bounds, _, window, _| {
+            move |bounds, _, window, cx| {
+                if root.read(cx).hover_link.is_some() {
+                    window.set_window_cursor_style(CursorStyle::PointingHand);
+                }
+                let (sh, rt) = (shared.clone(), root.clone());
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, _w, cx| {
+                    if phase != DispatchPhase::Bubble || sh.borrow().dragging {
+                        return;
+                    }
+                    let link = bounds.contains(&e.position).then(|| rt.read(cx).web_link_at(e.position)).flatten();
+                    rt.update(cx, |this, cx| {
+                        if this.hover_link != link {
+                            this.hover_link = link;
+                            cx.notify();
+                        }
+                    });
+                });
+                // What was under the pointer moves on a scroll or a click.
+                let rt = root.clone();
+                window.on_mouse_event(move |_: &ScrollEvent, phase, _w, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        rt.update(cx, |this, cx| {
+                            if this.hover_link.take().is_some() {
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
                 let (sh, rt) = (shared.clone(), root.clone());
                 window.on_mouse_event(move |e: &MouseDownEvent, phase, w, cx| {
                     if std::env::var_os("ZEST_DEBUG").is_some() {
@@ -913,9 +993,11 @@ impl Root {
                         }
                         click
                     };
+                    let outside = e.modifiers.secondary(cx);
                     rt.update(cx, |this, cx| {
+                        this.hover_link = None;
                         if click {
-                            this.click_link(e.position, cx);
+                            this.click_link(e.position, outside, cx);
                         }
                         cx.notify();
                     });
@@ -1271,6 +1353,7 @@ impl Render for Root {
                         div().absolute().inset_0().child(w)
                     }))
                     .child(self.mouse_layer(cx))
+                    .children(self.hover_link.clone().map(|url| self.link_status(url)))
                     .when(!following, |d| {
                         d.child(
                             div().absolute().bottom_2().left_0().right_0().flex().justify_center().child(

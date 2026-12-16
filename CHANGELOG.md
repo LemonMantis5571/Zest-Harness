@@ -10,6 +10,11 @@ a replacement for the commit history.
 - On Windows the Zest Browser shows inside the Zest window, in a Browser tab
   beside the chat, instead of a window of its own. It opens there when the
   agent starts browsing, and you can click and type in it.
+- Web links in a chat open in the Zest Browser; Ctrl+click opens them in your
+  own browser. Pointing at a link shows where it goes.
+- The Zest Browser has back, forward, reload, an address field that also
+  searches, copy link and open in your browser. Links that open a new tab load
+  in the same browser, and the right-click menu works.
 
 ### Changed
 

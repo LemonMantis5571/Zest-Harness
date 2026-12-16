@@ -217,6 +217,9 @@ pub struct ComposerOpenPr;
 impl EventEmitter<ComposerOpenPr> for Root {}
 pub struct ForkFromChat;
 impl EventEmitter<ForkFromChat> for Root {}
+/// A web link clicked in the chat, for the Zest Browser.
+pub struct OpenLink(pub String);
+impl EventEmitter<OpenLink> for Root {}
 pub struct OpenLocalFile {
     pub rel_path: String,
     pub line: Option<usize>,

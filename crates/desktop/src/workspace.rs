@@ -25,6 +25,7 @@ mod advisor;
 mod activity;
 mod review;
 mod dock;
+mod browser_bar;
 use toasts::ToastKind;
 #[path = "workspace_test.rs"]
 mod workspace_test;
@@ -209,6 +210,8 @@ pub struct Workspace {
     entries: Vec<workspace_files::WorkspaceFileView>,
     preview: Option<workspace_files::WorkspaceFileContent>,
     preview_line: Option<usize>,
+    /// The Browser panel's address field.
+    address: browser_bar::AddressBar,
     /// Places visited, for the sidebar's back and forward arrows.
     nav: Vec<(Panel, String)>,
     nav_index: usize,
@@ -332,6 +335,7 @@ impl Workspace {
         let branch = zest_core::worktree_chat::chat_git_baseline(&project.path).and_then(|(_, b)| b);
         let project_actions = zest_core::jobs::discover_project_actions(&project.path);
         let model_picker = model_picker::Picker::new(window, cx);
+        let address = browser_bar::AddressBar::new(window, cx);
         let mut ws = Self {
             board,
             projects: projects::ProjectPanels::default(),
@@ -384,6 +388,7 @@ impl Workspace {
             entries: vec![],
             preview: None,
             preview_line: None,
+            address,
             hits: vec![],
             search_term: String::new(),
             search_task: None,
@@ -414,6 +419,7 @@ impl Workspace {
         }
         (ws.profile.name, ws.profile.avatar) = profile::load_user();
         ws.load_extras(cx);
+        ws.watch_pages(cx);
         ws
     }
 
@@ -636,6 +642,13 @@ impl Workspace {
                 ws.reveal_tool(Panel::Browser);
                 cx.notify();
             }
+        })
+        .detach();
+        let owner = id.clone();
+        cx.subscribe(&view, move |ws, _, event: &native_view::OpenLink, cx| {
+            ws.select_chat(&owner);
+            ws.popover = None;
+            ws.open_in_browser(event.0.clone(), cx);
         })
         .detach();
         let owner = id.clone();
@@ -1218,24 +1231,38 @@ impl Workspace {
 
     /// The Browser panel: the chat's browser window, placed over this area.
     fn browser_body(&self, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
-        let note = if !browser_pane::EMBEDS {
-            "On this system the Zest Browser opens in its own window."
-        } else {
-            "The browser shows here when the agent opens a page."
+        let modifier = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+        let chat_browser = self.chat(cx).browser();
+        let note = match chat_browser.error() {
+            Some(error) => format!("The Zest Browser could not start: {error}"),
+            None if !browser_pane::EMBEDS => {
+                "On this system the Zest Browser opens in its own window.".to_owned()
+            }
+            None => format!(
+                "Type an address above, or click a link in the chat.                  {modifier}+click a link in the chat to open it in your own browser."
+            ),
         };
-        let browser = self.browser_on_screen().then(|| self.chat(cx).browser());
+        let browser = self.browser_on_screen().then_some(chat_browser);
         div()
             .id(id)
             .flex_1()
             .min_h_0()
-            .relative()
+            .flex()
+            .flex_col()
+            .child(self.browser_bar(cx))
             .child(
                 div()
-                    .p_3()
-                    .text_size(px(13.))
-                    .text_color(rgb(theme::muted_foreground()))
-                    .child(note),
-            )
+                    .id("browser-page")
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(
+                        div()
+                            .p_3()
+                            .text_size(px(13.))
+                            .text_color(rgb(theme::muted_foreground()))
+                            .child(note),
+                    )
             .when_some(browser.filter(|_| browser_pane::EMBEDS), |d, browser| {
                 d.child(
                     canvas(
@@ -1250,14 +1277,24 @@ impl Workspace {
                             });
                             browser.place(place);
                         },
-                        |_, _, _, _| {},
+                        |_, _, window, _| {
+                            // A click anywhere on Zest's own controls takes the
+                            // keyboard back from the page.
+                            window.on_mouse_event(|_: &MouseDownEvent, phase, window, cx| {
+                                if phase == DispatchPhase::Capture
+                                    && let Some(host) = browser_pane::host_of(window)
+                                {
+                                    cx.spawn(async move |_| browser_pane::take_keyboard(host)).detach();
+                                }
+                            });
+                        },
                     )
                     .absolute()
                     .top_0()
                     .left_0()
                     .size_full(),
                 )
-            })
+            }))
             .into_any_element()
     }
 
@@ -4006,6 +4043,7 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.track_navigation();
         self.hide_other_browsers(cx);
+        self.sync_address(window, cx);
         let main = if self.panel == Panel::Chat {
             let chat = chrome::canvas_frame(self.panes(cx), self.surfaces().canvas);
             match self.dock {
