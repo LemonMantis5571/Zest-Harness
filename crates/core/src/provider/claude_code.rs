@@ -6,6 +6,7 @@
 //! from the delegate_external worker path: no second Zest agent is created and
 //! no isolated worktree or diff is introduced.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -21,6 +22,7 @@ use super::claude_control::{
     Surface, ToolPermissionRequest,
 };
 use super::claude_stream::ClaudeNormalizer;
+use super::session::JsonlProcess;
 use super::stream_contract::{RunOutcome, StreamNormalizer};
 use super::turn_spec::{compose, AgentProfile, CompositionCapabilities, ToolScope, TurnSpec};
 use super::{
@@ -38,7 +40,7 @@ use crate::thread::new_id;
 use crate::tools::approval::{ApprovalDecision, ApprovalMode, PolicyOutcome, ToolRisk};
 use crate::tools::bash::auto_eligible_for_external_provider;
 use crate::tools::external_agent::{
-    run_headless_command_streaming, ControlResponder, ExternalAgentEvent,
+    run_headless_turn_on, start_headless_session, ControlResponder, ExternalAgentEvent,
 };
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
@@ -170,6 +172,38 @@ pub(crate) const ZEST_TOOL_SCOPE: &[&str] = &[
     "Monitor",
 ];
 
+/// How many Claude Code processes one project keeps waiting for a prompt: a
+/// chat in each half of a split view, and one ready for a new chat.
+const MAX_KEPT: usize = 3;
+
+/// A Claude Code process waiting for its next prompt.
+struct KeptClaude {
+    process: JsonlProcess,
+    /// What it was started with, apart from the session it resumed. A turn
+    /// with other settings (model, effort, approval mode, tools) cannot use it.
+    settings: String,
+    /// The session it holds: `None` for one started for a new chat that has
+    /// not sent anything yet.
+    session: Option<String>,
+}
+
+/// The settings a process was started with: its model and arguments, less
+/// the session it resumes, which is matched on its own.
+fn settings_key(model: &str, args: &[String]) -> String {
+    let mut kept = vec![model];
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--resume" => {
+                args.next();
+            }
+            "--fork-session" => {}
+            other => kept.push(other),
+        }
+    }
+    kept.join("\u{0}")
+}
+
 pub struct ClaudeCodeProvider {
     id: String,
     root: PathBuf,
@@ -181,6 +215,15 @@ pub struct ClaudeCodeProvider {
     disallowed_tools: Vec<String>,
     timeout_secs: u64,
     auth: AuthStatus,
+    /// Processes kept open after a turn or started ahead of one, oldest first.
+    ///
+    /// Starting Claude Code and loading the session it resumes took about
+    /// 1.5 s of every message; a process kept open answers the next prompt
+    /// straight away. Dropping one stops it.
+    kept: Mutex<Vec<KeptClaude>>,
+    /// Sessions a turn is running in, so a warm-up does not start a second
+    /// process for one of them.
+    busy: Mutex<HashSet<String>>,
 }
 
 impl ClaudeCodeProvider {
@@ -231,7 +274,75 @@ impl ClaudeCodeProvider {
             disallowed_tools,
             timeout_secs,
             auth: detect_claude_code(),
+            kept: Mutex::default(),
+            busy: Mutex::default(),
         })
+    }
+
+    /// The kept process for a turn with `settings` in `session`, while it runs.
+    fn take_kept(&self, settings: &str, session: Option<&str>) -> Option<JsonlProcess> {
+        let mut kept = self.kept.lock().ok()?;
+        let at = kept
+            .iter()
+            .position(|entry| entry.settings == settings && entry.session.as_deref() == session)?;
+        let mut entry = kept.remove(at);
+        drop(kept);
+        entry.process.is_running().then_some(entry.process)
+    }
+
+    /// Whether a running process is kept for `settings` in `session`.
+    fn has_kept(&self, settings: &str, session: Option<&str>) -> bool {
+        let Ok(mut kept) = self.kept.lock() else {
+            return false;
+        };
+        kept.iter_mut().any(|entry| {
+            entry.settings == settings
+                && entry.session.as_deref() == session
+                && entry.process.is_running()
+        })
+    }
+
+    /// Keep a process for the session's next turn. It replaces any other kept
+    /// for that session (or, for a new chat, the other spare), and the oldest
+    /// goes past [`MAX_KEPT`].
+    fn keep(&self, entry: KeptClaude) {
+        let Ok(mut kept) = self.kept.lock() else {
+            return;
+        };
+        let mut stopped: Vec<KeptClaude> = Vec::new();
+        let mut at = 0;
+        while at < kept.len() {
+            if kept[at].session == entry.session {
+                stopped.push(kept.remove(at));
+            } else {
+                at += 1;
+            }
+        }
+        kept.push(entry);
+        while kept.len() > MAX_KEPT {
+            stopped.push(kept.remove(0));
+        }
+        drop(kept);
+        drop(stopped);
+    }
+
+    /// Mark `session` as in use by a turn until the guard drops.
+    fn running_in(&self, session: Option<&str>) -> RunningIn<'_> {
+        let session = session.map(str::to_string);
+        if let (Some(session), Ok(mut busy)) = (&session, self.busy.lock()) {
+            busy.insert(session.clone());
+        }
+        RunningIn {
+            busy: &self.busy,
+            session,
+        }
+    }
+
+    fn is_busy(&self, session: &str) -> bool {
+        self.busy
+            .lock()
+            .map(|busy| busy.contains(session))
+            .unwrap_or(false)
     }
 
     /// The mode the CLI actually runs in.
@@ -437,6 +548,41 @@ impl Provider for ClaudeCodeProvider {
         true
     }
 
+    fn keeps_warm_process(&self) -> bool {
+        true
+    }
+
+    /// Start the Claude Code process the chat's next message will use, so the
+    /// CLI loads and resumes the session while the user types.
+    async fn warm_up(&self, next: &TurnRequest) -> Result<()> {
+        // A side chat's first message forks its parent's session when it is
+        // sent; there is nothing to resume ahead of it.
+        if matches!(
+            next.provider_session,
+            Some(ProviderSessionRef::ClaudeCodeFork { .. })
+        ) {
+            return Ok(());
+        }
+        let resume = self.resumable_session(next);
+        if resume.is_some_and(|session| self.is_busy(session)) {
+            return Ok(());
+        }
+        let profile = AgentProfile::parent(self.tool_scope());
+        let args = self.args(next, &profile.tools, resume);
+        let settings = settings_key(&next.model, &args);
+        if self.has_kept(&settings, resume) {
+            return Ok(());
+        }
+        let config = self.config_for(&next.model, args);
+        let process = start_headless_session(&self.root, &config).await?;
+        self.keep(KeptClaude {
+            process,
+            settings,
+            session: resume.map(str::to_string),
+        });
+        Ok(())
+    }
+
     async fn stream_turn(
         &self,
         req: &TurnRequest,
@@ -502,7 +648,15 @@ impl ClaudeCodeProvider {
         }
 
         let prompt = composed.prompt;
-        let config = self.config_for(&req.model, self.args(req, scope, resume));
+        let args = self.args(req, scope, resume);
+        let settings = settings_key(&req.model, &args);
+        let config = self.config_for(&req.model, args);
+        // A side chat's first turn forks its parent's session. The parent's
+        // process would answer in the parent instead.
+        let forking = matches!(
+            req.provider_session,
+            Some(ProviderSessionRef::ClaudeCodeFork { .. })
+        );
         let mut normalizer =
             ClaudeNormalizer::new(self.root.clone()).requesting_tools(&scope.allow);
         if let Some(session_id) = resume.filter(|_| {
@@ -554,9 +708,17 @@ impl ClaudeCodeProvider {
         // Dropped so the channel closes when the runner and responder are done.
         drop(tx);
 
+        let _running = self.running_in(resume.filter(|_| !forking));
+        let kept = (!forking)
+            .then(|| self.take_kept(&settings, resume))
+            .flatten();
+        let mut process = match kept {
+            Some(process) => process,
+            None => start_headless_session(&self.root, &config).await?,
+        };
         let outcome = {
-            let runner = run_headless_command_streaming(
-                &self.root,
+            let runner = run_headless_turn_on(
+                &mut process,
                 &config,
                 &prompt,
                 req.cancel.as_ref(),
@@ -681,6 +843,16 @@ impl ClaudeCodeProvider {
             })
             .unwrap_or_default();
 
+        // Only a turn that ended cleanly leaves a process worth keeping: it
+        // holds the session the chat resumes next.
+        if let Some(ProviderSessionRef::ClaudeCode { session_id, .. }) = &session {
+            self.keep(KeptClaude {
+                process,
+                settings,
+                session: Some(session_id.clone()),
+            });
+        }
+
         Ok(Completion {
             content: vec![json!({"type": "text", "text": answer})],
             stop_reason: Some("end_turn".into()),
@@ -749,6 +921,20 @@ fn report_stream_health(
             "[claude_code] the CLI answered from session {session_id}, which is not the one \
              requested; the session was not carried forward"
         );
+    }
+}
+
+/// A turn running in a session, which a warm-up leaves alone.
+struct RunningIn<'a> {
+    busy: &'a Mutex<HashSet<String>>,
+    session: Option<String>,
+}
+
+impl Drop for RunningIn<'_> {
+    fn drop(&mut self) {
+        if let (Some(session), Ok(mut busy)) = (&self.session, self.busy.lock()) {
+            busy.remove(session);
+        }
     }
 }
 
@@ -1038,18 +1224,19 @@ mod tests {
             stopper.cancel();
         });
         let mut sink = |_event| {};
-        let error = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            run_headless_command_streaming(
-                temp.path(),
+        let error = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            let mut process = start_headless_session(temp.path(), &config).await?;
+            run_headless_turn_on(
+                &mut process,
                 &config,
                 "long task",
                 Some(&cancel),
                 &mut sink,
                 Some(&mut responder),
                 None,
-            ),
-        )
+            )
+            .await
+        })
         .await
         .expect("a stop does not hang")
         .expect_err("a stopped turn is not a completed one");
@@ -1825,6 +2012,220 @@ mod tests {
         assert_eq!(
             next.provider_session, session,
             "the turn after a stop must resume the same session, not start a new one"
+        );
+    }
+
+    /// A provider whose CLI is the fixture kept open between turns, in a
+    /// project of its own. `marker` is what `zest-claude-turns` says.
+    fn kept_provider(marker: &str) -> (tempfile::TempDir, ClaudeCodeProvider) {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("zest-claude-turns"), marker).unwrap();
+        let provider = ClaudeCodeProvider::new(
+            "claude",
+            temp.path(),
+            crate::tools::external_agent::fixture_binary().to_string_lossy(),
+            None,
+            Vec::new(),
+            false,
+            ClaudeCodePermissionMode::Auto,
+            Vec::new(),
+            60,
+        )
+        .unwrap();
+        (temp, provider)
+    }
+
+    fn chat_message(text: &str, session: Option<&str>) -> TurnRequest {
+        TurnRequest {
+            model: "claude-fixture".into(),
+            system: None,
+            messages: vec![Message::user_text(text)],
+            tools: Vec::new(),
+            allow_tool_use: false,
+            max_tokens: 64,
+            effort: None,
+            thinking: false,
+            provider_session: session.map(|session_id| ProviderSessionRef::ClaudeCode {
+                session_id: session_id.into(),
+                model: "claude-fixture".into(),
+            }),
+            interaction: None,
+            cancel: None,
+        }
+    }
+
+    /// The reply and the session it was given in.
+    async fn reply_to(provider: &ClaudeCodeProvider, req: &TurnRequest) -> (String, String) {
+        let completion = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            provider.stream_turn(req, &mut |_| {}),
+        )
+        .await
+        .expect("the turn does not hang")
+        .expect("the turn completes");
+        let Some(ProviderSessionRef::ClaudeCode { session_id, .. }) = completion.provider_session
+        else {
+            panic!(
+                "the turn names its session: {:?}",
+                completion.provider_session
+            );
+        };
+        let text = completion.content[0]["text"].as_str().unwrap().to_string();
+        (text, session_id)
+    }
+
+    /// The arguments of every Claude Code process the fixture started, oldest first.
+    fn started(temp: &tempfile::TempDir) -> Vec<String> {
+        std::fs::read_to_string(temp.path().join("zest-claude-spawns.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn kept_sessions(provider: &ClaudeCodeProvider) -> Vec<Option<String>> {
+        provider
+            .kept
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.session.clone())
+            .collect()
+    }
+
+    /// The reported cost: every message started Claude Code again and had it
+    /// load the session, about 1.5 s before the model saw the prompt.
+    #[tokio::test]
+    async fn a_chats_next_message_goes_to_the_process_that_answered_the_last() {
+        let (temp, provider) = kept_provider("");
+        let (first, session) = reply_to(&provider, &chat_message("hello", None)).await;
+        let (second, _) = reply_to(&provider, &chat_message("again", Some(&session))).await;
+
+        let process = first.strip_prefix("turn 1 on ").expect("a first turn");
+        assert_eq!(second, format!("turn 2 on {process}"));
+        assert_eq!(started(&temp).len(), 1, "{:?}", started(&temp));
+    }
+
+    #[tokio::test]
+    async fn a_new_chats_first_message_uses_the_process_the_warm_up_started() {
+        let (temp, provider) = kept_provider("");
+        let next = chat_message("hello", None);
+        provider.warm_up(&next).await.unwrap();
+        assert_eq!(kept_sessions(&provider), vec![None]);
+        let (reply, _) = reply_to(&provider, &next).await;
+
+        assert_eq!(started(&temp).len(), 1, "{:?}", started(&temp));
+        assert!(reply.starts_with("turn 1 on "), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn a_reopened_chats_session_is_resumed_before_its_next_message() {
+        let (temp, provider) = kept_provider("");
+        let next = chat_message("again", Some("saved-1"));
+        provider.warm_up(&next).await.unwrap();
+        assert_eq!(kept_sessions(&provider), vec![Some("saved-1".to_string())]);
+        let (reply, session) = reply_to(&provider, &next).await;
+
+        let processes = started(&temp);
+        assert_eq!(processes.len(), 1, "{processes:?}");
+        assert!(processes[0].contains("--resume saved-1"), "{processes:?}");
+        assert_eq!(session, "saved-1");
+        assert!(reply.starts_with("turn 1 on "), "{reply}");
+    }
+
+    /// Model, effort, approval mode and tools are fixed when Claude Code
+    /// starts, so a message with other settings needs a process of its own,
+    /// and the one it replaces is stopped.
+    #[tokio::test]
+    async fn a_message_with_other_settings_resumes_the_session_in_a_new_process() {
+        let (temp, provider) = kept_provider("");
+        let (_, session) = reply_to(&provider, &chat_message("hello", None)).await;
+        let mut with_tools = chat_message("again", Some(&session));
+        with_tools.allow_tool_use = true;
+        let (reply, _) = reply_to(&provider, &with_tools).await;
+
+        let processes = started(&temp);
+        assert_eq!(processes.len(), 2, "{processes:?}");
+        assert!(
+            processes[1].contains(&format!("--resume {session}")),
+            "{processes:?}"
+        );
+        assert!(reply.starts_with("turn 1 on "), "{reply}");
+        assert_eq!(kept_sessions(&provider), vec![Some(session)]);
+    }
+
+    /// A side chat's first message forks the parent's session. The parent's
+    /// process would have answered in the parent.
+    #[tokio::test]
+    async fn a_side_chat_never_borrows_its_parents_process() {
+        let (temp, provider) = kept_provider("");
+        let (_, parent) = reply_to(&provider, &chat_message("hello", None)).await;
+        let mut side = chat_message("aside", None);
+        side.provider_session = Some(ProviderSessionRef::ClaudeCodeFork {
+            session_id: parent.clone(),
+            model: "claude-fixture".into(),
+        });
+        let (_, forked) = reply_to(&provider, &side).await;
+
+        let processes = started(&temp);
+        assert_eq!(processes.len(), 2, "{processes:?}");
+        assert!(processes[1].contains("--fork-session"), "{processes:?}");
+        assert_ne!(forked, parent);
+    }
+
+    #[tokio::test]
+    async fn a_process_that_exited_is_replaced_by_a_new_one() {
+        let (temp, provider) = kept_provider("exit_after=1");
+        let (_, session) = reply_to(&provider, &chat_message("hello", None)).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while provider.has_kept(
+            &settings_key(
+                "claude-fixture",
+                &provider.args(
+                    &chat_message("again", Some(&session)),
+                    &AgentProfile::parent(provider.tool_scope()).tools,
+                    Some(&session),
+                ),
+            ),
+            Some(&session),
+        ) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the fixture exits after its turn"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let (reply, _) = reply_to(&provider, &chat_message("again", Some(&session))).await;
+
+        assert_eq!(started(&temp).len(), 2, "{:?}", started(&temp));
+        assert!(reply.starts_with("turn 1 on "), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn a_warm_up_during_a_turn_in_that_session_starts_nothing() {
+        let (_temp, provider) = kept_provider("");
+        let _turn = provider.running_in(Some("saved-1"));
+        provider
+            .warm_up(&chat_message("", Some("saved-1")))
+            .await
+            .unwrap();
+
+        assert!(kept_sessions(&provider).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_project_keeps_at_most_three_processes_and_stops_the_oldest() {
+        let (_temp, provider) = kept_provider("");
+        for session in ["a", "b", "c", "d"] {
+            provider
+                .warm_up(&chat_message("", Some(session)))
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            kept_sessions(&provider),
+            vec![Some("b".into()), Some("c".into()), Some("d".into())]
         );
     }
 

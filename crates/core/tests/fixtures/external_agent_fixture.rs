@@ -147,6 +147,13 @@ fn fail_stdout() {
     std::process::exit(1);
 }
 
+/// A CLI that refuses its arguments, as an older Claude Code does a flag it
+/// does not know: a reason on stderr, exit 2, no result.
+fn exit_early() {
+    eprintln!("error: unknown option '--forward-subagent-text'");
+    std::process::exit(2);
+}
+
 fn wait_for_eof() {
     send(r#"{"type":"result","response":"finished"}"#);
     let stdin = io::stdin();
@@ -360,6 +367,66 @@ fn claude_cli(args: &[String]) {
     }
 }
 
+/// Claude Code kept open between turns, chosen by a `zest-claude-turns` file
+/// in the working directory. Every user message on stdin gets a
+/// `system:init`, a reply naming this process and the turn, and a `result`,
+/// until stdin closes. Each start is logged to `zest-claude-spawns.log`, one
+/// line of arguments per process; `exit_after=N` in the marker file makes
+/// it exit after N turns.
+fn claude_turns(args: &[String]) {
+    use std::io::Write as _;
+    let pid = std::process::id();
+    let resumed = args
+        .iter()
+        .position(|arg| arg == "--resume")
+        .map(|at| args[at + 1].clone());
+    let forked = args.iter().any(|arg| arg == "--fork-session");
+    let session = match resumed {
+        Some(id) if !forked => id,
+        _ => format!("s-{pid}"),
+    };
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("zest-claude-spawns.log")
+        .expect("open the spawn log");
+    writeln!(log, "{pid} {}", args.join(" ")).expect("log the spawn");
+    drop(log);
+    let exit_after = std::fs::read_to_string("zest-claude-turns")
+        .unwrap_or_default()
+        .trim()
+        .strip_prefix("exit_after=")
+        .and_then(|n| n.parse::<usize>().ok());
+
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let mut turns = 0;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        if !line.contains(r#""type":"user""#) {
+            continue;
+        }
+        turns += 1;
+        let reply = format!("turn {turns} on {pid}");
+        send(&format!(
+            r#"{{"type":"system","subtype":"init","session_id":"{session}","model":"claude-fixture"}}"#
+        ));
+        send(&format!(
+            r#"{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"{reply}"}}}}}}"#
+        ));
+        send(&format!(
+            r#"{{"type":"result","subtype":"success","is_error":false,"result":"{reply}","session_id":"{session}"}}"#
+        ));
+        if exit_after == Some(turns) {
+            return;
+        }
+    }
+}
+
 /// The text after `key` in a compact JSON line, up to the closing quote.
 fn string_after<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let start = line.find(key)? + key.len();
@@ -455,9 +522,13 @@ fn main() {
         Some("silent") => silent(),
         Some("fail_stdout") => fail_stdout(),
         Some("wait_for_eof") => wait_for_eof(),
+        Some("exit_early") => exit_early(),
         Some("stream_json_input") => stream_json_input(),
         Some("ask_then_result") => ask_then_result(),
         Some("acp") => acp(),
+        Some("--print") if std::path::Path::new("zest-claude-turns").is_file() => {
+            claude_turns(&args.collect::<Vec<_>>())
+        }
         Some("--print") => claude_cli(&args.collect::<Vec<_>>()),
         Some("app-server") => codex_app_server(),
         Some("codex_ignores_interrupt") => codex_ignores_interrupt(),

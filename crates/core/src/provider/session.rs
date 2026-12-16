@@ -244,6 +244,20 @@ impl JsonlProcess {
         self.stderr_tail()
     }
 
+    /// The stderr of a CLI that has exited, once its pipe has closed.
+    ///
+    /// Stderr is read on its own task, so right after the exit the tail can
+    /// still be missing what the CLI wrote last. A grandchild that inherited
+    /// the pipe can hold it open, so the wait is bounded.
+    pub async fn stderr_after_exit(&mut self) -> String {
+        if let Some(reader) = self.stderr_reader.as_mut() {
+            if timeout(EXIT_GRACE, reader).await.is_ok() {
+                self.stderr_reader = None;
+            }
+        }
+        self.stderr_tail()
+    }
+
     /// The stderr kept so far, without waiting for more.
     pub fn stderr_tail(&self) -> String {
         let bytes = self
