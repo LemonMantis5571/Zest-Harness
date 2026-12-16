@@ -13,6 +13,10 @@ a replacement for the commit history.
   read showed "sensitive content (hidden)"; they now read "Clicked “LAN”" and
   "Read the page". An approved command opened onto an empty "DIFF" box; it
   now shows its output.
+- A chat with a pasted photo no longer compacts itself at the next message.
+  Zest counted an image by its file size, so a 4 MB phone photo looked like a
+  million tokens and filled a 1M window such as DeepSeek's. An image now counts
+  about what a model reads from it.
 
 ## 0.6.0 stable - 2026-12-15
 
