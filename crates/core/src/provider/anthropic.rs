@@ -334,6 +334,26 @@ mod tests {
         assert!(provider.supports_prompt_cache());
     }
 
+    #[test]
+    fn only_openai_compatible_endpoints_review_auto_approvals() {
+        let claude = AnthropicProvider::new(
+            "anthropic".into(),
+            "k".into(),
+            crate::anthropic::types::DEFAULT_MODEL.to_string(),
+            Vec::new(),
+        )
+        .unwrap();
+        let deepseek = crate::provider::openai_compatible::OpenAiCompatibleProvider::new(
+            "deepseek",
+            "k".into(),
+            "https://api.deepseek.com/v1",
+            "deepseek-chat",
+        )
+        .unwrap();
+        assert!(!claude.reviews_auto_approvals());
+        assert!(deepseek.reviews_auto_approvals());
+    }
+
     /// Serializing the wire request is the only way to prove the shape the API
     /// actually receives, including that untouched fields stay absent.
     #[test]

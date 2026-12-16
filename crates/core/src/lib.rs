@@ -9,6 +9,7 @@ pub mod agent;
 mod alpha_prove;
 pub mod anthropic;
 pub mod auth;
+pub mod auto_review;
 pub mod bounded;
 pub mod btw;
 pub mod cancel;

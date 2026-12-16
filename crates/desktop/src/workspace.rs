@@ -4238,6 +4238,8 @@ pub fn launch_if_requested() -> bool {
     zest_core::usage::set_local_offset_minutes(chrono::Local::now().offset().local_minus_utc() / 60);
     crate::theme::application().run(move |cx| {
         crate::theme::load_fonts(cx);
+        // The installers tag their shortcuts with this ID (packaging/gpui/windows),
+        // so the taskbar groups these windows with them. Change both together.
         cx.set_app_identity("dev.zest.app", "Zest");
         cx.on_system_notification_response(|response, cx| {
             let Some((owner, chat)) = response.tag.split_once('/') else {

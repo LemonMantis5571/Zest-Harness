@@ -13,6 +13,7 @@ const steps = [
   ["Feature map tests", process.execPath, ["--test", "./scripts/feature-map.test.mjs"]],
   ["Feature map", process.execPath, ["./scripts/feature-map.mjs", "check"]],
   ["Desktop control CLI tests", process.execPath, ["--test", "./scripts/gpui-control.test.mjs"]],
+  ["Installer shortcut tests", process.execPath, ["--test", "./scripts/installer-shortcuts.test.mjs"]],
   ["Rust formatting", "cargo", ["fmt", "--all", "--", "--check"]],
   [
     "Rust clippy",

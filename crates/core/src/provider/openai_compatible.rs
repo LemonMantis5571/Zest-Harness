@@ -112,6 +112,10 @@ impl Provider for OpenAiCompatibleProvider {
         &self.id
     }
 
+    fn reviews_auto_approvals(&self) -> bool {
+        true
+    }
+
     fn default_model(&self) -> &str {
         &self.default_model
     }
