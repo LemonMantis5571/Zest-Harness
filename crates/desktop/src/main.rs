@@ -1297,6 +1297,13 @@ impl Render for Root {
             .key_context("Chat")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::copy))
+            // Files dragged in from Explorer attach like the paperclip's picks.
+            .when(self.native.is_some(), |d| {
+                d.drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgb(theme::selected_row())))
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                        this.attach_paths(paths.paths().to_vec(), cx);
+                    }))
+            })
             .size_full()
             .flex()
             .flex_col()
@@ -1620,6 +1627,34 @@ fn step_failed(m: &Msg) -> bool {
             matches!(status.as_str(), "error" | "failed")
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod drop_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn files_dropped_on_the_chat_are_attached() {
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("notes.txt");
+        std::fs::write(&note, "router log").unwrap();
+        let project = native::Project::open(dir.path().into(), true).unwrap();
+        let chat = native::Chat::new(project, zest_core::Thread::new());
+
+        let mut app = gpui::TestAppContext::single();
+        let window = app.open_window(size(px(800.), px(600.)), |w, cx| Root::open_chat(chat, w, cx));
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), &mut app);
+        cx.run_until_parked();
+        let position = point(px(400.), px(300.));
+        cx.simulate_event(FileDropEvent::Entered { position, paths: ExternalPaths([note].into_iter().collect()) });
+        cx.simulate_event(FileDropEvent::Submit { position });
+        cx.run_until_parked();
+
+        let names = window
+            .read_with(&app, |root, _| root.files.iter().map(|f| f.name.clone()).collect::<Vec<_>>())
+            .unwrap();
+        assert_eq!(names, ["notes.txt"]);
     }
 }
 

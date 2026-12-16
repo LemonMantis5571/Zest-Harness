@@ -7,6 +7,13 @@ a replacement for the commit history.
 
 ### Fixed
 
+- Dragging files or images from the file explorer onto a chat attaches them,
+  as the attach button does. Before, the drop did nothing.
+- Zest's taskbar icon stays after an upgrade. The MSI's shortcuts kept their
+  icon in a folder the next release deleted, so a pinned Zest showed a blank
+  page. Both installers now tag their shortcuts with the ID Zest's windows use,
+  and the MSI's shortcuts take their icon from the installed app. A pin that
+  is already blank needs to be unpinned and pinned again once.
 - A long question from the model wraps inside its card. It ran past the
   card's edge on one line, and so could a long choice.
 - A running turn folds its finished steps behind one "N steps" row as it
