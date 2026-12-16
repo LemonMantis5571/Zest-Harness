@@ -114,7 +114,7 @@ run it explicitly with the command above.
   the scan for each spawn stops at the next spawn or function.
 - The metacharacter check is the whole safety argument for auto-run; any new
   allowlist path must still spawn from argv, never a shell.
-- Command and job output is read as UTF-8, except on Windows when it is not UTF-8 and holds no UTF-8 letters: then it is in the console code page (`GetOEMCP`, 850 or 437 for Spanish and English Windows), which `cmd`, `ipconfig`, `netsh` and most older tools write. `console_text` in `capture.rs` decodes it, so "Configuración" no longer reads "Configuraci�n". Output with UTF-8 letters and bad bytes is UTF-8 cut short and stays UTF-8.
+- Command and job output is read as UTF-8, except on Windows when it is not UTF-8 and holds no UTF-8 letters: then it is in the console code page (`GetOEMCP`, 850 or 437 for Spanish and English Windows), which `cmd`, `ipconfig`, `netsh` and most older tools write. A few programs, such as `chcp`, write in the ANSI code page (`GetACP`, 1252) instead, so `console_text` in `capture.rs` reads the bytes in both and keeps the reading with more non-ASCII letters (`likelier_reading`, a tie keeps the console page). "Configuración" no longer reads "Configuraci�n", nor "Página" "Pßgina". Output with UTF-8 letters and bad bytes is UTF-8 cut short and stays UTF-8.
 - Dropping the timed-out future does not stop the process; the explicit job /
   tree kill does.
 - Reading one pipe to EOF before the other deadlocks (`cargo check` writes only

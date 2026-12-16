@@ -8,7 +8,8 @@ a replacement for the commit history.
 ### Fixed
 
 - On Windows, accented letters in command output read correctly. `ipconfig` on
-  a Spanish Windows showed "Configuraci�n"; it now shows "Configuración".
+  a Spanish Windows showed "Configuraci�n"; it now shows "Configuración". Output from
+  programs that write in the ANSI code page, such as `chcp`, reads right too.
 
 ## 0.6.0 stable - 2026-12-15
 

@@ -38,19 +38,40 @@ impl Captured {
 /// is not UTF-8 and holds no UTF-8 letters is in the console's code page: cmd's
 /// own messages, `ipconfig`, `netsh` and most tools older than Windows 10 write
 /// "Configuración" as `Configuraci\xA2n` in code page 850, which a UTF-8 decode
-/// shows as "Configuraci�n". Output that mixes UTF-8 letters with bad bytes
-/// is UTF-8 cut short, so it stays UTF-8.
+/// shows as "Configuraci�n". A few, such as `chcp`, write in the ANSI code
+/// page instead (`P\xE1gina` in 1252), so both readings are tried and the one
+/// with more letters wins. Output that mixes UTF-8 letters with bad bytes is
+/// UTF-8 cut short, so it stays UTF-8.
 pub fn console_text(bytes: &[u8]) -> String {
     if let Ok(text) = std::str::from_utf8(bytes) {
         return text.to_string();
     }
     #[cfg(windows)]
     if !has_utf8_letters(bytes) {
-        if let Some(text) = windows_code_page::decode(bytes, windows_code_page::oem()) {
+        let oem = windows_code_page::decode(bytes, windows_code_page::oem());
+        let ansi = windows_code_page::decode(bytes, windows_code_page::ansi());
+        if let Some(text) = likelier_reading(oem, ansi) {
             return text;
         }
     }
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Of two readings of the same bytes, the one where more of the non-ASCII
+/// characters are letters: "Página" over "Pßgina" or "P\u{2592}gina". A tie keeps
+/// the first, the console's own code page.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn likelier_reading(first: Option<String>, second: Option<String>) -> Option<String> {
+    let letters = |text: &str| {
+        text.chars()
+            .filter(|c| !c.is_ascii() && c.is_alphabetic())
+            .count()
+    };
+    match (first, second) {
+        (Some(first), Some(second)) if letters(&second) > letters(&first) => Some(second),
+        (Some(first), _) => Some(first),
+        (None, second) => second,
+    }
 }
 
 /// Whether the valid parts of `bytes` hold a character beyond ASCII.
@@ -64,6 +85,7 @@ pub(crate) mod windows_code_page {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetOEMCP() -> u32;
+        fn GetACP() -> u32;
         fn MultiByteToWideChar(
             code_page: u32,
             flags: u32,
@@ -77,6 +99,11 @@ pub(crate) mod windows_code_page {
     /// The code page console programs write in when no one has changed it.
     pub fn oem() -> u32 {
         unsafe { GetOEMCP() }
+    }
+
+    /// The code page a few console programs write in anyway, such as `chcp`.
+    pub fn ansi() -> u32 {
+        unsafe { GetACP() }
     }
 
     /// `bytes` read in `code_page`, or `None` if Windows cannot read them.
@@ -179,10 +206,44 @@ mod tests {
             Some("Configuración IP de Windows")
         );
         assert!(!has_utf8_letters(b"Configuraci\xA2n"));
+        // `chcp` writes in the ANSI code page while `ipconfig` uses the console's.
+        let read = |bytes: &[u8]| {
+            likelier_reading(
+                windows_code_page::decode(bytes, 850),
+                windows_code_page::decode(bytes, 1252),
+            )
+        };
+        assert_eq!(
+            read(b"P\xE1gina de c\xF3digos activa: 850").as_deref(),
+            Some("Página de códigos activa: 850")
+        );
+        assert_eq!(
+            read(b"Configuraci\xA2n IP de Windows").as_deref(),
+            Some("Configuración IP de Windows")
+        );
+        assert_eq!(read(b"Gr\x94\xE1e").as_deref(), Some("Größe"));
         // On this machine's own code page, whatever it is, nothing is lost.
         if !matches!(windows_code_page::oem(), 65001) {
             assert!(!console_text(b"Configuraci\xA2n").contains('\u{FFFD}'));
         }
+    }
+
+    #[test]
+    fn the_reading_with_more_letters_wins_and_a_tie_keeps_the_console_page() {
+        let some = |text: &str| Some(text.to_string());
+        assert_eq!(
+            likelier_reading(some("Pßgina c¾digos"), some("Página códigos")),
+            some("Página códigos")
+        );
+        assert_eq!(
+            likelier_reading(some("Configuración"), some("Configuraci¢n")),
+            some("Configuración")
+        );
+        assert_eq!(
+            likelier_reading(some("a\u{2592}b"), some("a\u{2593}b")),
+            some("a\u{2592}b")
+        );
+        assert_eq!(likelier_reading(None, some("Página")), some("Página"));
     }
 
     async fn through_pipe(write: Vec<u8>, limit: usize) -> Captured {
