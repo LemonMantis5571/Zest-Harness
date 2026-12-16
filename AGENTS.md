@@ -32,8 +32,9 @@ On Windows, use the control CLI instead of writing a throwaway automation
 script. It launches the release app (an offline demo project unless you pass
 `--project`), answers in JSON, and collects panics and errors from the app's
 output. It drives the window only through UI Automation patterns, never
-simulated keystrokes, and starts the app with `--no-focus` so it does not take
-focus from whatever else is on screen.
+simulated keystrokes, and starts the app with `--no-focus`, which opens it
+behind other windows and never activates it. Each reply's `foreground` says
+whether the window in front stayed the same, and a command fails if Zest took it.
 
 ```bash
 node scripts/gpui-control.mjs doctor             # what is built and running, with fixes

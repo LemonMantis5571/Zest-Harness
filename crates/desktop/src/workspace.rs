@@ -20,6 +20,7 @@ mod mcp;
 mod providers;
 mod launcher;
 mod background;
+mod no_focus;
 mod advisor;
 mod activity;
 mod review;
@@ -4090,6 +4091,10 @@ fn open_path_in_editor(path: &std::path::Path, line: Option<usize>) -> Result<()
 /// Set by `--no-focus`: windows open without taking focus from the app the user is in.
 static NO_FOCUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+fn no_focus() -> bool {
+    NO_FOCUS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn open_window(path: PathBuf, demo: bool, test: bool, cx: &mut App) -> Result<(), String> {
     let project = Project::open(path, demo).map_err(|e| e.to_string())?;
     if !demo && !test {
@@ -4110,8 +4115,11 @@ fn open_project_window(
                     if ws.project.path != project.path {
                         return false;
                     }
-                    window.activate_window();
-                    cx.activate(true);
+                    // activate_window presses Alt in whatever app has the keyboard.
+                    if !no_focus() {
+                        window.activate_window();
+                        cx.activate(true);
+                    }
                     true
                 })
                 .unwrap_or(false)
@@ -4125,14 +4133,20 @@ fn open_project_window(
         .open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                focus: !test && !NO_FOCUS.load(std::sync::atomic::Ordering::Relaxed),
+                focus: !test && !no_focus(),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Zest".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
             },
-            |w, cx| cx.new(|cx| Workspace::new(project, w, cx)),
+            |w, cx| {
+                // Before the first frame, so the window never shows on top of the user's.
+                if no_focus() {
+                    no_focus::keep_in_background(w);
+                }
+                cx.new(|cx| Workspace::new(project, w, cx))
+            },
         )
         .map_err(|e| e.to_string())?;
     if test {
@@ -4267,7 +4281,8 @@ pub fn launch_if_requested() -> bool {
             eprintln!("Could not open project: {e}");
             std::process::exit(1);
         }
-        if !test {
+        // On macOS this brings the app forward; on Windows it does nothing.
+        if !test && !no_focus() {
             cx.activate(true);
         }
     });

@@ -3,6 +3,7 @@ use super::*;
 // Run the same external worker and independent reviewer as the coordinator integration tests.
 fn fixture(root: &std::path::Path) -> tempfile::TempDir {
     use std::process::Command;
+    use zest_core::process_job::HideConsoleWindow;
     let bin = tempfile::tempdir().unwrap();
     let exe = bin
         .path()
@@ -10,6 +11,7 @@ fn fixture(root: &std::path::Path) -> tempfile::TempDir {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../crates/core/tests/fixtures/external_agent_fixture.rs");
     let result = Command::new("rustc")
+        .hide_console_window()
         .arg("--edition=2021")
         .arg(source)
         .arg("-o")
@@ -37,6 +39,7 @@ fn fixture(root: &std::path::Path) -> tempfile::TempDir {
         ],
     ] {
         let result = Command::new("git")
+            .hide_console_window()
             .args(args)
             .current_dir(root)
             .output()
