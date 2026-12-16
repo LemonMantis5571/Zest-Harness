@@ -7,6 +7,9 @@ a replacement for the commit history.
 
 ### Fixed
 
+- On Windows, accented letters in command output read correctly. `ipconfig` on
+  a Spanish Windows showed "Configuraci�n"; it now shows "Configuración". Output from
+  programs that write in the ANSI code page, such as `chcp`, reads right too.
 - Command and browser steps in a chat say what they did. A command's row
   showed `cwd: C:\Users\...` and its whole output on one line; it now shows the
   command. A browser step showed the clicked element as JSON, and each page

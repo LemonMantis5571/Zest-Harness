@@ -1053,8 +1053,8 @@ async fn probe_ready_url(raw: &str) -> bool {
 /// the middle elided if it is long.
 fn render_output(command: &str, code: Option<i32>, stdout: &Captured, stderr: &Captured) -> String {
     let mut combined = String::new();
-    let out = String::from_utf8_lossy(&stdout.bytes);
-    let err = String::from_utf8_lossy(&stderr.bytes);
+    let out = stdout.to_lossy_string();
+    let err = stderr.to_lossy_string();
     if !out.trim().is_empty() {
         combined.push_str(&out);
     }
