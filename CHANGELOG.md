@@ -5,6 +5,11 @@ a replacement for the commit history.
 
 ## Unreleased
 
+### Fixed
+
+- A long question from the model wraps inside its card. It ran past the
+  card's edge on one line, and so could a long choice.
+
 ## 0.6.0 stable - 2026-12-15
 
 ### Fixed

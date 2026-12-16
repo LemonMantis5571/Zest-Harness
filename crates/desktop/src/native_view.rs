@@ -5,12 +5,79 @@ use zest_core::{StoredMessage, ThreadInputTarget, thread::AssistantStep};
 
 pub struct ChatChanged;
 
+/// A card's heading: its icon, then text that wraps inside the card. A question
+/// from a model can run to two or three sentences, and on one line it ran past
+/// the card's edge.
+fn card_heading(icon: crate::theme::Icon, color: u32, text: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap_2()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(div().flex_none().pt(px(2.)).child(crate::theme::icon(icon, 14.).text_color(rgb(color))))
+        .child(div().flex_1().min_w_0().child(text.into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         HashMap, StoredMessage, active_at_mention, append_saved_rows, collect_workspace_paths,
         filter_mention_paths, parse_local_file_ref, session_parts, Trace, TraceKind,
     };
+
+    type Seen = std::rc::Rc<std::cell::RefCell<HashMap<&'static str, gpui::Bounds<gpui::Pixels>>>>;
+
+    struct NarrowCard(Seen);
+
+    const LONG: &str = "La página del router (http://192.168.0.1) ya está abierta en la ventana del navegador y está en la pantalla de inicio de sesión. ¿Ya entraste?";
+
+    /// A layer over its parent that records where the parent was laid out.
+    fn measure(seen: &Seen, name: &'static str) -> impl gpui::IntoElement {
+        use gpui::Styled;
+        let seen = seen.clone();
+        gpui::canvas(move |bounds, _, _| { seen.borrow_mut().insert(name, bounds); }, |_, _, _, _| {})
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+    }
+
+    impl gpui::Render for NarrowCard {
+        fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+            use crate::ui::{self, Variant};
+            use gpui::{ParentElement, Styled, div, px};
+            div()
+                .w(px(320.))
+                .flex()
+                .flex_col()
+                .child(
+                    super::card_heading(crate::theme::Icon::CircleQuestionMark, 0, LONG)
+                        .relative()
+                        .child(measure(&self.0, "heading")),
+                )
+                .child(
+                    div().flex().flex_wrap().child(
+                        ui::wrapping(ui::button("choice", Variant::Outline, None, LONG, |_, _, _| {}))
+                            .relative()
+                            .child(measure(&self.0, "choice")),
+                    ),
+                )
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_long_question_and_its_choices_wrap_inside_the_card() {
+        let seen = Seen::default();
+        let mut app = gpui::TestAppContext::single();
+        let card = seen.clone();
+        let (_, cx) = app.add_window_view(move |_, _| NarrowCard(card));
+        cx.run_until_parked();
+        for name in ["heading", "choice"] {
+            let bounds = *seen.borrow().get(name).expect(name);
+            assert!(bounds.right() <= gpui::px(320.), "{name} runs past the card: {bounds:?}");
+            assert!(bounds.size.height >= gpui::px(40.), "{name} stays on one line: {bounds:?}");
+        }
+    }
 
     #[test]
     fn parse_local_file_ref_resolves_relative_and_file_urls_with_lines() {
@@ -1161,15 +1228,7 @@ impl Root {
                     allow_session,
                 } => {
                     box_ = box_
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(theme::icon(Icon::ShieldCheck, 14.).text_color(rgb(theme::WARNING)))
-                                .child(title.clone()),
-                        )
+                        .child(card_heading(Icon::ShieldCheck, theme::WARNING, title.clone()))
                         .child(
                             div()
                                 .id("approval-preview")
@@ -1202,22 +1261,14 @@ impl Root {
                     choices,
                     multiple,
                 } => {
-                    box_ = box_.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(theme::icon(Icon::CircleQuestionMark, 14.).text_color(rgb(theme::link())))
-                            .child(prompt.clone()),
-                    );
+                    box_ = box_.child(card_heading(Icon::CircleQuestionMark, theme::link(), prompt.clone()));
                     let mut buttons = div().flex().flex_wrap().gap(px(6.));
                     for (index, choice) in choices.iter().enumerate() {
                         let choice = choice.clone();
                         let multi = *multiple;
                         let picked = card.selected.contains(&choice);
                         let label = if picked { format!("✓ {choice}") } else { choice.clone() };
-                        buttons = buttons.child(ui::button(
+                        buttons = buttons.child(ui::wrapping(ui::button(
                             ("choice", index),
                             if picked { Variant::Secondary } else { Variant::Outline },
                             None,
@@ -1235,7 +1286,7 @@ impl Root {
                                     r.respond(Response::Answer(vec![choice.clone()]), cx);
                                 }
                             }),
-                        ));
+                        )));
                     }
                     if *multiple && !card.selected.is_empty() {
                         buttons = buttons.child(ui::button("answer", Variant::Primary, None, "Submit choices", cx.listener(|r, _, _, cx| {
