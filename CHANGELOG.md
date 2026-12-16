@@ -7,6 +7,8 @@ a replacement for the commit history.
 
 ### Fixed
 
+- A running turn folds its finished steps behind one "N steps" row as it
+  goes. A turn that ran 30 commands showed 30 rows until it ended.
 - On Windows, accented letters in command output read correctly. `ipconfig` on
   a Spanish Windows showed "Configuraci�n"; it now shows "Configuración". Output from
   programs that write in the ANSI code page, such as `chcp`, reads right too.
