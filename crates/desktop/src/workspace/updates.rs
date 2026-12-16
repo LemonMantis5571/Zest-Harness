@@ -110,9 +110,9 @@ impl Workspace {
             UpdateState::Installing(update) => (update, true),
         };
         let (detail, action) = match update.install {
-            Install::Setup => ("Installs and restarts Zest", "Update"),
-            Install::Msi => ("Windows asks to install it", "Update"),
-            Install::Other => ("From the download page", "Download"),
+            Install::Setup => ("Restarts Zest", "Update"),
+            Install::Msi => ("Windows asks first", "Update"),
+            Install::Other => ("Download page", "Download"),
         };
         let action = if installing { "Updating…" } else { action };
         Some(
@@ -137,6 +137,7 @@ impl Workspace {
                         .flex_col()
                         .child(
                             div()
+                                .truncate()
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(format!("Zest {} is out", update.version)),
