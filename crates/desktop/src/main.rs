@@ -24,6 +24,7 @@ mod md;
 mod seed;
 mod view;
 mod wv;
+mod updater;
 mod browser_pane;
 mod web_content;
 mod web_window;

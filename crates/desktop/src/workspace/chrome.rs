@@ -850,6 +850,7 @@ impl Workspace {
             .border_color(rgb(theme::sidebar_line()))
             .child(top)
             .child(body)
+            .children(self.update_row(cx))
             .child(footer)
             .into_any_element()
     }

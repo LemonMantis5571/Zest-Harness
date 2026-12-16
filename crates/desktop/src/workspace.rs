@@ -12,6 +12,7 @@ mod chrome;
 mod profile;
 mod recent;
 mod extras;
+mod updates;
 mod wallpaper;
 mod projects;
 mod toasts;
@@ -159,6 +160,8 @@ pub struct Workspace {
     board: board::Board,
     projects: projects::ProjectPanels,
     extras: extras::Extras,
+    update: updates::UpdateState,
+    update_watch: Option<Task<()>>,
     wallpaper: wallpaper::Background,
     chats: HashMap<String, Entity<Root>>,
     draft_ids: Vec<String>,
@@ -342,6 +345,8 @@ impl Workspace {
             board,
             projects: projects::ProjectPanels::default(),
             extras: extras::Extras::default(),
+            update: updates::UpdateState::default(),
+            update_watch: None,
             wallpaper: wallpaper::Background::default(),
             project,
             chats: HashMap::new(),
@@ -422,6 +427,7 @@ impl Workspace {
         }
         (ws.profile.name, ws.profile.avatar) = profile::load_user();
         ws.load_extras(cx);
+        ws.watch_updates(cx);
         ws.watch_pages(cx);
         ws.load_wallpaper(cx);
         ws

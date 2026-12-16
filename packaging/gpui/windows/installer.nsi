@@ -6,6 +6,7 @@ OutFile "${Output}"
 InstallDir "$LOCALAPPDATA\Zest"
 InstallDirRegKey HKCU "Software\zest\Zest" ""
 RequestExecutionLevel user
+!include "FileFunc.nsh"
 SetCompressor /SOLID lzma
 VIProductVersion "${NumericVersion}.0"
 VIAddVersionKey /LANG=1033 "ProductName" "Zest"
@@ -30,6 +31,7 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "Zest contributors"
 Section "Zest"
   SetRegView 64
   SetOutPath "$INSTDIR"
+  Call WaitForZest
   File /oname=zest-desktop.exe "${Binary}"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   CreateShortcut "$SMPROGRAMS\Zest.lnk" "$INSTDIR\zest-desktop.exe" "--launcher"
@@ -56,3 +58,30 @@ Section "Uninstall"
   DeleteRegKey HKCU "${UninstallKey}"
   DeleteRegKey HKCU "Software\zest\Zest"
 SectionEnd
+
+; Zest's own updater starts this setup as Zest quits. Wait up to 20 s until
+; the old program can be replaced.
+Function WaitForZest
+  StrCpy $R0 0
+  wait:
+    IfFileExists "$INSTDIR\zest-desktop.exe" 0 done
+    ClearErrors
+    FileOpen $R1 "$INSTDIR\zest-desktop.exe" a
+    IfErrors 0 opened
+    IntOp $R0 $R0 + 1
+    IntCmp $R0 100 done 0 done
+    Sleep 200
+    Goto wait
+  opened:
+    FileClose $R1
+  done:
+FunctionEnd
+
+; `/relaunch` (from the updater) starts Zest again when the setup is done.
+Function .onInstSuccess
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/relaunch" $R1
+  IfErrors +2 0
+  Exec '"$INSTDIR\zest-desktop.exe" --launcher'
+FunctionEnd

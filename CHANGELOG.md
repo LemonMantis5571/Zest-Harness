@@ -7,6 +7,12 @@ a replacement for the commit history.
 
 ### Added
 
+- Zest updates itself. When a newer release is out, a row above your profile
+  offers it; Update downloads the installer, checks its SHA256 against the
+  release, installs, and restarts Zest. The per-machine MSI asks Windows for
+  permission. On Linux the AppImage replaces itself, and the .deb and .rpm ask
+  for your password and install through apt, dnf, zypper or rpm. The check is
+  one anonymous request to GitHub, at launch and every 12 hours.
 - Auto on an OpenAI-compatible provider such as DeepSeek now works like
   Claude's Auto: the chat's model reviews each command or browser action that
   would ask, runs the safe steps toward what you asked without a card, and still
