@@ -11,6 +11,11 @@ a replacement for the commit history.
   beside the chat, instead of a window of its own. It opens there when the
   agent starts browsing, and you can click and type in it.
 
+### Changed
+
+- The sidebar is narrower (224 px), and the chat keeps at least 420 px beside
+  the Workbench, so the composer and the browser both have room.
+
 ## 0.6.0 stable - 2026-12-15
 
 ### Fixed

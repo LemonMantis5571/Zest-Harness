@@ -8,7 +8,7 @@ use crate::theme::{Icon, alpha};
 
 /// Narrowest the panel and the chat beside it may get.
 const MIN_DOCK: f32 = 340.;
-const MIN_CHAT: f32 = 380.;
+const MIN_CHAT: f32 = 420.;
 pub(super) const DEFAULT_DOCK: f32 = 520.;
 
 /// What a drag on the panel's edge carries.
