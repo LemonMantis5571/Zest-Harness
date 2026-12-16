@@ -17,16 +17,28 @@
       <Directory Id="ProgramFiles64Folder">
         <Directory Id="INSTALLDIR" Name="Zest">
           <Component Id="Program" Guid="*" Win64="yes">
-            <File Id="ZestExe" Source="$(var.Binary)" Name="zest-desktop.exe" KeyPath="yes">
-              <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="Zest" Arguments="--launcher" Advertise="yes" Icon="ZestIcon.exe"/>
-              <Shortcut Id="DesktopShortcut" Directory="DesktopFolder" Name="Zest" Arguments="--launcher" Advertise="yes" Icon="ZestIcon.exe"/>
-            </File>
+            <File Id="ZestExe" Source="$(var.Binary)" Name="zest-desktop.exe" KeyPath="yes"/>
+          </Component>
+          <!-- Plain shortcuts, so their icon comes from the installed exe. An
+               advertised shortcut's icon lives in a folder named after the
+               release, which the next upgrade deletes, so a taskbar pin made
+               from it went blank. The ID is the one Zest's windows set, so they
+               group with the shortcut and with pins made from it. Plain
+               shortcuts need a per-user key path of their own (ICE43). -->
+          <Component Id="Shortcuts" Guid="{AC3CDDC8-9FF0-4E9B-90FA-D38C1705B4B4}" Win64="yes">
+            <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="Zest" Target="[INSTALLDIR]zest-desktop.exe" Arguments="--launcher" WorkingDirectory="INSTALLDIR">
+              <ShortcutProperty Key="System.AppUserModel.ID" Value="dev.zest.app"/>
+            </Shortcut>
+            <Shortcut Id="DesktopShortcut" Directory="DesktopFolder" Name="Zest" Target="[INSTALLDIR]zest-desktop.exe" Arguments="--launcher" WorkingDirectory="INSTALLDIR">
+              <ShortcutProperty Key="System.AppUserModel.ID" Value="dev.zest.app"/>
+            </Shortcut>
+            <RegistryValue Root="HKCU" Key="Software\zest\Zest" Name="Shortcuts" Type="integer" Value="1" KeyPath="yes"/>
           </Component>
         </Directory>
       </Directory>
       <Directory Id="DesktopFolder"/>
       <Directory Id="ProgramMenuFolder"/>
     </Directory>
-    <Feature Id="Application" Title="Zest" Level="1"><ComponentRef Id="Program"/></Feature>
+    <Feature Id="Application" Title="Zest" Level="1"><ComponentRef Id="Program"/><ComponentRef Id="Shortcuts"/></Feature>
   </Product>
 </Wix>

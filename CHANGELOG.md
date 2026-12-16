@@ -5,6 +5,14 @@ a replacement for the commit history.
 
 ## Unreleased
 
+### Fixed
+
+- Zest's taskbar icon stays after an upgrade. The MSI's shortcuts kept their
+  icon in a folder the next release deleted, so a pinned Zest showed a blank
+  page. Both installers now tag their shortcuts with the ID Zest's windows use,
+  and the MSI's shortcuts take their icon from the installed app. A pin that
+  is already blank needs to be unpinned and pinned again once.
+
 ## 0.6.0 stable - 2026-12-15
 
 ### Fixed
