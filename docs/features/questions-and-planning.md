@@ -33,6 +33,10 @@ verify:
   clicks toggle choices (marked with ✓) and "Submit choices" sends them, joined
   with newlines. The "Type an answer and press Enter" field sends a free-text
   answer. "Dismiss" answers nothing and the tool fails with "Question dismissed".
+- A card's heading (the question, or the approval's title) wraps inside the card,
+  and so does a choice longer than the card is wide (`card_heading` in
+  `native_view.rs`, `ui::wrapping`). A model's question can run to two or three
+  sentences, and on one line it ran past the card's edge.
 - Approval and question cards are shown one at a time, in the order they
   arrived. When the turn ends, any card still open is dropped, which denies it.
 - Plan mode (Customize > Models > Tool permissions > `plan`; the status line

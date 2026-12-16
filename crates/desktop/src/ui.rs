@@ -191,8 +191,20 @@ pub fn button(
                 d.child(icon(g, 14.).text_color(rgb(color)))
             }
         })
-        .child(label)
+        // In a box that can shrink, so a `wrapping` button wraps its label.
+        .child(div().min_w_0().child(label))
         .on_click(click)
+}
+
+/// A button whose label wraps onto more lines when it is wider than its row,
+/// such as a choice a model wrote as a whole sentence.
+pub fn wrapping(button: Stateful<Div>) -> Stateful<Div> {
+    button
+        .max_w_full()
+        .h_auto()
+        .min_h(px(28.))
+        .py(px(5.))
+        .whitespace_normal()
 }
 
 /// Bordered surface used for panels, cards and the composer.
