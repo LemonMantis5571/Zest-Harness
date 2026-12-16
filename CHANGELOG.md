@@ -15,6 +15,9 @@ a replacement for the commit history.
 - The model picker and the model chip say whether a model runs through the
   Codex CLI or your ChatGPT account. Both list the same GPT models, and the
   rows looked the same once their heading scrolled away.
+- The project a window has open can be removed from Zest too. Its row in the
+  sidebar has the same **Remove from Zest** button as the other projects; the
+  window then opens your next recent project, or the start screen.
 - A Claude Code chat whose saved session is gone could still fail with
   "provider stdin failed: Broken pipe" instead of starting a new session, when
   the CLI exited before Zest sent the message.
