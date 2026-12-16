@@ -3300,6 +3300,24 @@ pub(super) fn provider_display_name(id: &str, cfg: &zest_core::ProviderConfig) -
     }
 }
 
+/// How a provider reaches its models, for the line under its name in the model picker. Two
+/// providers can list the same model: Codex CLI and a ChatGPT account both offer GPT models.
+pub(super) fn provider_route(cfg: &zest_core::ProviderConfig) -> &'static str {
+    match cfg {
+        zest_core::ProviderConfig::ClaudeCode { .. } => {
+            "Runs the claude command on this computer, with its sign-in"
+        }
+        zest_core::ProviderConfig::CodexCli { .. } => {
+            "Runs the codex command on this computer, with its sign-in"
+        }
+        zest_core::ProviderConfig::CodexOAuth { .. } => {
+            "Your ChatGPT account, called directly by Zest"
+        }
+        zest_core::ProviderConfig::Anthropic { .. } => "Your Anthropic API key, called directly",
+        zest_core::ProviderConfig::OpenaiCompatible { .. } => "An API key, called directly",
+    }
+}
+
 #[cfg(test)]
 mod history_tests {
     use super::{HashMap, Thread, merge_history};

@@ -12,6 +12,9 @@ a replacement for the commit history.
   message and 2–3 s after that. Zest started Codex again for every message and
   reopened the chat's thread. It now keeps Codex running while the project is
   open, and starts it and opens the chat's thread when you open the chat.
+- The model picker and the model chip say whether a model runs through the
+  Codex CLI or your ChatGPT account. Both list the same GPT models, and the
+  rows looked the same once their heading scrolled away.
 - Claude Code replies come sooner. A short reply took 7–9 s; in a timed run it
   now took 3.4 s for a chat's first message and 1.5 s for the next. Zest
   started Claude Code again for every message and had it reload the session.

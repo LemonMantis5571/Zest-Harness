@@ -1454,11 +1454,19 @@ impl Root {
             Some(effort) => format!("{model} · {effort}"),
             None => model,
         };
+        // Codex CLI and a ChatGPT account run the same models; the chip says which one this is.
+        let provider_name = provider_config
+            .as_ref()
+            .map(|cfg| crate::workspace::provider_display_name(&provider_id, cfg));
+        let chip_name = match &provider_name {
+            Some(name) => format!("Model: {model_label}, {name}"),
+            None => format!("Model: {model_label}"),
+        };
         left = left.child(
             div()
                 .id("choose-model")
                 .role(Role::Button)
-                .aria_label(SharedString::from(format!("Model: {model_label}")))
+                .aria_label(SharedString::from(chip_name))
                 .tab_index(0)
                 .cursor_pointer()
                 .min_h(px(28.))
@@ -1487,6 +1495,15 @@ impl Root {
                 )
                 .child(theme::provider_icon_for(&provider_id, provider_config.as_ref(), 14.))
                 .child(div().max_w(px(220.)).truncate().child(model_label))
+                .when_some(provider_name, |d, name| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(rgb(theme::muted_foreground()))
+                            .child(name),
+                    )
+                })
                 .child(theme::icon(Icon::ChevronDown, 12.).opacity(0.6))
                 .on_click(cx.listener(|_, event: &ClickEvent, _, cx| {
                     cx.emit(ChooseModel(Some(event.position())))

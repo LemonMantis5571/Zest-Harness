@@ -25,9 +25,11 @@ Catalogues come from the provider drivers in
 ## Behavior
 
 - The composer toolbar has a model chip (`choose-model`, accessible name
-  "Model: <model>") that shows the model part of the chat's session line and
-  the effort, with the provider's mark (chosen by its kind when the id names
-  no brand). Clicking it, or sending exactly `/model`, opens the model picker
+  "Model: <model>, <provider>") that shows the model part of the chat's
+  session line and the effort, with the provider's mark (chosen by its kind
+  when the id names no brand) and, in muted text, the provider's name ("Codex
+  CLI", "ChatGPT", `provider_display_name`): Codex CLI and a ChatGPT account
+  run the same models, so the model alone does not say which one answers. Clicking it, or sending exactly `/model`, opens the model picker
   just above the chip; it stays on the chip when the window is maximized or
   resized. Clicking the chip again,
   a click outside or Escape closes it and puts the focus back in the message
@@ -45,8 +47,13 @@ Catalogues come from the provider drivers in
   - a search field ("Search models and providers"), focused on open;
   - the list box "Model": every configured provider's models, under a heading
     with the provider's icon, name, id and a CLI tag when a vendor CLI runs
-    it. Rows show the model id, "default" on the provider's default model, a
-    warning icon when the CLI is too old, and a check on the current model.
+    it, and a line saying how the provider reaches its models
+    (`provider_route`: "Runs the codex command on this computer, with its
+    sign-in", "Your ChatGPT account, called directly by Zest", …). Rows show
+    the model id, the provider's name when another provider lists the same
+    model (`shared_models`, so a row still says whose it is once its heading
+    has scrolled away), "default" on the provider's default model, a warning
+    icon when the CLI is too old, and a check on the current model.
     "No models match your search." when nothing matches;
   - the effort track "Effort" when the current model has efforts: Default,
     then the model's efforts, as radio buttons ("Effort high"); the track
