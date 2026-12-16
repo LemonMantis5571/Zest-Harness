@@ -511,6 +511,26 @@ impl Agent {
         self.turn_usage.clone()
     }
 
+    /// Lets the provider get ready for this chat's next turn before it is sent, so the turn
+    /// does not wait for it: the Codex app-server starts and opens the chat's thread. The
+    /// request is the one the turn will send, without its messages.
+    pub async fn warm_up(&self) -> Result<()> {
+        let next = TurnRequest {
+            model: self.model.clone(),
+            system: self.system.clone(),
+            messages: Vec::new(),
+            tools: self.tools_for_model(),
+            allow_tool_use: true,
+            max_tokens: self.max_tokens,
+            effort: self.effort_for_model(),
+            thinking: true,
+            provider_session: self.provider_session.clone(),
+            interaction: self.provider_interaction.clone(),
+            cancel: None,
+        };
+        self.provider.warm_up(&next).await
+    }
+
     /// Registered tool names (stable order). Used to assert worker-tool wiring.
     pub fn tool_names(&self) -> Vec<&str> {
         self.tools.names()
