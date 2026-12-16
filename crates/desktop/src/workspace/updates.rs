@@ -78,18 +78,16 @@ impl Workspace {
         self.update = UpdateState::Installing(update.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let install = update.install;
-            let download = {
+            let task = {
                 let update = update.clone();
-                crate::native::executor().spawn(async move { updater::download(&update).await })
+                crate::native::executor().spawn(async move {
+                    let file = updater::download(&update).await?;
+                    updater::install(&file, update.install).await
+                })
             };
-            let result = download
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|downloaded| downloaded)
-                .and_then(|installer| updater::run(&installer, install));
+            let result = task.await.map_err(|e| e.to_string()).and_then(|installed| installed);
             let _ = this.update(cx, |ws, cx| match result {
-                // The installer replaces Zest once it has quit.
+                // The installer, or the restart waiting for this process, takes over.
                 Ok(()) => cx.quit(),
                 Err(error) => {
                     ws.update = UpdateState::Ready(update);
@@ -110,8 +108,9 @@ impl Workspace {
             UpdateState::Installing(update) => (update, true),
         };
         let (detail, action) = match update.install {
-            Install::Setup => ("Restarts Zest", "Update"),
+            Install::Setup | Install::AppImage => ("Restarts Zest", "Update"),
             Install::Msi => ("Windows asks first", "Update"),
+            Install::Deb | Install::Rpm => ("Asks for your password", "Update"),
             Install::Other => ("Download page", "Download"),
         };
         let action = if installing { "Updating…" } else { action };
