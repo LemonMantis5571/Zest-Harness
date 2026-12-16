@@ -829,6 +829,7 @@ impl Root {
         let chat = self.native.as_ref().unwrap();
         let t = chat.thread.lock().unwrap();
         let (row, message) = self.native_start.take().unwrap_or((0, 0));
+        self.live_fold = None;
         let old_len = self.msgs.len();
         self.msgs.truncate(row);
         if row == 0 {
@@ -893,13 +894,19 @@ impl Root {
         let key = format!("provider/{id}");
         let row = recorded("Provider", &status, title, Doc::default());
         if let Some((_, ix, _)) = self.tools.iter().find(|(k, _, _)| k == &key) {
-            self.msgs[*ix] = row;
-            self.list.remeasure_items(*ix..*ix + 1);
+            let ix = *ix;
+            // A folded step keeps its place behind the fold.
+            let hidden = self.msgs[ix].hidden;
+            self.msgs[ix] = row;
+            self.msgs[ix].hidden = hidden;
+            self.list.remeasure_items(ix..ix + 1);
         } else {
             self.finish_think();
+            self.begin_step();
             let ix = self.push(row);
             self.tools.push((key, ix, Instant::now()));
         }
+        self.refold_live();
     }
 
     fn accept_submission(&mut self, text: &str, images: &[Arc<Image>]) -> zest_core::Result<()> {

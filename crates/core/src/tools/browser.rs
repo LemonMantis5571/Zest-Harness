@@ -87,6 +87,15 @@ impl BrowserLocator {
     }
 
     /// Compact, non-secret label for an approval card.
+    /// The element as a person would point at it: its name or text, else
+    /// the selector.
+    fn row_label(&self) -> String {
+        match self.name.as_deref().or(self.text.as_deref()) {
+            Some(label) if !label.trim().is_empty() => format!("“{}”", label.trim()),
+            _ => self.describe(),
+        }
+    }
+
     pub fn describe(&self) -> String {
         if let Some(css) = &self.css {
             return format!("css `{css}`");
@@ -250,6 +259,28 @@ impl BrowserRequest {
         }
     }
 
+    /// What the transcript row says the action did. It names what was clicked
+    /// or typed into, never the typed text or anything read from the page.
+    fn row_summary(&self) -> String {
+        let target = || {
+            self.locator
+                .as_ref()
+                .map(BrowserLocator::row_label)
+                .unwrap_or_else(|| "the page".into())
+        };
+        match self.action {
+            BrowserAction::Open => format!("Opened {}", self.url.as_deref().unwrap_or_default()),
+            BrowserAction::Snapshot => "Read the page".into(),
+            BrowserAction::Click => format!("Clicked {}", target()),
+            BrowserAction::Type => format!("Typed into {}", target()),
+            BrowserAction::Press => format!("Pressed {}", self.key.as_deref().unwrap_or_default()),
+            BrowserAction::Wait => match &self.locator {
+                Some(locator) => format!("Waited for {}", locator.row_label()),
+                None => "Waited for the page".into(),
+            },
+        }
+    }
+
     pub fn timeout_ms(&self) -> u64 {
         self.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS)
     }
@@ -361,13 +392,14 @@ impl Tool for BrowserTool {
 
     async fn run(&self, input: Value) -> Result<ToolOutcome, String> {
         let request = BrowserRequest::from_value(&input)?;
+        let summary = request.row_summary();
         let result = self.adapter.execute(request).await?;
         let body = match result {
             Value::String(text) => text,
             value => serde_json::to_string_pretty(&value)
                 .map_err(|error| format!("serialize browser result: {error}"))?,
         };
-        Ok(ToolOutcome::text(body))
+        Ok(ToolOutcome::text(body).with_summary(summary))
     }
 }
 
@@ -431,6 +463,41 @@ mod tests {
             .prepare(serde_json::json!({ "action": "snapshot" }))
             .unwrap();
         assert_eq!(snapshot.risk, ToolRisk::Sensitive);
+    }
+
+    #[tokio::test]
+    async fn each_action_row_says_what_it_did_without_the_typed_text() {
+        let tool = BrowserTool::new(Arc::new(StubBrowser {
+            seen: Mutex::new(Vec::new()),
+        }));
+        let summary = |input: Value| {
+            let tool = &tool;
+            async move { tool.run(input).await.unwrap().summary.unwrap() }
+        };
+        assert_eq!(
+            summary(json!({ "action": "open", "url": "http://192.168.0.1/" })).await,
+            "Opened http://192.168.0.1/"
+        );
+        assert_eq!(
+            summary(json!({ "action": "click", "locator": { "role": "link", "name": "LAN" } }))
+                .await,
+            "Clicked “LAN”"
+        );
+        let typed = summary(json!({
+            "action": "type",
+            "locator": { "role": "textbox", "name": "Usuario" },
+            "text": "a-secret-value"
+        }))
+        .await;
+        assert_eq!(typed, "Typed into “Usuario”");
+        assert_eq!(
+            summary(json!({ "action": "snapshot" })).await,
+            "Read the page"
+        );
+        assert_eq!(
+            summary(json!({ "action": "click", "locator": { "css": "#save" } })).await,
+            "Clicked css `#save`"
+        );
     }
 
     #[tokio::test]

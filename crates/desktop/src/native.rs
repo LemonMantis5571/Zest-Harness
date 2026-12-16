@@ -914,6 +914,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_offline_demo_announces_its_tool_call_like_a_streaming_provider() {
+        let request = TurnRequest {
+            model: "offline".into(),
+            system: None,
+            messages: vec![zest_core::Message::user_text("Demo: write")],
+            tools: Vec::new(),
+            allow_tool_use: true,
+            max_tokens: 1024,
+            effort: None,
+            thinking: false,
+            provider_session: None,
+            interaction: None,
+            cancel: None,
+        };
+        let mut started = Vec::new();
+        let mut sink = |event: StreamEvent<'_>| {
+            if let StreamEvent::ToolCallStart { name, id } = event {
+                started.push((name.to_string(), id.to_string()));
+            }
+        };
+        let done = futures::executor::block_on(Demo.stream_turn(&request, &mut sink)).unwrap();
+        let call = &done.content[0];
+        assert_eq!(
+            started,
+            [(call["name"].as_str().unwrap().to_string(), call["id"].as_str().unwrap().to_string())]
+        );
+    }
+
+    #[test]
     fn delayed_stream_checkpoint_keeps_a_followup_queued_during_the_turn() {
         let dir = tempfile::tempdir().unwrap();
         let project = Project::open(dir.path().into(), true).unwrap();
@@ -1212,6 +1241,9 @@ impl Provider for Demo {
         };
         if let Some((name, input)) = tool.filter(|_| req.allow_tool_use) {
             let id = new_id("demo-tool");
+            // Streaming providers announce a call before it runs; the window
+            // opens its row on this and drops a result it never saw start.
+            f(StreamEvent::ToolCallStart { name, id: &id });
             return Ok(Completion {
                 content: vec![
                     serde_json::json!({"type":"tool_use","id":id,"name":name,"input":input}),
