@@ -5,6 +5,11 @@ a replacement for the commit history.
 
 ## Unreleased
 
+### Fixed
+
+- A running turn folds its finished steps behind one "N steps" row as it
+  goes. A turn that ran 30 commands showed 30 rows until it ended.
+
 ## 0.6.0 stable - 2026-12-15
 
 ### Fixed
