@@ -129,8 +129,10 @@ impl Msg {
 }
 
 /// Body of a tool row: the diff when there is one, else the result text, as a fenced block.
+/// An approved command keeps the empty diff its approval card had, so an empty
+/// diff counts as none; it opened onto an empty "DIFF" box instead of the output.
 fn tool_body(summary: &str, diff: Option<&str>) -> Doc {
-    let (lang, body) = match diff {
+    let (lang, body) = match diff.filter(|d| !d.trim().is_empty()) {
         Some(d) => ("diff", d),
         None => ("text", summary),
     };
@@ -1580,6 +1582,30 @@ mod drop_tests {
             .read_with(&app, |root, _| root.files.iter().map(|f| f.name.clone()).collect::<Vec<_>>())
             .unwrap();
         assert_eq!(names, ["notes.txt"]);
+    }
+}
+
+#[cfg(test)]
+mod tool_body_tests {
+    use super::*;
+
+    fn code_block(doc: &Doc) -> (String, String) {
+        doc.blocks
+            .iter()
+            .find_map(|block| match block {
+                md::Block::Code { lang, unit, .. } => Some((lang.clone(), doc.units[*unit].text.to_string())),
+                _ => None,
+            })
+            .expect("a code block")
+    }
+
+    #[::core::prelude::v1::test]
+    fn an_approved_command_opens_onto_its_output_not_an_empty_diff() {
+        let summary = "$ chcp\nexit 0 Página de códigos activa: 850";
+        let (lang, text) = code_block(&tool_body(summary, Some("")));
+        assert_eq!(lang, "text");
+        assert!(text.contains("Página de códigos activa"), "{text}");
+        assert_eq!(code_block(&tool_body(summary, Some("-a\n+b"))).0, "diff");
     }
 }
 
