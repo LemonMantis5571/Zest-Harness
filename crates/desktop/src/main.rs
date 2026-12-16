@@ -1,4 +1,10 @@
+// A console program gets a console window when it starts from a shortcut, Explorer or
+// Start-Process, and that window can come in front of the user's app before Zest's does.
+// Test builds stay console programs so `cargo test` shows their output.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod bridge;
+mod console;
 mod attachments;
 mod workspace_files;
 mod context_meter;
@@ -1390,6 +1396,7 @@ impl Render for Root {
 }
 
 fn main() {
+    console::attach_to_launching_terminal();
     if web_window::dispatch() { return; }
     if workspace::launch_if_requested() { return; }
     let args = parse_args();
