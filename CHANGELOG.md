@@ -7,6 +7,10 @@ a replacement for the commit history.
 
 ### Fixed
 
+- Starting Zest on Windows no longer opens a console window. From the Start
+  menu, a desktop shortcut or Explorer it showed one that stayed open beside
+  Zest, and it could take the foreground from the app you were in before Zest
+  opened.
 - Codex CLI replies come sooner. Every message took about 7 s, and a chat's
   first one about 10; now a short reply takes about 3–4 s for a chat's first
   message and 2–3 s after that. Zest started Codex again for every message and
