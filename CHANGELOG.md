@@ -5,6 +5,8 @@ a replacement for the commit history.
 
 ## Unreleased
 
+## 0.7.0 stable - 2026-12-16
+
 ### Added
 
 - Zest updates itself. When a newer release is out, a row above your profile
