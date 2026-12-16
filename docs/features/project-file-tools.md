@@ -44,7 +44,7 @@ verify:
   `id_rsa`-style keys, `.netrc`, `credentials.json`, `auth.json`, ...).
 - A direct `read_file` or file-scoped `grep` of a sensitive path is
   `ToolRisk::Sensitive`: it asks every time (Bypass excepted), its approval card has
-  no diff, its UI summary reads "sensitive content (hidden)", it is redacted from
+  no diff, its UI summary reads "sensitive content (hidden)" unless the tool gives its own summary, which must say what the tool did without quoting what it read, it is redacted from
   durable wire history, and it is never spilled.
 - Writing one is gated the same way: `write_file` / `edit_file` on a sensitive
   path prepare as `ToolRisk::Sensitive` (`write_risk` in `sensitive.rs`, applied
