@@ -4,6 +4,7 @@
 use gpui::prelude::*;
 use gpui::*;
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub use crate::icons_generated::Icon;
@@ -163,8 +164,27 @@ pub fn wallpaper_shown(shown: bool) {
     }
 }
 
+thread_local! {
+    /// Set while the sidebar is built. It stays opaque over a wallpaper, so it keeps the
+    /// theme's own muted text and lines.
+    static PLAIN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Builds `f` with the theme's own muted text and borders even while a wallpaper shows.
+/// Colors are read when elements are built, so wrapping a render call covers its tree.
+pub fn without_wallpaper<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PLAIN.set(self.0);
+        }
+    }
+    let _restore = Restore(PLAIN.replace(true));
+    f()
+}
+
 fn over_wallpaper() -> bool {
-    WALLPAPER_WINDOWS.load(Ordering::Relaxed) > 0
+    !PLAIN.get() && WALLPAPER_WINDOWS.load(Ordering::Relaxed) > 0
 }
 
 /// Secondary text: hints, subtitles and timestamps.
@@ -179,13 +199,12 @@ pub fn border() -> u32 {
 }
 
 /// How a window sits over a wallpaper, from the web UI's `html.has-wallpaper`: the theme's
-/// background ink laid over the photo (`scrim`), then the sidebar, header and canvas at these
-/// opacities. The photo left under a surface is `(1 - surface) * (1 - scrim)`; the two multiply
+/// background ink laid over the photo (`scrim`), then the header and canvas at these opacities.
+/// The sidebar is not part of it: it stays opaque, as without a wallpaper. The photo left under a surface is `(1 - surface) * (1 - scrim)`; the two multiply
 /// and get small fast, so tune the scrim rather than the surfaces.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Backdrop {
     pub scrim: f32,
-    pub sidebar: f32,
     pub header: f32,
     pub canvas: f32,
 }
@@ -196,17 +215,16 @@ impl Backdrop {
     /// scrim; frosted has blurred its detail away, so it may show the most photo.
     pub fn for_look(look: &str) -> Self {
         match look {
-            "print" => Self { scrim: 0.58, sidebar: 0.64, header: 0.55, canvas: 0.58 },
-            "frosted" => Self { scrim: 0.50, sidebar: 0.60, header: 0.52, canvas: 0.54 },
-            _ => Self { scrim: 0.52, sidebar: 0.64, header: 0.55, canvas: 0.58 },
+            "print" => Self { scrim: 0.58, header: 0.55, canvas: 0.58 },
+            "frosted" => Self { scrim: 0.50, header: 0.52, canvas: 0.54 },
+            _ => Self { scrim: 0.52, header: 0.55, canvas: 0.58 },
         }
     }
 }
 
-/// Fills for the window's large surfaces.
+/// Fills for the chat side's large surfaces.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Surfaces {
-    pub sidebar: Hsla,
     pub header: Hsla,
     pub canvas: Hsla,
 }
@@ -214,9 +232,8 @@ pub struct Surfaces {
 impl Surfaces {
     /// `palette`'s opaque surfaces, or see-through ones over a wallpaper's `backdrop`.
     pub fn new(palette: &Palette, backdrop: Option<Backdrop>) -> Self {
-        let b = backdrop.unwrap_or(Backdrop { scrim: 0., sidebar: 1., header: 1., canvas: 1. });
+        let b = backdrop.unwrap_or(Backdrop { scrim: 0., header: 1., canvas: 1. });
         Self {
-            sidebar: alpha(palette.sidebar, b.sidebar),
             header: alpha(palette.header, b.header),
             canvas: alpha(palette.canvas, b.canvas),
         }
@@ -695,7 +712,6 @@ mod tests {
             assert_eq!(
                 Surfaces::new(palette, None),
                 Surfaces {
-                    sidebar: opaque(palette.sidebar),
                     header: opaque(palette.header),
                     canvas: opaque(palette.canvas),
                 },
@@ -705,8 +721,19 @@ mod tests {
         }
     }
 
+    /// The sidebar stays as it is without a wallpaper: opaque (it has no `Surfaces` fill) and
+    /// drawn with the theme's own muted text and lines.
     #[::core::prelude::v1::test]
-    fn a_wallpaper_shows_through_every_surface_and_muted_text_stays_readable() {
+    fn the_sidebar_keeps_the_theme_colors_while_a_wallpaper_shows() {
+        super::wallpaper_shown(true);
+        assert!(super::over_wallpaper(), "the chat side lifts its muted text and lines");
+        assert!(!super::without_wallpaper(super::over_wallpaper), "the sidebar keeps the theme's own");
+        assert!(super::over_wallpaper(), "only what is built inside the call is plain");
+        super::wallpaper_shown(false);
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_wallpaper_shows_through_the_header_and_canvas_and_muted_text_stays_readable() {
         for palette in &THEMES {
             // The photo at its worst for reading: white under a dark theme, black under a light one.
             let photo = if palette.dark { 0xffffff } else { 0x000000 };
@@ -715,7 +742,6 @@ mod tests {
                 let scrimmed = mix(palette.background, photo, backdrop.scrim);
                 let fills = Surfaces::new(palette, Some(backdrop));
                 for (surface, color, fill) in [
-                    ("sidebar", palette.sidebar, fills.sidebar),
                     ("header", palette.header, fills.header),
                     ("canvas", palette.canvas, fills.canvas),
                 ] {
