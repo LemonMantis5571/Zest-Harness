@@ -223,23 +223,24 @@ pub async fn download(update: &Update) -> Result<PathBuf, String> {
 
 /// Starts the installer on its own, to outlive Zest, which quits next.
 pub fn run(installer: &Path, install: Install) -> Result<(), String> {
+    use std::ffi::OsString;
     use std::process::{Command, Stdio};
-    let mut command = match install {
+    use zest_core::process_job::HideConsoleWindow;
+
+    let (program, args): (PathBuf, Vec<OsString>) = match install {
         // `/relaunch` makes the setup start Zest again when it is done.
-        Install::Setup => {
-            let mut command = Command::new(installer);
-            command.args(["/S", "/relaunch"]);
-            command
-        }
+        Install::Setup => (installer.to_path_buf(), vec!["/S".into(), "/relaunch".into()]),
         Install::Msi => {
             let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-            let mut command = Command::new(system.join("System32").join("msiexec.exe"));
-            command.arg("/i").arg(installer).arg("/passive");
-            command
+            let msiexec = system.join("System32").join("msiexec.exe");
+            (msiexec, vec!["/i".into(), installer.into(), "/passive".into()])
         }
         Install::Other => return Err("This copy of Zest updates from its download page.".into()),
     };
-    command
+    // Both are windowed programs; this only keeps a console from opening.
+    Command::new(program)
+        .args(args)
+        .hide_console_window()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
