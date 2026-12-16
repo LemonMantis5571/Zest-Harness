@@ -7,6 +7,8 @@ a replacement for the commit history.
 
 ### Fixed
 
+- A long question from the model wraps inside its card. It ran past the
+  card's edge on one line, and so could a long choice.
 - A running turn folds its finished steps behind one "N steps" row as it
   goes. A turn that ran 30 commands showed 30 rows until it ended.
 - On Windows, accented letters in command output read correctly. `ipconfig` on
