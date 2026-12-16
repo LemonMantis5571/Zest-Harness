@@ -12,6 +12,7 @@ const steps = [
   ["Output artifact policy", process.execPath, ["./scripts/check-output-artifacts.mjs"]],
   ["Feature map tests", process.execPath, ["--test", "./scripts/feature-map.test.mjs"]],
   ["Feature map", process.execPath, ["./scripts/feature-map.mjs", "check"]],
+  ["Desktop control CLI tests", process.execPath, ["--test", "./scripts/gpui-control.test.mjs"]],
   ["Rust formatting", "cargo", ["fmt", "--all", "--", "--check"]],
   [
     "Rust clippy",
