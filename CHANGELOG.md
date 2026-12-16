@@ -20,6 +20,11 @@ a replacement for the commit history.
 
 - The sidebar is narrower (224 px), and the chat keeps at least 420 px beside
   the Workbench, so the composer and the browser both have room.
+- Auto on an OpenAI-compatible provider such as DeepSeek now works like
+  Claude's Auto: the chat's model reviews each command or browser action that
+  would ask, runs the safe steps toward what you asked without a card, and still
+  asks about deletions, uploads, credentials, system settings, logins and
+  router changes. If the review fails or is unsure, you get the card as before.
 
 ### Fixed
 

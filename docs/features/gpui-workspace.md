@@ -69,7 +69,7 @@ Buttons have accessible names. The composer exposes its text as AccessKit text r
 
 ### Testing pitfall
 
-`offline_workspace_smoke` closes its window and drains pending work before `quit`. Each chat's bridge task wakes the window from a Tokio thread when it ends, and if that happens while GPUI's test scheduler is shutting down the two deadlock (it hung the Linux job until #74).
+A test that opens a `Workspace` window ends with `quit_after_bridges_end` (`workspace_test.rs`), which closes the windows and keeps running the app for 2 s of real time before `quit`. Each chat's bridge task wakes the window from a Tokio thread when it ends, and if that happens while GPUI's test scheduler is shutting down the two deadlock. It hung the Linux job until #74, and again on 16 Dec 2026 in `sidebar_row_pins_and_deletes_a_chat_that_is_not_open`, which quit after a single `run_until_parked`: the Tokio task ends in real time, so one pass can finish before it does.
 
 ## History
 
