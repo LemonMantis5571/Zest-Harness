@@ -115,15 +115,14 @@ impl OutputBuffer {
     fn read_from(&self, offset: u64) -> (String, u64, bool) {
         let effective = offset.max(self.base_offset);
         let start = effective.saturating_sub(self.base_offset) as usize;
-        let text = String::from_utf8_lossy(
+        let text = crate::tools::capture::console_text(
             self.bytes
                 .iter()
                 .skip(start.min(self.bytes.len()))
                 .copied()
                 .collect::<Vec<_>>()
                 .as_slice(),
-        )
-        .to_string();
+        );
         (
             text,
             self.base_offset + self.bytes.len() as u64,

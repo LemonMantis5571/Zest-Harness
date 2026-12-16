@@ -130,8 +130,10 @@ impl Msg {
 }
 
 /// Body of a tool row: the diff when there is one, else the result text, as a fenced block.
+/// An approved command keeps the empty diff its approval card had, so an empty
+/// diff counts as none; it opened onto an empty "DIFF" box instead of the output.
 fn tool_body(summary: &str, diff: Option<&str>) -> Doc {
-    let (lang, body) = match diff {
+    let (lang, body) = match diff.filter(|d| !d.trim().is_empty()) {
         Some(d) => ("diff", d),
         None => ("text", summary),
     };
@@ -194,6 +196,8 @@ struct Root {
     think: Option<(usize, String, Instant)>,
     /// Running tool rows of the turn: (call id, row index, started).
     tools: Vec<(String, usize, Instant)>,
+    /// The fold row of the turn's current run of steps, pushed hidden before its first step.
+    live_fold: Option<usize>,
     cmd_tx: tokio::sync::mpsc::UnboundedSender<Cmd>,
     stats: Stats,
     args: Args,
@@ -393,6 +397,7 @@ impl Root {
             turns_done: 0,
             think: None,
             tools: vec![],
+            live_fold: None,
             cmd_tx: bridge.tx,
             stats: Stats::default(),
             args,
@@ -502,6 +507,7 @@ impl Root {
                     self.live = None;
                     self.think = None;
                     self.tools.clear();
+                    self.live_fold = None;
                     self.live_text.clear();
                     self.stats.stream_started = Some(Instant::now());
                     self.stats.tokens = 0;
@@ -514,6 +520,7 @@ impl Root {
                 }
                 EvKind::Thinking(t) => {
                     if self.think.is_none() {
+                        self.begin_step();
                         // Match pre-GPUI ThinkingReasoning: open while streaming, auto-fold when settled.
                         let row = Trace {
                             kind: TraceKind::Thinking { live: true, secs: 0. },
@@ -539,6 +546,7 @@ impl Root {
                         cx.emit(native_view::ShowBrowser);
                     }
                     self.finish_think();
+                    self.begin_step();
                     let row = Trace {
                         kind: TraceKind::Tool { name, status: ToolStatus::Running, secs: 0. },
                         title: String::new(),
@@ -561,6 +569,7 @@ impl Root {
                             *title = crate::view::summary_title(&summary);
                         }
                         self.list.remeasure_items(ix..ix + 1);
+                        self.refold_live();
                     }
                     dirty = true;
                 }
@@ -569,6 +578,8 @@ impl Root {
                     if self.live.is_none() {
                         let ix = self.push(Msg::assistant(Doc::default()));
                         self.live = Some(ix);
+                        // The answer starts below the steps so far; later steps start a new run.
+                        self.live_fold = None;
                     }
                     self.live_text.push_str(&t);
                     self.stats.tokens += 1;
@@ -576,6 +587,7 @@ impl Root {
                 }
                 EvKind::End { tokens, cancelled } => {
                     dirty = true;
+                    self.live_fold = None;
                     self.refresh_git_stats(cx);
                     self.finish_think();
                     self.turn_active = false;
@@ -631,7 +643,47 @@ impl Root {
                 }
             }
             self.list.remeasure_items(ix..ix + 1);
+            self.refold_live();
         }
+    }
+
+    /// Starts a run of steps with its fold row, hidden until two steps have finished.
+    fn begin_step(&mut self) {
+        if self.live_fold.is_none() {
+            let fold = Trace {
+                kind: TraceKind::Fold { steps: 0, secs: None, failed: 0 },
+                title: String::new(),
+                open: false,
+                user_toggled: false,
+            };
+            let mut row = Msg::trace(fold, Doc::default());
+            row.hidden = true;
+            self.live_fold = Some(self.push(row));
+        }
+    }
+
+    /// Folds the run's finished steps behind "N steps" while the turn runs, once there
+    /// are two, as the saved transcript does when the turn ends. Only the finished steps
+    /// right after the fold row count: a running step or one waiting for approval stays
+    /// in view, and so does everything after it until it finishes.
+    fn refold_live(&mut self) {
+        let Some(fold) = self.live_fold.filter(|ix| *ix < self.msgs.len()) else {
+            return;
+        };
+        let done = self.msgs[fold + 1..].iter().take_while(|m| step_finished(m)).count();
+        let end = fold + 1 + done;
+        let failed = self.msgs[fold + 1..end].iter().filter(|m| step_failed(m)).count();
+        let folded = done >= 2;
+        let Some(tr) = self.msgs[fold].trace.as_mut() else {
+            return;
+        };
+        tr.kind = TraceKind::Fold { steps: if folded { done } else { 0 }, secs: None, failed };
+        let open = tr.open;
+        self.msgs[fold].hidden = !folded;
+        for m in &mut self.msgs[fold + 1..end] {
+            m.hidden = folded && !open;
+        }
+        self.list.remeasure_items(fold..end);
     }
 
     fn toggle_trace(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -1635,9 +1687,107 @@ fn main() {
 include!("selftest.rs");
 include!("selftest_trace.rs");
 
+/// A live step that has finished: a tool with its result, settled reasoning, or a provider
+/// step no longer running or waiting for approval.
+fn step_finished(m: &Msg) -> bool {
+    match &m.trace {
+        Some(Trace { kind: TraceKind::Tool { status, .. }, .. }) => *status != ToolStatus::Running,
+        Some(Trace { kind: TraceKind::Thinking { live, .. }, .. }) => !live,
+        Some(Trace { kind: TraceKind::Recorded { status, .. }, .. }) => {
+            !matches!(status.as_str(), "running" | "awaiting_approval")
+        }
+        _ => false,
+    }
+}
+
+fn step_failed(m: &Msg) -> bool {
+    match &m.trace {
+        Some(Trace { kind: TraceKind::Tool { status, .. }, .. }) => *status == ToolStatus::Error,
+        Some(Trace { kind: TraceKind::Recorded { status, .. }, .. }) => {
+            matches!(status.as_str(), "error" | "failed")
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tool_body_tests {
+    use super::*;
+
+    fn code_block(doc: &Doc) -> (String, String) {
+        doc.blocks
+            .iter()
+            .find_map(|block| match block {
+                md::Block::Code { lang, unit, .. } => Some((lang.clone(), doc.units[*unit].text.to_string())),
+                _ => None,
+            })
+            .expect("a code block")
+    }
+
+    #[::core::prelude::v1::test]
+    fn an_approved_command_opens_onto_its_output_not_an_empty_diff() {
+        let summary = "$ chcp\nexit 0 Página de códigos activa: 850";
+        let (lang, text) = code_block(&tool_body(summary, Some("")));
+        assert_eq!(lang, "text");
+        assert!(text.contains("Página de códigos activa"), "{text}");
+        assert_eq!(code_block(&tool_body(summary, Some("-a\n+b"))).0, "diff");
+    }
+}
+
 #[cfg(test)]
 mod transcript_layout_tests {
     use super::*;
+
+    /// The rows a reader sees: hidden ones left out.
+    fn visible(app: &mut gpui::TestAppContext, window: WindowHandle<Root>) -> Vec<String> {
+        window
+            .read_with(app, |r, _| r.msgs.iter().filter(|m| !m.hidden).map(describe).collect())
+            .unwrap()
+    }
+
+    #[::core::prelude::v1::test]
+    fn finished_steps_fold_while_the_turn_runs() {
+        let mut app = gpui::TestAppContext::single();
+        let window = app.open_window(size(px(800.), px(600.)), |w, cx| {
+            let (tx, _rx_cmd) = tokio::sync::mpsc::unbounded_channel();
+            let (_tx_ev, rx) = futures::channel::mpsc::unbounded();
+            let bridge = Bridge { tx, rx: Some(rx) };
+            Root::new(Args { history: 0, ..Default::default() }, bridge, w.window_handle(), cx)
+        });
+        let feed = |app: &mut gpui::TestAppContext, kinds: Vec<EvKind>| {
+            let batch = kinds.into_iter().map(|kind| bridge::Ev { at: Instant::now(), kind }).collect();
+            window.update(app, |r, _, cx| r.apply(batch, cx)).unwrap();
+        };
+        let start = |id: &str| EvKind::ToolStart { id: id.into(), name: "bash".into() };
+        let done = |id: &str| EvKind::ToolResult {
+            id: id.into(),
+            summary: format!("$ {id}\nexit 0"),
+            diff: None,
+            is_error: false,
+            artifact: None,
+        };
+
+        feed(&mut app, vec![EvKind::Start, start("a"), done("a")]);
+        assert_eq!(visible(&mut app, window), ["tool:bash:Ok"], "a lone step stays in view");
+
+        feed(&mut app, vec![EvKind::Thinking("next".into()), start("b"), done("b"), start("c")]);
+        assert_eq!(visible(&mut app, window), ["fold:3", "tool:bash:Running"]);
+
+        feed(&mut app, vec![done("c")]);
+        assert_eq!(visible(&mut app, window), ["fold:4"]);
+
+        // Opened, the fold keeps showing the steps that finish after.
+        let fold = window
+            .read_with(&app, |r, _| r.msgs.iter().position(|m| !m.hidden).unwrap())
+            .unwrap();
+        window.update(&mut app, |r, _, cx| r.toggle_trace(fold, cx)).unwrap();
+        feed(&mut app, vec![start("d"), done("d")]);
+        assert_eq!(visible(&mut app, window).len(), 6, "{:?}", visible(&mut app, window));
+
+        // The answer ends the run; the steps after it start their own.
+        feed(&mut app, vec![EvKind::Text("Found it.".into()), start("e"), done("e"), start("f"), done("f")]);
+        assert_eq!(&visible(&mut app, window)[6..], ["assistant", "fold:2"]);
+    }
 
     #[::core::prelude::v1::test]
     fn short_chat_starts_at_top_while_keeping_tail_follow() {

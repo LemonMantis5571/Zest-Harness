@@ -32,6 +32,7 @@ verify:
   (max 20000), up to 120 visible interactive elements, timeout default 8 s
   (max 30 s).
 - The approval card for `type` names the locator, never the typed text.
+- Each action's transcript row says what it did, from `BrowserRequest::row_summary`: "Opened <url>", "Read the page", "Clicked “<name or text>”", "Typed into “<name or text>”", "Pressed <key>", "Waited for ...". It never quotes the typed text or the page. A snapshot is Sensitive, and the agent shows a sensitive tool's own summary in place of "sensitive content (hidden)" when the tool gives one.
 - The browser tool is parent-only: delegated workers never get it, and it is not
   registered when a CLI provider owns the agent loop.
 - On Windows the browser shows inside Zest's window, in the Workbench's
