@@ -5,6 +5,14 @@ a replacement for the commit history.
 
 ## Unreleased
 
+### Fixed
+
+- Command and browser steps in a chat say what they did. A command's row
+  showed `cwd: C:\Users\...` and its whole output on one line; it now shows the
+  command. A browser step showed the clicked element as JSON, and each page
+  read showed "sensitive content (hidden)"; they now read "Clicked “LAN”" and
+  "Read the page".
+
 ## 0.6.0 stable - 2026-12-15
 
 ### Fixed
