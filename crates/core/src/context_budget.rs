@@ -17,6 +17,8 @@
 //! schemas are estimated from their serialized definitions. The char/4
 //! approximation still makes the result a floor rather than a bound.
 
+use serde_json::Value;
+
 use crate::anthropic::types::{Message, ToolDef};
 use crate::provider::SystemPrompt;
 
@@ -32,6 +34,15 @@ pub const AUTO_COMPACT_THRESHOLD_PERCENT: u64 = 80;
 /// conversation estimate — never against a measured prompt total, which
 /// includes the parts compaction cannot touch.
 pub const MIN_COMPACTION_CONVERSATION_TOKENS: u64 = 4_000;
+
+/// What one image costs in the prompt, whatever its file size.
+///
+/// Providers resize an image before the model reads it, so its cost follows
+/// its pixels, not its bytes: a large image costs Anthropic's newest models
+/// up to about 4,800 tokens, and OpenAI and Google models fewer. Counted at
+/// its base64 length, a 4 MB phone photo looked like a million tokens and
+/// compacted a chat on a 1M window the next time it ran.
+pub const IMAGE_TOKENS: u64 = 5_000;
 
 /// char/4, the standing stand-in for a tokenizer.
 ///
@@ -53,21 +64,57 @@ pub fn system_tokens(system: Option<&SystemPrompt>) -> u64 {
 
 /// Estimated tokens held by a wire conversation.
 ///
-/// Counts serialized block bytes, so structural JSON overhead is included and
-/// image payloads are counted at their base64 length.
+/// Counts serialized block bytes, so structural JSON overhead is included.
+/// Each image, in a message or inside a tool result, counts [`IMAGE_TOKENS`].
 pub fn conversation_tokens(messages: &[Message]) -> u64 {
     messages
         .iter()
         .map(|message| {
-            chars_to_tok(
-                message
-                    .content
-                    .iter()
-                    .map(|block| block.to_string().len() as u64)
-                    .sum(),
-            )
+            let (chars, images) = message
+                .content
+                .iter()
+                .map(chars_and_images)
+                .fold((0, 0), |(chars, images), (c, i)| (chars + c, images + i));
+            chars_to_tok(chars) + images * IMAGE_TOKENS
         })
         .sum()
+}
+
+/// Serialized length of `value` without its images, and how many it holds.
+fn chars_and_images(value: &Value) -> (u64, u64) {
+    if !holds_image(value) {
+        return (value.to_string().len() as u64, 0);
+    }
+    if is_image(value) {
+        return (0, 1);
+    }
+    // Brackets, quotes, colons and commas, near enough: an estimate.
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .map(chars_and_images)
+            .fold((2, 0), |(chars, images), (c, i)| {
+                (chars + c + 1, images + i)
+            }),
+        Value::Object(fields) => fields.iter().fold((2, 0), |(chars, images), (key, field)| {
+            let (c, i) = chars_and_images(field);
+            (chars + key.len() as u64 + 4 + c, images + i)
+        }),
+        _ => (value.to_string().len() as u64, 0),
+    }
+}
+
+fn is_image(value: &Value) -> bool {
+    value.get("type").and_then(Value::as_str) == Some("image")
+}
+
+fn holds_image(value: &Value) -> bool {
+    is_image(value)
+        || match value {
+            Value::Array(items) => items.iter().any(holds_image),
+            Value::Object(fields) => fields.values().any(holds_image),
+            _ => false,
+        }
 }
 
 /// Estimated tokens held by the serialized tool definitions in the prompt.
@@ -154,6 +201,53 @@ mod tests {
             "the estimate is a per-message sum, so slicing must not change it"
         );
         assert!(total > 0, "{total}");
+    }
+
+    fn photo(base64_len: usize) -> Value {
+        json!({
+            "type": "image",
+            "source": { "type": "base64", "media_type": "image/jpeg", "data": "A".repeat(base64_len) }
+        })
+    }
+
+    #[test]
+    fn a_pasted_photo_costs_what_a_model_reads_not_its_file_size() {
+        let four_megabytes = 4 * 1024 * 1024;
+        let messages = vec![Message::user_blocks(vec![
+            json!({ "type": "text", "text": "What do you see?" }),
+            photo(four_megabytes),
+        ])];
+        let tokens = conversation_tokens(&messages);
+        assert!(
+            (IMAGE_TOKENS..IMAGE_TOKENS + 100).contains(&tokens),
+            "a photo estimated at {tokens} tokens"
+        );
+        // The chat this came from compacted on DeepSeek's 1M window at once.
+        assert!(!auto_compaction_due(tokens, 1_000_000, tokens, 4));
+    }
+
+    #[test]
+    fn an_image_inside_a_tool_result_is_counted_once_without_its_bytes() {
+        let result = json!({
+            "type": "tool_result",
+            "tool_use_id": "shot",
+            "content": [{ "type": "text", "text": "saved" }, photo(1_000_000)]
+        });
+        let tokens = conversation_tokens(&[Message::user_blocks(vec![result])]);
+        assert!(
+            (IMAGE_TOKENS..IMAGE_TOKENS + 100).contains(&tokens),
+            "a tool result with a screenshot estimated at {tokens} tokens"
+        );
+    }
+
+    #[test]
+    fn text_without_images_is_estimated_as_before() {
+        let block = json!({ "type": "text", "text": "x".repeat(4_000) });
+        let expected = chars_to_tok(block.to_string().len() as u64);
+        assert_eq!(
+            conversation_tokens(&[Message::user_blocks(vec![block])]),
+            expected
+        );
     }
 
     #[test]
