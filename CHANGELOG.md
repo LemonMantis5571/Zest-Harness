@@ -11,7 +11,8 @@ a replacement for the commit history.
   showed `cwd: C:\Users\...` and its whole output on one line; it now shows the
   command. A browser step showed the clicked element as JSON, and each page
   read showed "sensitive content (hidden)"; they now read "Clicked “LAN”" and
-  "Read the page".
+  "Read the page". An approved command opened onto an empty "DIFF" box; it
+  now shows its output.
 
 ## 0.6.0 stable - 2026-12-15
 
