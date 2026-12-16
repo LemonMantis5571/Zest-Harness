@@ -12,6 +12,7 @@ mod chrome;
 mod profile;
 mod recent;
 mod extras;
+mod wallpaper;
 mod projects;
 mod toasts;
 mod palette;
@@ -158,6 +159,7 @@ pub struct Workspace {
     board: board::Board,
     projects: projects::ProjectPanels,
     extras: extras::Extras,
+    wallpaper: wallpaper::Background,
     chats: HashMap<String, Entity<Root>>,
     draft_ids: Vec<String>,
     active: String,
@@ -340,6 +342,7 @@ impl Workspace {
             board,
             projects: projects::ProjectPanels::default(),
             extras: extras::Extras::default(),
+            wallpaper: wallpaper::Background::default(),
             project,
             chats: HashMap::new(),
             draft_ids: vec![],
@@ -420,6 +423,7 @@ impl Workspace {
         (ws.profile.name, ws.profile.avatar) = profile::load_user();
         ws.load_extras(cx);
         ws.watch_pages(cx);
+        ws.load_wallpaper(cx);
         ws
     }
 
@@ -4060,7 +4064,7 @@ impl Render for Workspace {
             self.page_frame(self.panel_body(cx), cx)
         };
         let toasts = self.toast_stack(cx);
-        let backdrop = self.extras.backdrop();
+        let backdrop = self.wallpaper.backdrop();
         div()
             .id("workspace")
             .key_context("Workspace")
@@ -4098,7 +4102,7 @@ impl Render for Workspace {
                     .flex_1()
                     .min_w_0()
                     .relative()
-                    .when_some(self.extras.image.clone().zip(backdrop), |d, (image, backdrop)| {
+                    .when_some(self.wallpaper.image.clone().zip(backdrop), |d, (image, backdrop)| {
                         d.child(img(image).absolute().inset_0().size_full().object_fit(ObjectFit::Cover)).child(
                             div()
                                 .absolute()

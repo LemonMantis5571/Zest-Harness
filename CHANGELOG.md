@@ -7,6 +7,11 @@ a replacement for the commit history.
 
 ### Added
 
+- Auto on an OpenAI-compatible provider such as DeepSeek now works like
+  Claude's Auto: the chat's model reviews each command or browser action that
+  would ask, runs the safe steps toward what you asked without a card, and still
+  asks about deletions, uploads, credentials, system settings, logins and
+  router changes. If the review fails or is unsure, you get the card as before.
 - On Windows the Zest Browser shows inside the Zest window, in a Browser tab
   beside the chat, instead of a window of its own. It opens there when the
   agent starts browsing, and you can click and type in it.
@@ -18,13 +23,11 @@ a replacement for the commit history.
 
 ### Changed
 
+- The background image is built in: Customize > Appearance > Background image,
+  with the same looks. It no longer needs the Wallpaper add-on, and a picture
+  set with the add-on carries over.
 - The sidebar is narrower (224 px), and the chat keeps at least 420 px beside
   the Workbench, so the composer and the browser both have room.
-- Auto on an OpenAI-compatible provider such as DeepSeek now works like
-  Claude's Auto: the chat's model reviews each command or browser action that
-  would ask, runs the safe steps toward what you asked without a card, and still
-  asks about deletions, uploads, credentials, system settings, logins and
-  router changes. If the review fails or is unsure, you get the card as before.
 
 ### Fixed
 
