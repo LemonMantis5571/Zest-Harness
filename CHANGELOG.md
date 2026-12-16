@@ -7,6 +7,12 @@ a replacement for the commit history.
 
 ### Fixed
 
+- Command and browser steps in a chat say what they did. A command's row
+  showed `cwd: C:\Users\...` and its whole output on one line; it now shows the
+  command. A browser step showed the clicked element as JSON, and each page
+  read showed "sensitive content (hidden)"; they now read "Clicked “LAN”" and
+  "Read the page". An approved command opened onto an empty "DIFF" box; it
+  now shows its output.
 - A chat with a pasted photo no longer compacts itself at the next message.
   Zest counted an image by its file size, so a 4 MB phone photo looked like a
   million tokens and filled a 1M window such as DeepSeek's. An image now counts
