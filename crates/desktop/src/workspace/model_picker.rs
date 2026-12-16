@@ -4,6 +4,8 @@
 //! picks it, Escape or a click outside closes the picker.
 
 use super::*;
+use std::collections::HashSet;
+
 use crate::composer::{Composer, ComposerEvent};
 use crate::theme::{self, Icon, alpha};
 use zest_core::provider::{ModelSpec, ProviderDescriptor};
@@ -12,6 +14,8 @@ use zest_core::provider::{ModelSpec, ProviderDescriptor};
 pub(crate) struct Group {
     pub(crate) id: String,
     pub(crate) label: String,
+    /// How the provider reaches its models, shown under its name.
+    pub(crate) route: &'static str,
     /// A vendor CLI runs the agent loop.
     pub(crate) cli: bool,
     pub(crate) default_model: String,
@@ -19,7 +23,13 @@ pub(crate) struct Group {
 }
 
 impl Group {
-    pub(crate) fn new(id: &str, label: String, cli: bool, descriptor: ProviderDescriptor) -> Self {
+    pub(crate) fn new(
+        id: &str,
+        label: String,
+        route: &'static str,
+        cli: bool,
+        descriptor: ProviderDescriptor,
+    ) -> Self {
         let mut models = descriptor.models;
         // A provider whose catalogue is empty still runs its default model.
         if models.is_empty() {
@@ -36,11 +46,28 @@ impl Group {
         Self {
             id: id.to_owned(),
             label,
+            route,
             cli,
             default_model: descriptor.default_model,
             models,
         }
     }
+}
+
+/// The model ids more than one provider lists. Their rows name their provider, because a
+/// heading scrolled out of sight no longer says which one a row belongs to.
+pub(crate) fn shared_models(groups: &[Group]) -> HashSet<&str> {
+    let mut seen = HashSet::new();
+    let mut shared = HashSet::new();
+    for group in groups {
+        let ids: HashSet<&str> = group.models.iter().map(|m| m.id.as_str()).collect();
+        for id in ids {
+            if !seen.insert(id) {
+                shared.insert(id);
+            }
+        }
+    }
+    shared
 }
 
 /// A listed model: `(group, model)` indexes into the groups it was found in.
@@ -236,6 +263,7 @@ impl Workspace {
                 Group::new(
                     id,
                     provider_display_name(id, cfg),
+                    provider_route(cfg),
                     cfg.owns_agent_loop(),
                     zest_core::descriptor_from_config(id, cfg),
                 )
@@ -493,6 +521,7 @@ impl Workspace {
         );
 
         let rows = self.model_rows(cx);
+        let shared = shared_models(groups);
         let mut list = div()
             .id("model-list")
             .role(Role::ListBox)
@@ -514,25 +543,37 @@ impl Workspace {
                         .pt_2()
                         .pb(px(2.))
                         .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .flex_col()
+                        .gap(px(1.))
                         .text_color(rgb(theme::muted_foreground()))
-                        .child(theme::provider_icon_for(
-                            &group.id,
-                            self.project.config.providers.get(&group.id),
-                            12.,
-                        ))
-                        .child(group.label.to_uppercase())
-                        .when(!group.label.eq_ignore_ascii_case(&group.id), |d| {
-                            d.child(
-                                div()
-                                    .font_weight(FontWeight::NORMAL)
-                                    .child(group.id.clone()),
-                            )
-                        })
-                        .when(group.cli, |d| d.child(ui::pill(None, "CLI"))),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(theme::provider_icon_for(
+                                    &group.id,
+                                    self.project.config.providers.get(&group.id),
+                                    12.,
+                                ))
+                                .child(group.label.to_uppercase())
+                                .when(!group.label.eq_ignore_ascii_case(&group.id), |d| {
+                                    d.child(
+                                        div()
+                                            .font_weight(FontWeight::NORMAL)
+                                            .child(group.id.clone()),
+                                    )
+                                })
+                                .when(group.cli, |d| d.child(ui::pill(None, "CLI"))),
+                        )
+                        .child(
+                            div()
+                                .pl(px(20.))
+                                .text_size(px(11.))
+                                .child(group.route),
+                        ),
                 );
             }
             let spec = &group.models[m];
@@ -577,6 +618,15 @@ impl Workspace {
                             })
                             .child(spec.id.clone()),
                     )
+                    .when(shared.contains(spec.id.as_str()), |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(10.5))
+                                .text_color(rgb(theme::muted_foreground()))
+                                .child(group.label.clone()),
+                        )
+                    })
                     .when(spec.id == group.default_model, |d| {
                         d.child(
                             div()
@@ -802,6 +852,7 @@ mod tests {
             Group {
                 id: "anthropic".into(),
                 label: "Anthropic".into(),
+                route: "API",
                 cli: false,
                 default_model: "claude-opus-5-5".into(),
                 models: vec![
@@ -812,6 +863,7 @@ mod tests {
             Group {
                 id: "codex".into(),
                 label: "Codex CLI".into(),
+                route: "CLI",
                 cli: true,
                 default_model: "gpt-6.2-sol".into(),
                 models: vec![
@@ -867,7 +919,7 @@ mod tests {
             default_model: "m1".into(),
             models: vec![],
         };
-        let group = Group::new("x", "X".into(), false, descriptor);
+        let group = Group::new("x", "X".into(), "API", false, descriptor);
         assert_eq!(group.models.len(), 1);
         assert_eq!(group.models[0].id, "m1");
     }
@@ -904,6 +956,7 @@ mod tests {
         groups.push(Group {
             id: "solo".into(),
             label: "Solo".into(),
+            route: "API",
             cli: false,
             default_model: "m".into(),
             models: vec![],
@@ -914,6 +967,26 @@ mod tests {
             labels,
             ["Anthropic", "Anthropic (codex)", "Solo"],
             "a name that is its own id stays as it is"
+        );
+    }
+
+    /// The reported confusion: Codex CLI and a ChatGPT account both list gpt-6.3-astra, and
+    /// once the headings scrolled away the two rows looked the same.
+    #[::core::prelude::v1::test]
+    fn a_model_two_providers_list_is_marked_shared() {
+        let mut groups = groups();
+        groups.push(Group {
+            id: "codex-chatgpt".into(),
+            label: "ChatGPT".into(),
+            route: "Your ChatGPT account",
+            cli: false,
+            default_model: "gpt-6.2-sol".into(),
+            models: vec![spec("gpt-6.2-sol", &[]), spec("gpt-6.3-astra", &[])],
+        });
+        assert_eq!(shared_models(&groups), HashSet::from(["gpt-6.2-sol"]));
+        assert!(
+            shared_models(&groups[..2]).is_empty(),
+            "a model only one provider lists is not marked"
         );
     }
 
