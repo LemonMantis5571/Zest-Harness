@@ -5,6 +5,14 @@ a replacement for the commit history.
 
 ## Unreleased
 
+### Added
+
+- Zest updates itself. When a newer release is out, a row above your profile
+  offers it; Update downloads the installer, checks its SHA256 against the
+  release, installs, and restarts Zest. The per-machine MSI asks Windows for
+  permission and Linux opens the download page. The check is one anonymous
+  request to GitHub, at launch and every 12 hours.
+
 ## 0.6.0 stable - 2026-12-15
 
 ### Fixed

@@ -1,14 +1,17 @@
-//! Embeds Zest's icon and version into the Windows executable. GPUI loads icon resource 1
-//! for its windows, so this also sets the taskbar and title-bar icon.
+//! Gives the app its release version (`ZEST_VERSION`) and embeds Zest's icon and version
+//! into the Windows executable. GPUI loads icon resource 1 for its windows, so this also
+//! sets the taskbar and title-bar icon.
 
 fn main() {
     println!("cargo:rerun-if-changed=zest.rc");
     println!("cargo:rerun-if-changed=icons/icon.ico");
     println!("cargo:rerun-if-changed=../../Cargo.toml");
+    let version = workspace_version();
+    // The crate itself is 0.0.0; the updater compares releases with this.
+    println!("cargo:rustc-env=ZEST_VERSION={version}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    let version = workspace_version();
     let mut numbers: Vec<String> = version
         .split(['.', '-'])
         .take(3)
