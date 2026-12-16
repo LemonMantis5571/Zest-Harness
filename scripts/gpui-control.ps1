@@ -113,6 +113,17 @@ function Get-State($root) {
     }
 }
 
+# The transcript is a virtualized list: UI Automation sees only the rows on screen, so in a chat
+# longer than the window the row count stops growing. A sent turn has ended when it is not running
+# and the last row changed, or when it was seen running and has stopped.
+function Test-TurnEnded($before, $state, [bool]$sawRunning) {
+    if ($state.turnRunning) { return $false }
+    $sawRunning -or $state.messageCount -gt $before.messageCount -or $state.lastMessage -cne $before.lastMessage
+}
+
+# Dot-sourcing loads the functions above without a window, for scripts/gpui-control.test.mjs.
+if ($MyInvocation.InvocationName -eq '.') { return }
+
 $root = Get-Root
 $null = Get-All $root
 $result = [ordered]@{ ok = $true; command = $Command }
@@ -132,15 +143,17 @@ switch ($Command) {
         $result.state = Get-State $root
     }
     'send' {
-        $before = (Get-State $root).messageCount
+        $before = Get-State $root
         (Get-Composer $root).GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($Text)
         Start-Sleep -Milliseconds 300
         $null = Activate (Find-Named $root 'Send' 0)
         $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+        $sawRunning = $false
         do {
             Start-Sleep -Milliseconds 400
             $state = Get-State $root
-            $settled = -not $state.turnRunning -and $state.messageCount -gt $before
+            if ($state.turnRunning) { $sawRunning = $true }
+            $settled = Test-TurnEnded $before $state $sawRunning
         } until ($settled -or $state.needsInput -or (Get-Date) -gt $deadline)
         $result.state = $state
         if (-not $settled -and -not $state.needsInput) { $result.ok = $false; $result.error = "The turn did not finish within $TimeoutSeconds s." }
