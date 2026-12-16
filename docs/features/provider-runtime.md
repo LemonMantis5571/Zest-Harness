@@ -52,14 +52,15 @@ storage are in [providers-and-sign-in](providers-and-sign-in.md).
   (`registry::Skipped`); one missing key never stops the others loading.
 - Providers are built for every runtime, which the desktop builds for every
   turn. A provider that keeps a process warm between turns
-  (`Provider::keeps_warm_process`, the Codex app-server) is kept instead in a
+  (`Provider::keeps_warm_process`: the Codex app-server and Claude Code) is
+  kept instead in a
   `registry::ProviderPool` passed with `RuntimeBuilder::with_provider_pool`,
   and the same one comes back while its configuration entry is unchanged.
   The desktop's pool belongs to the project, so closing it stops the process.
   `Agent::warm_up` passes the request the next turn will send, without its
   messages, to `Provider::warm_up`, so such a provider can start its process
-  and open the chat's thread first; the desktop calls it when a chat opens or
-  its model is picked.
+  and open the chat's thread or session first; the desktop calls it when a
+  chat opens or its model is picked.
 - Credentials: the OS credential manager account is checked first, then the
   environment variable; a keyring error still falls back to the env var. A blank
   `credential` falls through to env. OpenAI-compatible `deepseek`, `openai`,

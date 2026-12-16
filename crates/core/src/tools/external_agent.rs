@@ -96,6 +96,9 @@ pub(crate) struct ExternalAgentRun {
     pub(crate) limits: Option<RateLimitSnapshot>,
     pub(crate) session_id: Option<String>,
     pub(crate) session_evidence: Option<ExternalSessionEvidence>,
+    /// The CLI wrote its `result`: the turn is over, whether or not the
+    /// process is.
+    pub(crate) reached_result: bool,
 }
 
 /// Result exposed to the desktop coordinator. The low-level stream remains
@@ -566,80 +569,51 @@ async fn run_external(
     }
 }
 
-/// Run a headless provider while forwarding normalized events as they arrive.
+/// Start a provider's CLI before it has a prompt, to be driven by
+/// [`run_headless_turn_on`] for as many turns as it stays open.
 ///
-/// The sink is used only for provider-owned parent loops. Explicit delegated
-/// workers continue through the non-streaming wrapper so their tool lifecycle
-/// remains represented by Zest's single delegation card.
-///
-/// `normalizer` lets a provider that knows its CLI's schema read the stream
-/// itself. Passing `None` keeps [`absorb_headless_value`], the schema-agnostic
-/// reader every worker shares: it is lossy by construction, and that is the
-/// right trade for a path that must accept a CLI nobody has modelled.
-pub(crate) async fn run_headless_command_streaming(
+/// The CLI loads (its settings, hooks, MCP servers, the session it resumes)
+/// while nobody waits on it, so the first prompt it gets is answered sooner.
+/// The provider owns the loop here, so explicit delegated workers do not come
+/// this way: they keep their single delegation card on the non-streaming path.
+pub(crate) async fn start_headless_session(
     cwd: &Path,
     config: &ExternalAgentConfig,
-    prompt: &str,
-    cancel: Option<&CancelToken>,
-    on_event: &mut ExternalEventSink<'_>,
-    control: Option<&mut dyn ControlResponder>,
-    normalizer: Option<&mut dyn StreamNormalizer>,
-) -> Result<ExternalAgentRun, crate::error::HarnessError> {
+) -> Result<JsonlProcess, crate::error::HarnessError> {
     validate_config(config).map_err(crate::error::HarnessError::Other)?;
     if config.mode != ExternalAgentMode::Headless {
         return Err(crate::error::HarnessError::Other(
             "parent CLI provider must use headless mode".into(),
         ));
     }
-    spawn_headless_with_session(
-        cwd,
-        config,
-        prompt,
-        cancel,
-        Some(on_event),
-        control,
-        normalizer,
-    )
-    .await
-    .map_err(|error| {
-        if error == EXTERNAL_RUN_CANCELLED {
-            crate::error::HarnessError::Cancelled
-        } else {
-            crate::error::HarnessError::from_provider_stream("cli", error)
-        }
-    })
+    start_headless(cwd, config, "")
+        .await
+        .map_err(|error| crate::error::HarnessError::from_provider_stream("cli", error))
 }
 
+/// One turn on a CLI that stays open after it, forwarding events as they
+/// arrive.
+///
+/// The prompt goes on stdin and the turn ends at the CLI's `result`, with
+/// stdin left open so the process waits for the next prompt instead of
+/// exiting. A CLI that exits first fails the turn with what it said. A
+/// stopped turn asks the CLI to end it, then closes the process; the caller
+/// should not keep a process after a turn that failed.
+///
+/// `normalizer` lets a provider that knows its CLI's schema read the stream
+/// itself. Passing `None` keeps [`absorb_headless_value`], the schema-agnostic
+/// reader every worker shares: it is lossy by construction, and that is the
+/// right trade for a path that must accept a CLI nobody has modelled.
 #[allow(clippy::too_many_arguments)]
-async fn spawn_headless_with_session(
-    cwd: &Path,
+pub(crate) async fn run_headless_turn_on(
+    process: &mut JsonlProcess,
     config: &ExternalAgentConfig,
     prompt: &str,
     cancel: Option<&CancelToken>,
-    on_event: Option<&mut ExternalEventSink<'_>>,
+    on_event: &mut ExternalEventSink<'_>,
     mut control: Option<&mut dyn ControlResponder>,
     normalizer: Option<&mut dyn StreamNormalizer>,
-) -> Result<ExternalAgentRun, String> {
-    let args = expanded_args(config, prompt);
-    let mut command = Command::new(resolve_program(&config.command));
-    command.args(args).current_dir(cwd);
-    prepare_external_command(&mut command);
-    if config.allow_mcp {
-        scrub_zest_secret_environment(&mut command, &[]);
-    } else {
-        scrub_secret_environment(&mut command, &[]);
-    }
-
-    // A missing CLI says how to fix it; keep that sentence rather than the
-    // error's debug rendering, which would put its kind in front of it.
-    let mut process = JsonlProcess::spawn_command(command, &config.command)
-        .await
-        .map_err(|error| {
-            error
-                .provider_user_message()
-                .map(str::to_string)
-                .unwrap_or_else(|| error.to_string())
-        })?;
+) -> Result<ExternalAgentRun, crate::error::HarnessError> {
     // A CLI that refuses its arguments (`--resume` to a session it no longer
     // has) exits without reading its prompt, so the write can fail with a
     // broken pipe. What the CLI printed says why; read it before reporting
@@ -655,42 +629,81 @@ async fn spawn_headless_with_session(
         }
     }
     let silence = Duration::from_secs(config.timeout_secs.min(MAX_TIMEOUT_SECS));
-    let run_result = tokio::select! {
-        result = read_headless_with_session(&mut process, on_event, control.as_deref_mut(), normalizer, silence) => result,
+    let read = tokio::select! {
+        result = read_headless_with_session(
+            process,
+            Some(on_event),
+            control.as_deref_mut(),
+            normalizer,
+            silence,
+        ) => result,
         _ = wait_cancel(cancel) => Err(EXTERNAL_RUN_CANCELLED.to_string()),
     };
-
-    let mut run = match run_result {
-        Ok(run) => run,
+    let outcome = match read {
+        Ok(run) if run.reached_result => Ok(run),
+        // Stdout closed before the turn did: the CLI exited, and why is in
+        // what it printed or its exit code.
+        Ok(run) => {
+            let status = process.wait().await.map_err(|error| error.to_string());
+            let stderr = process.stderr_tail();
+            Err(match (status, unsent) {
+                (Ok(status), _) if !status.success() => {
+                    failed_process_detail(&run, status, &stderr)
+                }
+                (_, Some(error)) => with_stderr(error, stderr),
+                (Ok(_), None) => {
+                    with_stderr("the CLI exited before it finished the turn".into(), stderr)
+                }
+                (Err(error), None) => error,
+            })
+        }
         Err(error) => {
-            if error == EXTERNAL_RUN_CANCELLED {
-                if let Some(control) = control {
-                    if stop_gracefully(&mut process, control, STOP_GRACE).await {
-                        // Closing stdin is how the CLI learns the session is
-                        // over; give it a moment to exit on its own.
-                        process.shutdown(Duration::from_secs(5)).await;
-                    }
+            if let Some(control) = control.filter(|_| error == EXTERNAL_RUN_CANCELLED) {
+                if stop_gracefully(process, control, STOP_GRACE).await {
+                    // Closing stdin is how the CLI learns the session is
+                    // over; give it a moment to exit on its own.
+                    process.shutdown(Duration::from_secs(5)).await;
                 }
             }
             process.kill().await;
-            let _ = process.wait().await;
-            let stderr = process.stderr_text().await;
-            return Err(with_stderr(error, stderr));
+            Err(with_stderr(error, process.stderr_tail()))
         }
     };
+    outcome.map_err(|error| {
+        if error == EXTERNAL_RUN_CANCELLED {
+            crate::error::HarnessError::Cancelled
+        } else {
+            crate::error::HarnessError::from_provider_stream("cli", error)
+        }
+    })
+}
 
-    let status = process.wait().await.map_err(|error| error.to_string())?;
-    let stderr = process.stderr_text().await;
-    if !status.success() {
-        return Err(failed_process_detail(&run, status, &stderr));
+/// Start a headless CLI with `prompt` in its arguments, where they ask for it.
+async fn start_headless(
+    cwd: &Path,
+    config: &ExternalAgentConfig,
+    prompt: &str,
+) -> Result<JsonlProcess, String> {
+    let args = expanded_args(config, prompt);
+    let mut command = Command::new(resolve_program(&config.command));
+    command.args(args).current_dir(cwd);
+    prepare_external_command(&mut command);
+    if config.allow_mcp {
+        scrub_zest_secret_environment(&mut command, &[]);
+    } else {
+        scrub_secret_environment(&mut command, &[]);
     }
-    if let Some(error) = unsent {
-        return Err(with_stderr(error, stderr));
-    }
-    if !stderr.is_empty() {
-        run.events.push(ExternalAgentEvent::Error(clip(&stderr)));
-    }
-    Ok(run)
+
+    // A missing CLI says how to fix it; keep that sentence rather than the
+    // error's debug rendering, which would put its kind in front of it.
+    JsonlProcess::spawn_command(command, &config.command)
+        .await
+        .map_err(|error| {
+            error
+                .provider_user_message()
+                .map(str::to_string)
+                .unwrap_or_else(|| error.to_string())
+        })
 }
 
 async fn read_headless_with_session(
@@ -759,12 +772,11 @@ async fn read_headless_with_session(
                         on_event(event);
                     }
                 }
-                // Provider-owned parent streams use stdin as a request stream.
-                // Once the terminal result is consumed, no more requests can
-                // belong to this turn; release stdin so the CLI can observe
-                // EOF and exit. Delegated workers use the non-streaming path.
+                // The result is the turn's last record. Stdin stays open: it
+                // is how the next turn's prompt reaches the same process.
                 if value.get("type").and_then(Value::as_str) == Some("result") {
-                    process.close_stdin();
+                    run.reached_result = true;
+                    break;
                 }
             }
             Err(_) => {
@@ -3791,36 +3803,66 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn failed_cli_keeps_the_stdout_error_instead_of_the_exit_code() {
-        let temp = tempfile::tempdir().unwrap();
-        let config = fixture_config("fail_stdout", false);
-        let mut events = Vec::new();
-        let mut sink = |event| events.push(event);
-        let error = run_headless_command_streaming(
-            temp.path(),
-            &config,
-            "task",
-            None,
-            &mut sink,
-            None,
-            None,
+    /// One turn the way a provider runs it: start the CLI, send the prompt and
+    /// read to its `result`.
+    async fn one_turn(
+        cwd: &Path,
+        config: &ExternalAgentConfig,
+        prompt: &str,
+        cancel: Option<&CancelToken>,
+        on_event: &mut ExternalEventSink<'_>,
+        control: Option<&mut dyn ControlResponder>,
+        normalizer: Option<&mut dyn StreamNormalizer>,
+    ) -> Result<ExternalAgentRun, crate::error::HarnessError> {
+        let mut process = start_headless_session(cwd, config).await?;
+        run_headless_turn_on(
+            &mut process,
+            config,
+            prompt,
+            cancel,
+            on_event,
+            control,
+            normalizer,
         )
         .await
-        .expect_err("exit 1 must fail the turn");
-        match error {
-            crate::error::HarnessError::Stream { message, .. } => {
-                assert!(
-                    message.contains("usage limit"),
-                    "expected the streamed reason, got {message}"
-                );
-                assert!(
-                    !message.contains("exit code"),
-                    "exit code should not hide the streamed reason: {message}"
-                );
-            }
-            other => panic!("expected a provider stream error, got {other}"),
-        }
+    }
+
+    /// The CLI's reason arrives as its `result`, then it exits 1. The turn is
+    /// over at the result, and the reason is what it reports.
+    #[tokio::test]
+    async fn an_error_result_ends_the_turn_with_the_clis_reason() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = fixture_config("fail_stdout", false);
+        let mut sink = |_event| {};
+        let run = one_turn(temp.path(), &config, "task", None, &mut sink, None, None)
+            .await
+            .expect("the turn ended at its result");
+        assert!(run.reached_result);
+        assert!(
+            run.errors()
+                .iter()
+                .any(|error| error.contains("usage limit")),
+            "expected the streamed reason, got {:?}",
+            run.errors()
+        );
+    }
+
+    /// A CLI that refuses to start (an unknown flag on an older version)
+    /// exits without a result. Its exit code and stderr are the reason.
+    #[tokio::test]
+    async fn a_cli_that_exits_before_its_result_fails_the_turn_with_what_it_said() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = fixture_config("exit_early", false);
+        let mut sink = |_event| {};
+        let error = one_turn(temp.path(), &config, "task", None, &mut sink, None, None)
+            .await
+            .expect_err("a CLI that exited did not finish the turn");
+        let message = error.to_string();
+        assert!(message.contains("unknown option"), "{message}");
+        assert!(
+            message.contains('2'),
+            "the exit code is part of it: {message}"
+        );
     }
 
     #[tokio::test]
@@ -3829,17 +3871,9 @@ mod tests {
         let mut config = fixture_config("headless", false);
         config.command = "zest-test-no-such-claude-91c2".into();
         let mut sink = |_event| {};
-        let error = run_headless_command_streaming(
-            temp.path(),
-            &config,
-            "task",
-            None,
-            &mut sink,
-            None,
-            None,
-        )
-        .await
-        .expect_err("a missing CLI cannot run");
+        let error = one_turn(temp.path(), &config, "task", None, &mut sink, None, None)
+            .await
+            .expect_err("a missing CLI cannot run");
         assert_eq!(
             error.turn_message(),
             "`zest-test-no-such-claude-91c2` is not installed or not on PATH. Install it, or set the provider's command to its full path."
@@ -3852,7 +3886,7 @@ mod tests {
         let config = fixture_config("stream", true);
         let mut events = Vec::new();
         let mut sink = |event| events.push(event);
-        let run = run_headless_command_streaming(
+        let run = one_turn(
             temp.path(),
             &config,
             "stream task",
@@ -3909,7 +3943,7 @@ mod tests {
         let mut handshake = Handshake;
         let run = tokio::time::timeout(
             Duration::from_secs(3),
-            run_headless_command_streaming(
+            one_turn(
                 temp.path(),
                 &config,
                 "inspect the loader",
@@ -3983,7 +4017,7 @@ mod tests {
         let mut config = fixture_config("slow_stream", false);
         config.timeout_secs = 1;
         let mut sink = |_event| {};
-        let run = run_headless_command_streaming(
+        let run = one_turn(
             temp.path(),
             &config,
             "long task",
@@ -4005,15 +4039,7 @@ mod tests {
         let mut sink = |_event| {};
         let error = tokio::time::timeout(
             Duration::from_secs(20),
-            run_headless_command_streaming(
-                temp.path(),
-                &config,
-                "task",
-                None,
-                &mut sink,
-                None,
-                None,
-            ),
+            one_turn(temp.path(), &config, "task", None, &mut sink, None, None),
         )
         .await
         .expect("a silent CLI must be stopped, not waited on")
@@ -4056,7 +4082,7 @@ mod tests {
         let mut allow = SlowAllow;
         let run = tokio::time::timeout(
             Duration::from_secs(20),
-            run_headless_command_streaming(
+            one_turn(
                 temp.path(),
                 &config,
                 "run after allow",
@@ -4073,20 +4099,24 @@ mod tests {
         assert_eq!(run.text(), "ran");
     }
 
+    /// The turn is over at the CLI's `result`, not when the CLI exits: it
+    /// stays open for the next prompt, and exits once stdin closes.
     #[tokio::test]
-    async fn closes_stdin_after_a_terminal_result() {
+    async fn a_turn_ends_at_its_result_and_leaves_the_cli_waiting() {
         let temp = tempfile::tempdir().unwrap();
         let mut config = fixture_config("wait_for_eof", false);
         config.timeout_secs = 5;
         let mut events = Vec::new();
         let mut sink = |event| events.push(event);
+        let mut process = start_headless_session(temp.path(), &config).await.unwrap();
 
-        // A child whose stdin stays open never exits, so any bound catches the
-        // hang; this one leaves room for a slow start under parallel tests.
+        // The fixture never exits while stdin is open, so waiting for it to
+        // exit would hang; this bound leaves room for a slow start under
+        // parallel tests.
         let run = tokio::time::timeout(
             Duration::from_secs(15),
-            run_headless_command_streaming(
-                temp.path(),
+            run_headless_turn_on(
+                &mut process,
                 &config,
                 "terminal task",
                 None,
@@ -4096,13 +4126,19 @@ mod tests {
             ),
         )
         .await
-        .expect("terminal result should close the child stdin")
+        .expect("the turn ends at its result")
         .unwrap();
 
         assert_eq!(run.text(), "finished");
         assert!(events
             .iter()
             .any(|event| matches!(event, ExternalAgentEvent::Text(text) if text == "finished")));
+        assert!(process.is_running(), "the CLI waits for its next prompt");
+        process.close_stdin();
+        tokio::time::timeout(Duration::from_secs(15), process.wait())
+            .await
+            .expect("the CLI exits once stdin closes")
+            .unwrap();
     }
 
     #[tokio::test]
