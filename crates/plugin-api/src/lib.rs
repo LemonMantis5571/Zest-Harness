@@ -8,24 +8,6 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const NOW_PLAYING_ID: &str = "now-playing";
-pub const WALLPAPER_ID: &str = "wallpaper";
-
-/// Background looks the wallpaper add-on can render, `none` first.
-pub const WALLPAPER_FILTERS: [&str; 8] = [
-    "none", "print", "frosted", "noir", "sepia", "warm", "cool", "muted",
-];
-
-/// The matching filter id, or `none` for anything unrecognised.
-///
-/// Both sides normalise: the host refuses to forward a filter it does not know,
-/// and a plugin built against a newer list still has a defined behaviour when an
-/// older host asks for one it has never heard of.
-pub fn wallpaper_filter(value: &str) -> &'static str {
-    WALLPAPER_FILTERS
-        .into_iter()
-        .find(|filter| *filter == value)
-        .unwrap_or("none")
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,21 +34,8 @@ pub enum MediaCommand {
 #[serde(tag = "action", rename_all = "camelCase")]
 pub enum PluginRequest {
     Get,
-    Control {
-        command: MediaCommand,
-    },
-    SetVolume {
-        volume_percent: f64,
-    },
-    #[serde(rename_all = "camelCase")]
-    SetWallpaper {
-        image_path: String,
-        filter: String,
-    },
-    SetWallpaperFilter {
-        filter: String,
-    },
-    ClearWallpaper,
+    Control { command: MediaCommand },
+    SetVolume { volume_percent: f64 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,21 +56,6 @@ pub struct NowPlayingView {
     pub can_toggle: Option<bool>,
     #[serde(default)]
     pub can_next: Option<bool>,
-    pub detail: String,
-    pub observed_at: u64,
-}
-
-/// Wallpaper plugin payload. The processed image stays on disk in the plugin
-/// folder; `image_file` is a relative name such as `wallpaper.png`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WallpaperView {
-    pub status: String,
-    pub source_name: Option<String>,
-    #[serde(default)]
-    pub filter: String,
-    #[serde(default)]
-    pub image_file: Option<String>,
     pub detail: String,
     pub observed_at: u64,
 }

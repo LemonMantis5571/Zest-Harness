@@ -76,10 +76,9 @@ crate or WebKit. Linux CI builds and tests it without WebKitGTK. See
 Optional desktop add-ons are separate processes and are not part of the normal
 desktop build. Read [docs/PLUGINS.md](docs/PLUGINS.md) for the plugin standard,
 folder layout, protocol, security model, and review checklist. Build and
-install a sample add-on with:
+install the sample add-on with:
 
 ```sh
-npm run plugin:install -- wallpaper
 npm run plugin:install -- now-playing
 ```
 

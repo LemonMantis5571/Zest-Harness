@@ -19,6 +19,12 @@ a replacement for the commit history.
   asks about deletions, uploads, credentials, system settings, logins and
   router changes. If the review fails or is unsure, you get the card as before.
 
+### Changed
+
+- The background image is built in: Customize > Appearance > Background image,
+  with the same looks. It no longer needs the Wallpaper add-on, and a picture
+  set with the add-on carries over.
+
 ### Fixed
 
 - Dragging files or images from the file explorer onto a chat attaches them,

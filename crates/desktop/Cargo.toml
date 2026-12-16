@@ -32,6 +32,7 @@ base64 = "0.23"
 tempfile = "3"
 dirs = "6"
 zest-plugin-api = { path = "../plugin-api" }
+zest-wallpaper = { path = "../wallpaper" }
 pdf-inspector = { git = "https://github.com/firecrawl/pdf-inspector", rev = "ef52f77850b29189048797a48b24862251f54fe7" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
