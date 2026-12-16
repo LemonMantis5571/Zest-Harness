@@ -1040,7 +1040,7 @@ mod tests {
             model: Some("claude-retired-1".into()),
             effort: None,
         };
-        let (events, mut rx) = mpsc::unbounded();
+        let (events, mut rx) = mpsc::unbounded::<Ev>();
         assert!(chat.agent(&events).is_ok(), "the stale model refused the turn");
         let model = chat.options.lock().unwrap().model.clone().unwrap();
         assert_ne!(model, "claude-retired-1");
@@ -1133,15 +1133,28 @@ mod tests {
         chat.thread.lock().unwrap().provider_session =
             Some(zest_core::provider::ProviderSessionRef::CodexAppServer { thread_id: "stale".into() });
         let input = chat.enqueue("Explain the stop button", vec![]).unwrap();
-        let (events, _rx) = mpsc::unbounded();
+        let (events, mut rx) = mpsc::unbounded::<Ev>();
         let cancel = CancelToken::new();
         let stopper = cancel.clone();
-        // The demo provider streams a word every 35 ms, so this stops it partway through.
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(150));
-            stopper.cancel();
+        // Stop at the first streamed word, while the demo provider waits 35 ms before the next.
+        // A thread that slept a fixed 150 ms first sometimes woke after the whole reply.
+        let stop = async move {
+            use futures::StreamExt;
+            while let Some(event) = rx.next().await {
+                if matches!(event.kind, EvKind::Text(_)) {
+                    stopper.cancel();
+                    break;
+                }
+            }
+            futures::future::pending::<()>().await
+        };
+        let result = executor().block_on(async {
+            let run = std::pin::pin!(chat.run(&input.id, &events, &cancel));
+            match futures::future::select(run, std::pin::pin!(stop)).await {
+                futures::future::Either::Left((result, _)) => result,
+                futures::future::Either::Right(((), _)) => unreachable!("the stop never ends"),
+            }
         });
-        let result = executor().block_on(chat.run(&input.id, &events, &cancel));
         assert!(matches!(result, Err(HarnessError::Cancelled)), "{result:?}");
 
         let id = chat.thread.lock().unwrap().id.clone();
