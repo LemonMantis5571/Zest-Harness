@@ -194,7 +194,7 @@ impl Chat {
                 .or_else(|| target.as_ref().and_then(|t| t.model.clone())),
             effort: prefs.effort.or_else(|| target.and_then(|t| t.effort)),
         };
-        Self {
+        let chat = Self {
             project,
             thread: Arc::new(Mutex::new(thread)),
             browser: Arc::default(),
@@ -203,7 +203,26 @@ impl Chat {
             options: Arc::new(Mutex::new(options)),
             policy: Arc::new(Mutex::new(ApprovalPolicy::new(initial_mode))),
             context_meter: Arc::new(Mutex::new(None)),
+        };
+        chat.warm_up();
+        chat
+    }
+
+    /// Gets the chat's provider ready for its next message in the background, so the message
+    /// does not wait: for Codex, the app-server starts and opens the chat's thread with the
+    /// settings that message will use. Called when the chat opens or its model is picked.
+    pub fn warm_up(&self) {
+        if self.project.demo {
+            return;
         }
+        let chat = self.clone();
+        executor().spawn(async move {
+            // The notices building the agent may raise are shown when a message is sent.
+            let (events, _) = mpsc::unbounded();
+            if let Ok((agent, _, _)) = chat.turn_agent(&events).await {
+                let _ = agent.warm_up().await;
+            }
+        });
     }
 
     /// Formatted `provider · model · effort` line using the provider's real
@@ -470,6 +489,18 @@ impl Chat {
         ))
     }
 
+    /// [`Self::agent`] as a message runs it: with the enabled local integrations described.
+    async fn turn_agent(&self, events: &UnboundedSender<Ev>) -> Result<(Agent, String, &'static str)> {
+        let (mut agent, provider, kind) = self.agent(events)?;
+        if !self.project.demo && let Ok(Some(context)) = tokio::task::spawn_blocking(crate::plugins::agent_context).await {
+            let system = agent.system.get_or_insert_with(|| SystemPrompt::new(DEFAULT_SYSTEM));
+            if !system.volatile.is_empty() { system.volatile.push_str("\n\n"); }
+            system.volatile.push_str("# Enabled local integrations\n\n");
+            system.volatile.push_str(&context);
+        }
+        Ok((agent, provider, kind))
+    }
+
     async fn compact(&self, events: &UnboundedSender<Ev>, cancel: &CancelToken) -> Result<()> {
         let (mut agent, _, _) = self.agent(events)?;
         self.compact_agent(&mut agent, events, cancel).await
@@ -515,13 +546,7 @@ impl Chat {
         events: &UnboundedSender<Ev>,
         cancel: &CancelToken,
     ) -> Result<()> {
-        let (mut agent, provider, kind) = self.agent(events)?;
-        if !self.project.demo && let Ok(Some(context)) = tokio::task::spawn_blocking(crate::plugins::agent_context).await {
-            let system = agent.system.get_or_insert_with(|| SystemPrompt::new(DEFAULT_SYSTEM));
-            if !system.volatile.is_empty() { system.volatile.push_str("\n\n"); }
-            system.volatile.push_str("# Enabled local integrations\n\n");
-            system.volatile.push_str(&context);
-        }
+        let (mut agent, provider, kind) = self.turn_agent(events).await?;
         let assistant = new_id("assistant");
         let user = new_id("user");
         let run = new_id("turn");

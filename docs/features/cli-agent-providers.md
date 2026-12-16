@@ -171,7 +171,19 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   back while its settings are unchanged; before that, every message started
   Codex again and took about 7 s instead of about 2. Every other provider is
   still built afresh, so a new key or sign-in counts at once. Closing the
-  project drops the pool, which stops the process. The connection remembers which
+  project drops the pool, which stops the process. When a chat opens or its
+  model is picked, the desktop warms it up (`Chat::warm_up` → `Agent::warm_up`
+  → `Provider::warm_up` with the request the next turn will send, minus its
+  messages). The app-server starts and checks the sign-in. For a new chat, it
+  opens a thread with that turn's `thread/start` settings (`spare_thread`); for
+  a chat with a thread, it resumes that thread. A first turn whose settings still
+  match goes straight to `turn/start`. Opening the thread takes about 2 s, and
+  the reply begins about 1.5 s sooner when the thread was opened a moment
+  before; Codex records no thread that never had a turn. If Codex has let go
+  of that thread, the turn opens a new one. A turn sent during a warm-up waits
+  for it and uses what it opened. Warm-ups wait for the connection in turn; one
+  that gets it while a turn runs or waits (`turns_running`) does nothing. The
+  connection remembers which
   threads it has open and with which `thread/start` settings (`open_threads`).
   A chat's next turn on an open thread with the same settings goes straight to
   `turn/start`: `thread/resume` on an open thread made Codex begin a new model

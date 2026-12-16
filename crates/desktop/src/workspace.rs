@@ -1111,6 +1111,7 @@ impl Workspace {
                 model,
                 effort,
             };
+            chat.warm_up();
             self.chats[&self.active].update(cx, |r, cx| {
                 r.session_label = chat.session_label();
                 cx.notify();

@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -171,6 +172,11 @@ struct CodexConnection {
     /// with. The next turn on one goes straight to `turn/start`: `thread/resume` on an open
     /// thread makes Codex begin a new model session, which answers about 1.5 s later.
     open_threads: HashMap<String, Value>,
+    /// A thread a warm-up opened for a new chat's first message, with its `thread/start`
+    /// settings. Opening a thread takes about 2 s, and its first turn answers about 1.5 s
+    /// sooner when it was opened a moment before. Codex keeps no record of a thread that
+    /// never had a turn, so one left unused leaves nothing behind.
+    spare_thread: Option<(String, Value)>,
 }
 
 /// Codex no longer has the thread open, as `turn/start` reports it.
@@ -260,6 +266,25 @@ pub struct CodexAppServerProvider {
     startup_limit: Duration,
     auth: AuthStatus,
     connection: tokio::sync::Mutex<Option<CodexConnection>>,
+    /// Turns running now. A turn takes the warm process out of `connection` and puts it back
+    /// when it ends, so a warm-up meanwhile must not start a second process.
+    turns_running: AtomicUsize,
+}
+
+/// Counts a running turn in [`CodexAppServerProvider::turns_running`] until dropped.
+struct TurnRunning<'a>(&'a AtomicUsize);
+
+impl<'a> TurnRunning<'a> {
+    fn start(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for TurnRunning<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl CodexAppServerProvider {
@@ -303,6 +328,7 @@ impl CodexAppServerProvider {
             startup_limit: super::CLI_STARTUP_LIMIT,
             auth: detect_codex_cli(),
             connection: tokio::sync::Mutex::new(None),
+            turns_running: AtomicUsize::new(0),
         })
     }
 
@@ -428,13 +454,31 @@ impl CodexAppServerProvider {
         state: &mut StreamState,
         on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
     ) -> Result<(JsonlProcess, u64)> {
+        self.spawn_ready(
+            req.cancel.as_ref(),
+            req.interaction.clone(),
+            state,
+            on_event,
+        )
+        .await
+    }
+
+    /// Starts the app-server, runs the handshake and checks the sign-in: everything a turn
+    /// needs before `thread/start`.
+    async fn spawn_ready(
+        &self,
+        cancel: Option<&crate::cancel::CancelToken>,
+        interaction: Option<Arc<dyn ProviderInteractionHost>>,
+        state: &mut StreamState,
+        on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
+    ) -> Result<(JsonlProcess, u64)> {
         let mut process = self.spawn().await?;
         let mut request_id = 1_u64;
         self.initialize(
             &mut process,
             &mut request_id,
-            req.cancel.as_ref(),
-            req.interaction.clone(),
+            cancel,
+            interaction.clone(),
             state,
             on_event,
         )
@@ -449,8 +493,8 @@ impl CodexAppServerProvider {
             "account/read",
             json!({}),
             self.startup_timeout(),
-            req.cancel.as_ref(),
-            req.interaction.clone(),
+            cancel,
+            interaction,
             state,
             on_event,
         )
@@ -469,11 +513,30 @@ impl CodexAppServerProvider {
         Ok((process, request_id))
     }
 
+    /// The `thread/start` settings a turn for `req` opens its thread with.
+    fn thread_params(&self, req: &TurnRequest) -> Value {
+        let policy = launch_policy(
+            req.interaction.is_some(),
+            req.allow_tool_use,
+            req.approval_mode(),
+        );
+        thread_start_params(
+            &self.root,
+            &req.model,
+            policy.approval_policy,
+            policy.thread_sandbox,
+            req.system.as_ref(),
+            self.allow_mcp && req.allow_tool_use,
+            !req.allow_tool_use,
+        )
+    }
+
     async fn run_turn(
         &self,
         req: &TurnRequest,
         on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
     ) -> Result<Completion> {
+        let _running = TurnRunning::start(&self.turns_running);
         let mut state = StreamState::default();
         let warm = {
             let mut guard = tokio::select! {
@@ -484,29 +547,30 @@ impl CodexAppServerProvider {
                 .take()
                 .and_then(|mut conn| conn.process.is_running().then_some(conn))
         };
-        let (mut process, mut request_id, mut reused_process, mut open_threads) = match warm {
-            Some(conn) => {
-                state.cli_version = conn.cli_version;
-                (conn.process, conn.request_id, true, conn.open_threads)
-            }
-            None => {
-                let (process, request_id) =
-                    self.spawn_initialized(req, &mut state, on_event).await?;
-                (process, request_id, false, HashMap::new())
-            }
-        };
+        let (mut process, mut request_id, mut reused_process, mut open_threads, mut spare_thread) =
+            match warm {
+                Some(conn) => {
+                    state.cli_version = conn.cli_version;
+                    (
+                        conn.process,
+                        conn.request_id,
+                        true,
+                        conn.open_threads,
+                        conn.spare_thread,
+                    )
+                }
+                None => {
+                    let (process, request_id) =
+                        self.spawn_initialized(req, &mut state, on_event).await?;
+                    (process, request_id, false, HashMap::new(), None)
+                }
+            };
 
         let mode = req.approval_mode();
         let policy = launch_policy(req.interaction.is_some(), req.allow_tool_use, mode);
-        let thread_params = thread_start_params(
-            &self.root,
-            &req.model,
-            policy.approval_policy,
-            policy.thread_sandbox,
-            req.system.as_ref(),
-            self.allow_mcp && req.allow_tool_use,
-            !req.allow_tool_use,
-        );
+        let thread_params = self.thread_params(req);
+        // Set when a new chat's first turn uses the thread a warm-up opened for it.
+        let mut from_spare = false;
         let mut resumed = false;
         let mut resume_failed = false;
         // Set when the thread was still open on this process and its resume was skipped.
@@ -551,6 +615,7 @@ impl CodexAppServerProvider {
                     request_id = fresh_id;
                     reused_process = false;
                     open_threads.clear();
+                    spare_thread = None;
                     response = rpc_request(
                         &mut process,
                         &mut request_id,
@@ -585,9 +650,19 @@ impl CodexAppServerProvider {
                     }
                 }
             }
+            None => match spare_thread.take() {
+                Some((spare, params)) if params == thread_params => {
+                    from_spare = true;
+                    spare
+                }
+                other => {
+                    spare_thread = other;
+                    String::new()
+                }
+            },
             _ => String::new(),
         };
-        let thread_id = if requested_thread.is_empty() {
+        let mut thread_id = if requested_thread.is_empty() {
             let mut response = rpc_request(
                 &mut process,
                 &mut request_id,
@@ -606,6 +681,7 @@ impl CodexAppServerProvider {
                 process = fresh;
                 request_id = fresh_id;
                 open_threads.clear();
+                spare_thread = None;
                 response = rpc_request(
                     &mut process,
                     &mut request_id,
@@ -643,7 +719,7 @@ impl CodexAppServerProvider {
         } else {
             None
         };
-        let turn_params = json!({
+        let mut turn_params = json!({
             "threadId": thread_id,
             "input": [{"type": "text", "text": prompt}],
             "model": &req.model,
@@ -678,6 +754,40 @@ impl CodexAppServerProvider {
                 on_event,
             )
             .await?;
+            turn_response = rpc_request(
+                &mut process,
+                &mut request_id,
+                "turn/start",
+                turn_params,
+                self.timeout(),
+                req.cancel.as_ref(),
+                req.interaction.clone(),
+                &mut state,
+                on_event,
+            )
+            .await;
+        } else if from_spare && turn_response.as_ref().is_err_and(is_thread_not_found) {
+            // Codex let go of the thread opened ahead of the turn: open a new one instead.
+            open_threads.remove(&thread_id);
+            let response = rpc_request(
+                &mut process,
+                &mut request_id,
+                "thread/start",
+                thread_params.clone(),
+                self.timeout(),
+                req.cancel.as_ref(),
+                req.interaction.clone(),
+                &mut state,
+                on_event,
+            )
+            .await?;
+            thread_id = parse_thread_id(&response).ok_or_else(|| HarnessError::Stream {
+                kind: "codex_protocol".into(),
+                message: "thread/start returned no thread id".into(),
+            })?;
+            state.scope.thread_id = Some(thread_id.clone());
+            open_threads.insert(thread_id.clone(), thread_params.clone());
+            turn_params["threadId"] = json!(thread_id);
             turn_response = rpc_request(
                 &mut process,
                 &mut request_id,
@@ -763,8 +873,14 @@ impl CodexAppServerProvider {
         }
         if let Err(error) = outcome {
             if stopped_cleanly {
-                self.keep_warm(process, request_id, state.cli_version.clone(), open_threads)
-                    .await;
+                self.keep_warm(CodexConnection {
+                    process,
+                    request_id,
+                    cli_version: state.cli_version.clone(),
+                    open_threads,
+                    spare_thread,
+                })
+                .await;
             }
             return Err(error);
         }
@@ -785,33 +901,28 @@ impl CodexAppServerProvider {
             provider_session: Some(ProviderSessionRef::CodexAppServer { thread_id }),
         };
         let _ = turn_id;
-        self.keep_warm(process, request_id, state.cli_version.clone(), open_threads)
-            .await;
+        self.keep_warm(CodexConnection {
+            process,
+            request_id,
+            cli_version: state.cli_version.clone(),
+            open_threads,
+            spare_thread,
+        })
+        .await;
         Ok(completion)
     }
 
     /// Keep a live process for the next turn, unless another turn already
     /// left one.
-    async fn keep_warm(
-        &self,
-        mut process: JsonlProcess,
-        request_id: u64,
-        cli_version: Option<String>,
-        open_threads: HashMap<String, Value>,
-    ) {
-        if process.is_running() {
+    async fn keep_warm(&self, mut conn: CodexConnection) {
+        if conn.process.is_running() {
             let mut slot = self.connection.lock().await;
             if slot.is_none() {
-                *slot = Some(CodexConnection {
-                    process,
-                    request_id,
-                    cli_version,
-                    open_threads,
-                });
+                *slot = Some(conn);
                 return;
             }
         }
-        let _ = process.kill().await;
+        let _ = conn.process.kill().await;
     }
 }
 
@@ -858,6 +969,77 @@ impl Provider for CodexAppServerProvider {
 
     fn keeps_warm_process(&self) -> bool {
         true
+    }
+
+    async fn warm_up(&self, next: &TurnRequest) -> Result<()> {
+        if self.turns_running.load(Ordering::SeqCst) > 0 {
+            return Ok(());
+        }
+        // Held until the thread is open, so a turn sent meanwhile waits and then uses it.
+        // Warm-ups wait their turn, as when chats are opened one after another; one that gets
+        // the connection while a turn runs or waits for it gives way.
+        let mut slot = self.connection.lock().await;
+        if self.turns_running.load(Ordering::SeqCst) > 0 {
+            return Ok(());
+        }
+        let mut state = StreamState::default();
+        let mut conn = match slot
+            .take()
+            .and_then(|mut conn| conn.process.is_running().then_some(conn))
+        {
+            Some(conn) => conn,
+            None => {
+                let (process, request_id) = self
+                    .spawn_ready(None, None, &mut state, &mut |_| {})
+                    .await?;
+                CodexConnection {
+                    process,
+                    request_id,
+                    cli_version: state.cli_version.clone(),
+                    open_threads: HashMap::new(),
+                    spare_thread: None,
+                }
+            }
+        };
+        let params = self.thread_params(next);
+        let open = match next.provider_session.as_ref() {
+            None if conn.spare_thread.as_ref().map(|(_, seen)| seen) != Some(&params) => {
+                Some(("thread/start", params.clone(), None))
+            }
+            Some(ProviderSessionRef::CodexAppServer { thread_id })
+                if conn.open_threads.get(thread_id) != Some(&params) =>
+            {
+                let resume = add_thread_id(params.clone(), thread_id, false);
+                Some(("thread/resume", resume, Some(thread_id.clone())))
+            }
+            _ => None,
+        };
+        if let Some((method, request, chat_thread)) = open {
+            let opened = rpc_request(
+                &mut conn.process,
+                &mut conn.request_id,
+                method,
+                request,
+                self.timeout(),
+                None,
+                None,
+                &mut state,
+                &mut |_| {},
+            )
+            .await
+            .ok()
+            .and_then(|response| parse_thread_id(&response));
+            // Nothing opened leaves the turn to open its thread itself, as before.
+            match (opened, chat_thread) {
+                (Some(id), None) => conn.spare_thread = Some((id, params)),
+                (Some(id), Some(chat_thread)) if id == chat_thread => {
+                    conn.open_threads.insert(id, params);
+                }
+                _ => {}
+            }
+        }
+        *slot = Some(conn);
+        Ok(())
     }
 
     async fn stream_turn(
@@ -3534,23 +3716,9 @@ mod tests {
         )
     }
 
-    /// Runs two turns of one chat the way the desktop does: a provider is built for each turn
-    /// and handed to the project's [`super::super::registry::ProviderPool`], against a scripted
-    /// app-server. Returns the second turn's answer.
-    async fn two_turns(script: &str, second_system: Option<&str>) -> Result<String> {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("zest-replay.jsonl"), script).unwrap();
-        let config = crate::config::Config::parse(&format!(
-            "[providers.codex]\nkind = \"codex_cli\"\ncommand = '{}'\n",
-            crate::tools::external_agent::fixture_binary().display()
-        ))
-        .unwrap();
-        let pool = super::super::registry::ProviderPool::default();
-        let provider = || {
-            let built: Arc<dyn Provider> = Arc::new(fixture_provider(root.path()));
-            pool.reuse("codex", &config.providers["codex"], built)
-        };
-        let request = |system: Option<&str>, session: Option<ProviderSessionRef>| TurnRequest {
+    /// A chat's message to the scripted app-server.
+    fn chat_request(system: Option<&str>, session: Option<ProviderSessionRef>) -> TurnRequest {
+        TurnRequest {
             model: "gpt-6-luna".into(),
             system: system.map(SystemPrompt::new),
             messages: vec![Message::user_text("question")],
@@ -3562,17 +3730,205 @@ mod tests {
             provider_session: session,
             interaction: None,
             cancel: None,
+        }
+    }
+
+    /// Codex configured to run the scripted app-server.
+    fn fixture_config() -> crate::config::Config {
+        crate::config::Config::parse(&format!(
+            "[providers.codex]\nkind = \"codex_cli\"\ncommand = '{}'\n",
+            crate::tools::external_agent::fixture_binary().display()
+        ))
+        .unwrap()
+    }
+
+    /// The start of every scripted app-server: the handshake and the sign-in check.
+    const READY: &str = r#"{"expect":"initialize","id":1}
+{"send":{"id":1,"result":{"userAgent":"fixture/0.172.0"}}}
+{"expect":"initialized"}
+{"expect":"account/read","id":2}
+{"send":{"id":2,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}}
+"#;
+
+    /// The scripted app-server answers `method` (recorded id `id`) with thread `thread`.
+    fn opens(method: &str, id: u32, thread: &str) -> String {
+        format!(
+            r#"{{"expect":"{method}","id":{id}}}
+{{"send":{{"id":{id},"result":{{"thread":{{"id":"{thread}"}}}}}}}}
+"#
+        )
+    }
+
+    /// The scripted app-server answers the turn/start with recorded id `id` on `thread`:
+    /// "first answer".
+    fn answers(id: u32, thread: &str) -> String {
+        format!(
+            r#"{{"expect":"turn/start","id":{id}}}
+{{"send":{{"id":{id},"result":{{"turn":{{"id":"turn-1"}}}}}}}}
+{{"send":{{"method":"item/agentMessage/delta","params":{{"threadId":"{thread}","turnId":"turn-1","itemId":"m1","delta":"first answer"}}}}}}
+{{"send":{{"method":"turn/completed","params":{{"threadId":"{thread}","turn":{{"id":"turn-1","status":"completed"}}}}}}}}
+"#
+        )
+    }
+
+    fn session(thread: &str) -> Option<ProviderSessionRef> {
+        Some(ProviderSessionRef::CodexAppServer {
+            thread_id: thread.into(),
+        })
+    }
+
+    /// Warms a chat up as the desktop does when it opens, through the project's pool, then
+    /// sends its message as `turn`. A process started after the warm-up would answer
+    /// "a second process", so "first answer" shows the message used the warmed process.
+    async fn warm_then_send(script: &str, warm: TurnRequest, turn: TurnRequest) -> Completion {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("zest-replay.jsonl");
+        std::fs::write(&path, script).unwrap();
+        let config = fixture_config();
+        let pool = super::super::registry::ProviderPool::default();
+        let provider = || {
+            let built: Arc<dyn Provider> = Arc::new(fixture_provider(root.path()));
+            pool.reuse("codex", &config.providers["codex"], built)
+        };
+        tokio::time::timeout(Duration::from_secs(60), provider().warm_up(&warm))
+            .await
+            .expect("the warm-up finishes")
+            .unwrap();
+        std::fs::write(&path, script.replace("first answer", "a second process")).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            provider().stream_turn(&turn, &mut |_| {}),
+        )
+        .await
+        .expect("the turn finishes")
+        .unwrap()
+    }
+
+    /// The reported first-message wait: the message started Codex and opened its thread
+    /// itself, and the reply began about 7.5 s after sending. With both done when the chat
+    /// opens, it begins about 3 s after. The script's one `thread/start` is answered during the
+    /// warm-up; a second would leave the message unanswered.
+    #[tokio::test]
+    async fn a_new_chats_first_message_uses_the_thread_the_warm_up_opened() {
+        let script = format!(
+            "{READY}{}{}",
+            opens("thread/start", 3, "t-main"),
+            answers(4, "t-main")
+        );
+        let rules = || chat_request(Some("rules"), None);
+        let sent = warm_then_send(&script, rules(), rules()).await;
+        assert_eq!(sent.content[0]["text"], "first answer");
+        assert_eq!(sent.provider_session, session("t-main"));
+    }
+
+    #[tokio::test]
+    async fn a_first_message_with_other_settings_opens_a_thread_of_its_own() {
+        let script = format!(
+            "{READY}{}{}{}",
+            opens("thread/start", 3, "t-spare"),
+            opens("thread/start", 4, "t-main"),
+            answers(5, "t-main")
+        );
+        let sent = warm_then_send(
+            &script,
+            chat_request(Some("rules"), None),
+            chat_request(Some("new rules"), None),
+        )
+        .await;
+        assert_eq!(sent.content[0]["text"], "first answer");
+        assert_eq!(sent.provider_session, session("t-main"));
+    }
+
+    /// A chat opened again after Zest restarts: its thread is resumed when the chat opens, so
+    /// its next message goes straight to `turn/start`.
+    #[tokio::test]
+    async fn a_reopened_chats_thread_is_resumed_before_its_next_message() {
+        let root = tempfile::tempdir().unwrap();
+        let script = format!(
+            "{READY}{}{}",
+            opens("thread/resume", 3, "t-main"),
+            answers(4, "t-main")
+        );
+        std::fs::write(root.path().join("zest-replay.jsonl"), script).unwrap();
+        let provider = fixture_provider(root.path());
+        let chat = || chat_request(Some("rules"), session("t-main"));
+        provider.warm_up(&chat()).await.unwrap();
+        assert!(
+            provider
+                .connection
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|conn| conn.open_threads.contains_key("t-main")),
+            "the chat's thread is open before its message is sent"
+        );
+        let sent = tokio::time::timeout(
+            Duration::from_secs(60),
+            provider.stream_turn(&chat(), &mut |_| {}),
+        )
+        .await
+        .expect("the turn finishes")
+        .unwrap();
+        assert_eq!(sent.content[0]["text"], "first answer");
+    }
+
+    #[tokio::test]
+    async fn a_thread_codex_let_go_of_before_the_first_message_is_replaced() {
+        let script = format!(
+            r#"{READY}{}{{"expect":"turn/start","id":4}}
+{{"send":{{"id":4,"error":{{"code":-32600,"message":"thread not found: t-spare"}}}}}}
+{}{}"#,
+            opens("thread/start", 3, "t-spare"),
+            opens("thread/start", 5, "t-main"),
+            answers(6, "t-main")
+        );
+        let rules = || chat_request(Some("rules"), None);
+        let sent = warm_then_send(&script, rules(), rules()).await;
+        assert_eq!(sent.content[0]["text"], "first answer");
+        assert_eq!(sent.provider_session, session("t-main"));
+    }
+
+    /// A running turn has taken the process out to use it and puts it back at the end, so a
+    /// warm-up then starts none: there would be two, and one would be thrown away.
+    #[tokio::test]
+    async fn a_warm_up_during_a_turn_starts_no_second_codex() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("zest-replay.jsonl"), FIRST_TURN).unwrap();
+        let provider = fixture_provider(root.path());
+        let next = chat_request(Some("rules"), None);
+        let turn = TurnRunning::start(&provider.turns_running);
+        provider.warm_up(&next).await.unwrap();
+        assert!(provider.connection.lock().await.is_none());
+        drop(turn);
+        provider.warm_up(&next).await.unwrap();
+        assert!(provider.connection.lock().await.is_some());
+    }
+
+    /// Runs two turns of one chat the way the desktop does: a provider is built for each turn
+    /// and handed to the project's [`super::super::registry::ProviderPool`], against a scripted
+    /// app-server. Returns the second turn's answer.
+    async fn two_turns(script: &str, second_system: Option<&str>) -> Result<String> {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("zest-replay.jsonl"), script).unwrap();
+        let config = fixture_config();
+        let pool = super::super::registry::ProviderPool::default();
+        let provider = || {
+            let built: Arc<dyn Provider> = Arc::new(fixture_provider(root.path()));
+            pool.reuse("codex", &config.providers["codex"], built)
         };
         let first = tokio::time::timeout(
             Duration::from_secs(60),
-            provider().stream_turn(&request(Some("rules"), None), &mut |_| {}),
+            provider().stream_turn(&chat_request(Some("rules"), None), &mut |_| {}),
         )
         .await
         .expect("the first turn finishes")?;
         assert_eq!(first.content[0]["text"], "first answer");
         let second = tokio::time::timeout(
             Duration::from_secs(60),
-            provider().stream_turn(&request(second_system, first.provider_session), &mut |_| {}),
+            provider().stream_turn(
+                &chat_request(second_system, first.provider_session),
+                &mut |_| {},
+            ),
         )
         .await
         .expect("the second turn finishes")?;
