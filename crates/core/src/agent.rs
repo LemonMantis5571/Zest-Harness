@@ -1704,7 +1704,12 @@ impl Agent {
                             }
                         }
                         let summary = if outcome.risk == ToolRisk::Sensitive {
-                            "sensitive content (hidden)".to_string()
+                            // A tool's own summary says what it did without
+                            // quoting what it read ("Read the page").
+                            outcome
+                                .summary
+                                .clone()
+                                .unwrap_or_else(|| "sensitive content (hidden)".to_string())
                         } else if let Some(report) = outcome
                             .metadata
                             .as_ref()
@@ -4113,6 +4118,110 @@ mod tests {
                 })
             }
         }
+    }
+
+    struct PeekingProvider(AtomicUsize);
+
+    #[async_trait]
+    impl Provider for PeekingProvider {
+        fn id(&self) -> &str {
+            "fake"
+        }
+
+        fn default_model(&self) -> &str {
+            "fake-model"
+        }
+
+        fn auth_status(&self) -> AuthStatus {
+            AuthStatus::Ready { account: None }
+        }
+
+        async fn stream_turn(
+            &self,
+            _req: &TurnRequest,
+            _on_event: &mut (dyn for<'a> FnMut(StreamEvent<'a>) + Send),
+        ) -> Result<Completion> {
+            let first = self.0.fetch_add(1, AtomicOrdering::SeqCst) == 0;
+            let content = if first {
+                vec![
+                    json!({ "type": "tool_use", "id": "a", "name": "peek_page", "input": {} }),
+                    json!({ "type": "tool_use", "id": "b", "name": "peek_env", "input": {} }),
+                ]
+            } else {
+                vec![json!({ "type": "text", "text": "done" })]
+            };
+            Ok(Completion {
+                content,
+                stop_reason: Some(if first { "tool_use" } else { "end_turn" }.into()),
+                usage: Usage::default(),
+                usage_available: true,
+                limits: None,
+                served_model: None,
+                provider_session: None,
+            })
+        }
+    }
+
+    struct Peek(&'static str, Option<&'static str>);
+
+    #[async_trait]
+    impl crate::tools::Tool for Peek {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            "read something private"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            json!({ "type": "object" })
+        }
+        fn risk(&self) -> ToolRisk {
+            ToolRisk::Sensitive
+        }
+        fn prepare(
+            &self,
+            input: serde_json::Value,
+        ) -> std::result::Result<PreparedToolCall, String> {
+            Ok(PreparedToolCall::plain(self.0, ToolRisk::Sensitive, input))
+        }
+        async fn run(
+            &self,
+            _: serde_json::Value,
+        ) -> std::result::Result<crate::tools::ToolOutcome, String> {
+            let outcome = crate::tools::ToolOutcome::text("PASSWORD=hunter2");
+            Ok(match self.1 {
+                Some(summary) => outcome.with_summary(summary),
+                None => outcome,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sensitive_row_says_what_the_tool_did_but_never_what_it_read() {
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(Peek("peek_page", Some("Read the page"))));
+        tools.register(Arc::new(Peek("peek_env", None)));
+        let policy = Arc::new(Mutex::new(ApprovalPolicy::new(
+            crate::tools::approval::ApprovalMode::Bypass,
+        )));
+        let mut agent =
+            Agent::new(Arc::new(PeekingProvider(AtomicUsize::new(0))), tools).with_policy(policy);
+        let mut rows = Vec::new();
+        agent
+            .send("look", &mut |event| {
+                if let StreamEvent::ToolCallResult { name, summary, .. } = event {
+                    rows.push(format!("{name}: {summary}"));
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                "peek_page: Read the page",
+                "peek_env: sensitive content (hidden)"
+            ]
+        );
     }
 
     struct RecordingQuestioner {
