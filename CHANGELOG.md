@@ -5,6 +5,12 @@ a replacement for the commit history.
 
 ## Unreleased
 
+### Changed
+
+- The background image is built in: Customize > Appearance > Background image,
+  with the same looks. It no longer needs the Wallpaper add-on, and a picture
+  set with the add-on carries over.
+
 ## 0.6.0 stable - 2026-12-15
 
 ### Fixed

@@ -1,15 +1,28 @@
-//! Optional wallpaper add-on: copy a chosen image and give it an optional look.
+//! Zest's background image: a copy of the picture you choose, rendered in
+//! one of a few looks into a small file the window draws behind everything.
+//!
+//! Everything lives in one folder that [`Store`] owns: `state.json`, the
+//! `source.*` copy, and `wallpaper.png` or `wallpaper.jpg`.
 
 use std::fs;
-use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use image::{imageops, DynamicImage, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
-use zest_plugin_api::{wallpaper_filter, PluginRequest, WallpaperView};
 
-const MAX_REQUEST_BYTES: usize = 32 * 1024;
+/// The looks, `none` first.
+pub const LOOKS: [&str; 8] = [
+    "none", "print", "frosted", "noir", "sepia", "warm", "cool", "muted",
+];
+
+/// The matching look, or `none` for anything unrecognised.
+pub fn look(value: &str) -> &'static str {
+    LOOKS
+        .into_iter()
+        .find(|look| *look == value)
+        .unwrap_or("none")
+}
+
 const MAX_SOURCE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_EDGE: u32 = 1600;
 /// Total pixels allowed out, on top of [`MAX_EDGE`]. Equivalent to 1600×900.
@@ -47,120 +60,193 @@ struct WallpaperState {
     filter_version: u32,
 }
 
-pub fn read_request() -> Result<PluginRequest, String> {
-    let mut raw = String::new();
-    io::stdin()
-        .take(MAX_REQUEST_BYTES as u64)
-        .read_to_string(&mut raw)
-        .map_err(|_| "Could not read the request.".to_string())?;
-    serde_json::from_str(raw.trim()).map_err(|_| "The request was not valid.".to_string())
+/// A background image ready to draw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wallpaper {
+    /// The chosen file's name, for the settings page.
+    pub source_name: String,
+    pub look: &'static str,
+    /// The rendered file, PNG or JPEG by its extension.
+    pub image: PathBuf,
 }
 
-pub fn handle(request: PluginRequest) -> Result<WallpaperView, String> {
-    match request {
-        PluginRequest::Get => load(),
-        PluginRequest::SetWallpaper { image_path, filter } => set_image(&image_path, &filter),
-        PluginRequest::SetWallpaperFilter { filter } => set_filter(&filter),
-        PluginRequest::ClearWallpaper => clear(),
-        PluginRequest::Control { .. } | PluginRequest::SetVolume { .. } => {
-            Err("This add-on does not support that.".into())
+/// The folder that holds the background image.
+pub struct Store {
+    dir: PathBuf,
+}
+
+impl Store {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// The current image, rendered again first if its look changed since.
+    /// `None` when no image is chosen, or its copy is gone.
+    pub fn load(&self) -> Result<Option<Wallpaper>, String> {
+        let Some(mut state) = self.read_state()? else {
+            return Ok(None);
+        };
+        let source = self.dir.join(&state.source_file);
+        if !source.is_file() {
+            return Ok(None);
+        }
+        let look = look(&state.filter);
+        let output = output_name(look);
+        // A processed file from an older pass is not what the user would see now, so
+        // the version gate re-renders it before the window reads it.
+        let stale = look != "none" && state.filter_version != FILTER_VERSION;
+        if stale || !self.dir.join(output).is_file() {
+            self.render(&source, look)?;
+            state.filter = look.into();
+            state.filter_version = FILTER_VERSION;
+            self.write_state(&state)?;
+        }
+        Ok(Some(self.wallpaper(&state, output)))
+    }
+
+    /// Copies `path` in and renders it with `look`.
+    pub fn set_image(&self, path: &Path, look_name: &str) -> Result<Wallpaper, String> {
+        let look = look(look_name);
+        fs::create_dir_all(&self.dir)
+            .map_err(|_| "Could not save the background image.".to_string())?;
+        let (source_name, source_file) = self.copy_source(path)?;
+        let state = WallpaperState {
+            source_name,
+            source_file,
+            filter: look.into(),
+            filter_version: FILTER_VERSION,
+        };
+        self.write_state(&state)?;
+        let source = self.dir.join(&state.source_file);
+        let output = self.render(&source, look)?;
+        Ok(self.wallpaper(&state, output))
+    }
+
+    /// Renders the current image with another look.
+    pub fn set_look(&self, look_name: &str) -> Result<Wallpaper, String> {
+        let look = look(look_name);
+        let Some(mut state) = self.read_state()? else {
+            return Err("Choose an image first.".into());
+        };
+        let source = self.dir.join(&state.source_file);
+        if !source.is_file() {
+            return Err("Choose an image first.".into());
+        }
+        state.filter = look.into();
+        state.filter_version = FILTER_VERSION;
+        self.write_state(&state)?;
+        let output = self.render(&source, look)?;
+        Ok(self.wallpaper(&state, output))
+    }
+
+    /// Removes the image and everything made from it.
+    pub fn clear(&self) {
+        self.remove_sources();
+        for name in [OUTPUT_PNG, OUTPUT_JPG, STATE_FILE] {
+            let _ = fs::remove_file(self.dir.join(name));
         }
     }
-}
 
-fn load() -> Result<WallpaperView, String> {
-    let Some(mut state) = read_state()? else {
-        return Ok(empty_view("Choose an image."));
-    };
-    let source = PathBuf::from(&state.source_file);
-    if !source.is_file() {
-        return Ok(empty_view("Choose an image."));
+    /// Takes over the image the old Wallpaper add-on kept in `old`, when this
+    /// folder has none. Returns whether it took one.
+    pub fn adopt(&self, old: &Path) -> bool {
+        if self.dir.join(STATE_FILE).is_file() {
+            return false;
+        }
+        let Some(state) = Store::new(old).read_state().ok().flatten() else {
+            return false;
+        };
+        let name = Path::new(&state.source_file);
+        let simple = name.components().count() == 1
+            && name.to_str().is_some_and(|n| n.starts_with("source."));
+        if !simple || !old.join(name).is_file() || fs::create_dir_all(&self.dir).is_err() {
+            return false;
+        }
+        if fs::copy(old.join(name), self.dir.join(name)).is_err() {
+            return false;
+        }
+        // The look is rendered again on the next load.
+        let state = WallpaperState {
+            filter_version: 0,
+            ..state
+        };
+        self.write_state(&state).is_ok()
     }
-    let filter = wallpaper_filter(&state.filter);
-    let output = output_name(filter);
-    // A processed file from an older pass is not what the user would see now, so
-    // the version gate re-renders it before the host reads it.
-    let stale = filter != "none" && state.filter_version != FILTER_VERSION;
-    if stale || !Path::new(output).is_file() {
-        render(&source, filter)?;
-        state.filter = filter.into();
-        state.filter_version = FILTER_VERSION;
-        write_state(&state)?;
+
+    fn wallpaper(&self, state: &WallpaperState, output: &str) -> Wallpaper {
+        Wallpaper {
+            source_name: state.source_name.clone(),
+            look: look(&state.filter),
+            image: self.dir.join(output),
+        }
     }
-    Ok(ready_view(&state, output))
-}
 
-fn set_image(image_path: &str, filter: &str) -> Result<WallpaperView, String> {
-    let filter = wallpaper_filter(filter);
-    let (source_name, source_file) = copy_source(image_path)?;
-    let state = WallpaperState {
-        source_name,
-        source_file: source_file.to_string_lossy().into_owned(),
-        filter: filter.into(),
-        filter_version: FILTER_VERSION,
-    };
-    write_state(&state)?;
-    let output = render(&source_file, filter)?;
-    Ok(ready_view(&state, &output))
-}
-
-fn set_filter(filter: &str) -> Result<WallpaperView, String> {
-    let filter = wallpaper_filter(filter);
-    let Some(mut state) = read_state()? else {
-        return Err("Choose an image first.".into());
-    };
-    let source = PathBuf::from(&state.source_file);
-    if !source.is_file() {
-        return Err("Choose an image first.".into());
+    fn copy_source(&self, source: &Path) -> Result<(String, String), String> {
+        if !source.is_file() {
+            return Err("Choose an image file.".into());
+        }
+        let meta = fs::metadata(source).map_err(|_| "Could not read that image.".to_string())?;
+        if meta.len() > MAX_SOURCE_BYTES {
+            return Err("That image is too large.".into());
+        }
+        let ext = source
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(|value| value.to_ascii_lowercase())
+            .filter(|value| {
+                matches!(
+                    value.as_str(),
+                    "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+                )
+            })
+            .ok_or_else(|| "Use a PNG, JPEG, WebP, GIF, or BMP image.".to_string())?;
+        let dest_ext = if ext == "jpeg" { "jpg" } else { ext.as_str() };
+        self.remove_sources();
+        let dest = format!("source.{dest_ext}");
+        fs::copy(source, self.dir.join(&dest))
+            .map_err(|_| "Could not copy that image.".to_string())?;
+        let name = source
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("wallpaper")
+            .chars()
+            .filter(|character| !character.is_control())
+            .take(80)
+            .collect::<String>();
+        Ok((name, dest))
     }
-    state.filter = filter.into();
-    state.filter_version = FILTER_VERSION;
-    write_state(&state)?;
-    let output = render(&source, filter)?;
-    Ok(ready_view(&state, &output))
-}
 
-fn clear() -> Result<WallpaperView, String> {
-    remove_known_files();
-    Ok(empty_view("Choose an image."))
-}
-
-fn copy_source(image_path: &str) -> Result<(String, PathBuf), String> {
-    let source = PathBuf::from(image_path);
-    if !source.is_file() {
-        return Err("Choose an image file.".into());
+    fn read_state(&self) -> Result<Option<WallpaperState>, String> {
+        let path = self.dir.join(STATE_FILE);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(path)
+            .map_err(|_| "Could not read the background image settings.".to_string())?;
+        serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|_| "The background image settings are not valid.".to_string())
     }
-    let meta = fs::metadata(&source).map_err(|_| "Could not read that image.".to_string())?;
-    if meta.len() > MAX_SOURCE_BYTES {
-        return Err("That image is too large.".into());
+
+    fn write_state(&self, state: &WallpaperState) -> Result<(), String> {
+        let raw = serde_json::to_string(state)
+            .map_err(|_| "Could not save the background image.".to_string())?;
+        fs::write(self.dir.join(STATE_FILE), raw)
+            .map_err(|_| "Could not save the background image.".to_string())
     }
-    let ext = source
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(|value| value.to_ascii_lowercase())
-        .filter(|value| {
-            matches!(
-                value.as_str(),
-                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
-            )
-        })
-        .ok_or_else(|| "Use a PNG, JPEG, WebP, GIF, or BMP image.".to_string())?;
-    let dest_ext = if ext == "jpeg" { "jpg" } else { ext.as_str() };
-    remove_sources();
-    let dest = PathBuf::from(format!("source.{dest_ext}"));
-    fs::copy(&source, &dest).map_err(|_| "Could not copy that image.".to_string())?;
-    let name = source
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("wallpaper")
-        .chars()
-        .filter(|character| !character.is_control())
-        .take(80)
-        .collect::<String>();
-    Ok((name, dest))
+
+    fn remove_sources(&self) {
+        for ext in ["png", "jpg", "jpeg", "webp", "gif", "bmp"] {
+            let _ = fs::remove_file(self.dir.join(format!("source.{ext}")));
+        }
+    }
+
+    fn render(&self, source: &Path, look: &str) -> Result<&'static str, String> {
+        render(source, look, &self.dir)
+    }
 }
 
-fn render(source: &Path, filter: &str) -> Result<String, String> {
+fn render(source: &Path, filter: &str, dir: &Path) -> Result<&'static str, String> {
     let image = image::open(source).map_err(|_| "Could not read that image.".to_string())?;
     let mut rgb = downscale_for_output(image.to_rgb8());
     match filter {
@@ -182,15 +268,15 @@ fn render(source: &Path, filter: &str) -> Result<String, String> {
         DynamicImage::ImageRgb8(rgb)
     };
     encoded
-        .save(output)
+        .save(dir.join(output))
         .map_err(|_| "Could not save the wallpaper.".to_string())?;
     let stale = if output == OUTPUT_PNG {
         OUTPUT_JPG
     } else {
         OUTPUT_PNG
     };
-    let _ = fs::remove_file(stale);
-    Ok(output.to_string())
+    let _ = fs::remove_file(dir.join(stale));
+    Ok(output)
 }
 
 /// Color-only looks preserve the image geometry and need no extra image buffer.
@@ -321,41 +407,6 @@ fn contrast(tone: u8) -> u8 {
     (curved.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-fn read_state() -> Result<Option<WallpaperState>, String> {
-    if !Path::new(STATE_FILE).is_file() {
-        return Ok(None);
-    }
-    let raw = fs::read_to_string(STATE_FILE)
-        .map_err(|_| "Could not read wallpaper state.".to_string())?;
-    serde_json::from_str(&raw).map_err(|_| "Wallpaper state is not valid.".to_string())
-}
-
-fn write_state(state: &WallpaperState) -> Result<(), String> {
-    let raw =
-        serde_json::to_string(state).map_err(|_| "Could not save wallpaper state.".to_string())?;
-    fs::write(STATE_FILE, raw).map_err(|_| "Could not save wallpaper state.".to_string())
-}
-
-fn remove_known_files() {
-    remove_sources();
-    let _ = fs::remove_file(OUTPUT_PNG);
-    let _ = fs::remove_file(OUTPUT_JPG);
-    let _ = fs::remove_file(STATE_FILE);
-}
-
-fn remove_sources() {
-    for name in [
-        "source.png",
-        "source.jpg",
-        "source.jpeg",
-        "source.webp",
-        "source.gif",
-        "source.bmp",
-    ] {
-        let _ = fs::remove_file(name);
-    }
-}
-
 fn output_name(filter: &str) -> &'static str {
     match filter {
         "print" | "noir" => OUTPUT_PNG,
@@ -363,74 +414,9 @@ fn output_name(filter: &str) -> &'static str {
     }
 }
 
-fn ready_view(state: &WallpaperState, image_file: &str) -> WallpaperView {
-    WallpaperView {
-        status: "ready".into(),
-        source_name: Some(state.source_name.clone()),
-        filter: wallpaper_filter(&state.filter).into(),
-        image_file: Some(image_file.into()),
-        detail: "Ready".into(),
-        observed_at: now_secs(),
-    }
-}
-
-fn empty_view(detail: &str) -> WallpaperView {
-    WallpaperView {
-        status: "empty".into(),
-        source_name: None,
-        filter: "none".into(),
-        image_file: None,
-        detail: detail.into(),
-        observed_at: now_secs(),
-    }
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zest_plugin_api::PROTOCOL_VERSION;
-
-    #[test]
-    fn protocol_version_is_stable() {
-        assert_eq!(PROTOCOL_VERSION, 1);
-    }
-
-    #[test]
-    fn set_wallpaper_request_round_trips() {
-        let request = PluginRequest::SetWallpaper {
-            image_path: "C:/photo.jpg".into(),
-            filter: "frosted".into(),
-        };
-        let raw = serde_json::to_string(&request).expect("request should serialize");
-        assert_eq!(
-            raw,
-            r#"{"action":"setWallpaper","imagePath":"C:/photo.jpg","filter":"frosted"}"#
-        );
-        let decoded: PluginRequest = serde_json::from_str(&raw).expect("request should parse");
-        let PluginRequest::SetWallpaper { filter, .. } = decoded else {
-            panic!("the request should decode as setWallpaper");
-        };
-        assert_eq!(filter, "frosted");
-    }
-
-    #[test]
-    fn an_unknown_filter_falls_back_to_none() {
-        for filter in zest_plugin_api::WALLPAPER_FILTERS {
-            assert_eq!(wallpaper_filter(filter), filter);
-        }
-        assert_eq!(wallpaper_filter("frosted"), "frosted");
-        assert_eq!(wallpaper_filter("noir"), "noir");
-        assert_eq!(wallpaper_filter("print"), "print");
-        assert_eq!(wallpaper_filter(""), "none");
-        assert_eq!(wallpaper_filter("kaleidoscope"), "none");
-    }
 
     #[test]
     fn color_looks_preserve_size_and_deliver_their_tones() {
@@ -585,48 +571,84 @@ mod tests {
     }
 
     #[test]
-    fn set_image_renders_each_look_and_replaces_the_last_file() {
+    fn a_store_renders_each_look_and_replaces_the_last_file() {
         let root = tempfile::tempdir().expect("temp folder should exist");
         let source = root.path().join("photo.png");
         RgbImage::from_pixel(16, 16, Rgb([90, 140, 200]))
             .save(&source)
             .expect("source png should save");
-        let original = std::env::current_dir().expect("cwd should exist");
-        struct Restore(std::path::PathBuf);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                let _ = std::env::set_current_dir(&self.0);
-            }
-        }
-        let _restore = Restore(original);
-        std::env::set_current_dir(root.path()).expect("cwd should change");
+        let dir = root.path().join("wallpaper");
+        let store = Store::new(&dir);
+        assert_eq!(store.load(), Ok(None), "no image until one is chosen");
 
-        let view = handle(PluginRequest::SetWallpaper {
-            image_path: source.to_string_lossy().into_owned(),
-            filter: "print".into(),
-        })
-        .expect("a valid png should render");
-        assert_eq!(view.status, "ready");
-        assert_eq!(view.filter, "print");
-        assert_eq!(view.image_file.as_deref(), Some("wallpaper.png"));
-        assert!(root.path().join("wallpaper.png").is_file());
+        let wall = store
+            .set_image(&source, "print")
+            .expect("a valid png should render");
+        assert_eq!(
+            (wall.source_name.as_str(), wall.look),
+            ("photo.png", "print")
+        );
+        assert_eq!(wall.image, dir.join("wallpaper.png"));
+        assert!(wall.image.is_file());
+        assert_eq!(store.load(), Ok(Some(wall)));
 
-        let view = handle(PluginRequest::SetWallpaperFilter {
-            filter: "frosted".into(),
-        })
-        .expect("switching looks should re-render");
-        assert_eq!(view.filter, "frosted");
-        assert_eq!(view.image_file.as_deref(), Some("wallpaper.jpg"));
-        assert!(root.path().join("wallpaper.jpg").is_file());
-        assert!(!root.path().join("wallpaper.png").exists());
-        for filter in ["sepia", "warm", "cool", "muted"] {
-            let view = handle(PluginRequest::SetWallpaperFilter {
-                filter: filter.into(),
-            })
-            .expect("the new look should render");
-            assert_eq!(view.filter, filter);
-            assert_eq!(view.image_file.as_deref(), Some("wallpaper.jpg"));
-            assert!(image::open("wallpaper.jpg").is_ok());
+        let wall = store
+            .set_look("frosted")
+            .expect("switching looks should re-render");
+        assert_eq!(wall.image, dir.join("wallpaper.jpg"));
+        assert!(!dir.join("wallpaper.png").exists());
+        for look in ["sepia", "warm", "cool", "muted"] {
+            let wall = store.set_look(look).expect("the new look should render");
+            assert_eq!(wall.look, look);
+            assert!(image::open(&wall.image).is_ok());
         }
+
+        store.clear();
+        assert_eq!(store.load(), Ok(None));
+        assert!(store.set_look("noir").is_err());
+    }
+
+    #[test]
+    fn the_old_add_ons_image_is_taken_over_once() {
+        let root = tempfile::tempdir().expect("temp folder should exist");
+        let old = root.path().join("plugins").join("wallpaper");
+        fs::create_dir_all(&old).unwrap();
+        RgbImage::from_pixel(8, 8, Rgb([200, 40, 40]))
+            .save(old.join("source.jpg"))
+            .unwrap();
+        fs::write(
+            old.join("state.json"),
+            r#"{"sourceName":"red.jpg","sourceFile":"source.jpg","filter":"noir","filterVersion":4}"#,
+        )
+        .unwrap();
+        let store = Store::new(root.path().join("wallpaper"));
+        assert!(store.adopt(&old));
+        let wall = store.load().unwrap().expect("the adopted image shows");
+        assert_eq!((wall.source_name.as_str(), wall.look), ("red.jpg", "noir"));
+        assert!(wall.image.starts_with(root.path().join("wallpaper")));
+
+        // Once this folder has an image, the add-on's is never looked at again.
+        store.set_look("none").unwrap();
+        assert!(!store.adopt(&old));
+        assert_eq!(store.load().unwrap().unwrap().look, "none");
+
+        // An add-on folder that points outside itself is left alone.
+        let other = Store::new(root.path().join("other"));
+        fs::write(
+            old.join("state.json"),
+            r#"{"sourceName":"x","sourceFile":"../secret.jpg"}"#,
+        )
+        .unwrap();
+        assert!(!other.adopt(&old));
+        assert!(!root.path().join("other").exists());
+    }
+
+    #[test]
+    fn an_unknown_look_falls_back_to_none() {
+        for name in LOOKS {
+            assert_eq!(look(name), name);
+        }
+        assert_eq!(look(""), "none");
+        assert_eq!(look("kaleidoscope"), "none");
     }
 }

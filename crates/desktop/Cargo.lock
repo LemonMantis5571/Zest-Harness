@@ -9752,6 +9752,7 @@ dependencies = [
  "zest-coordinator",
  "zest-core",
  "zest-plugin-api",
+ "zest-wallpaper",
 ]
 
 [[package]]
@@ -9759,6 +9760,15 @@ name = "zest-plugin-api"
 version = "0.6.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "zest-wallpaper"
+version = "0.6.0"
+dependencies = [
+ "image",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
