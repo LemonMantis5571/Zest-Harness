@@ -90,6 +90,9 @@ jobs:
           save-if: ${{ github.ref_name == github.event.repository.default_branch }}
       - name: Install GPUI and WebKitGTK build dependencies
         run: |
+          # The runner's packages.microsoft.com source sometimes answers 403, which fails
+          # the whole update. Nothing installed here comes from it.
+          sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f || true
           sudo apt-get update
           sudo apt-get install -y cmake clang libssl-dev libdbus-1-dev libfontconfig-dev libwayland-dev \
             libx11-xcb-dev libxkbcommon-x11-dev libxkbcommon-dev libasound2-dev libvulkan1 \

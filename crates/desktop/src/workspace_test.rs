@@ -59,10 +59,19 @@ fn offline_workspace_smoke() {
         std::thread::sleep(tick);
         app.executor().advance_clock(tick);
     }
-    // Close the window before quitting. Dropping each chat's Bridge ends its Tokio task, which
-    // drops the event sender and wakes the window's receiver from a Tokio thread. If that wake
-    // lands while `quit` is shutting the app down, GPUI's test scheduler deadlocks (each side
-    // waits on a lock the other holds), so let those wakes arrive while the app still runs.
+    quit_after_bridges_end(&mut app);
+}
+
+/// Closes every window, waits for the chats' Bridge tasks to end, then quits.
+///
+/// Dropping each chat's Bridge ends its Tokio task, which drops the event sender and wakes the
+/// window's receiver from a Tokio thread. If that wake lands while `quit` is shutting the app
+/// down, GPUI's test scheduler deadlocks (each side waits on a lock the other holds), so the
+/// wakes have to arrive while the app still runs. One `run_until_parked` is not enough: the
+/// Tokio task ends in real time, and it hung the Linux job in a test that quit right after one.
+#[cfg(test)]
+fn quit_after_bridges_end(app: &mut gpui::TestAppContext) {
+    let tick = Duration::from_millis(10);
     app.update(|cx| {
         for window in cx.windows() {
             let _ = window.update(cx, |_, window, _| window.remove_window());
@@ -704,13 +713,7 @@ fn deleting_active_chat_opens_next_without_panicking() {
         })
         .unwrap();
 
-    app.update(|cx| {
-        for window in cx.windows() {
-            let _ = window.update(cx, |_, window, _| window.remove_window());
-        }
-    });
-    app.run_until_parked();
-    app.quit();
+    quit_after_bridges_end(&mut app);
 }
 
 #[cfg(test)]
@@ -783,11 +786,5 @@ fn sidebar_row_pins_and_deletes_a_chat_that_is_not_open() {
         })
         .unwrap();
 
-    app.update(|cx| {
-        for window in cx.windows() {
-            let _ = window.update(cx, |_, window, _| window.remove_window());
-        }
-    });
-    app.run_until_parked();
-    app.quit();
+    quit_after_bridges_end(&mut app);
 }

@@ -13,9 +13,25 @@ a replacement for the commit history.
   permission. On Linux the AppImage replaces itself, and the .deb and .rpm ask
   for your password and install through apt, dnf, zypper or rpm. The check is
   one anonymous request to GitHub, at launch and every 12 hours.
+- Auto on an OpenAI-compatible provider such as DeepSeek now works like
+  Claude's Auto: the chat's model reviews each command or browser action that
+  would ask, runs the safe steps toward what you asked without a card, and still
+  asks about deletions, uploads, credentials, system settings, logins and
+  router changes. If the review fails or is unsure, you get the card as before.
 
 ### Fixed
 
+- Dragging files or images from the file explorer onto a chat attaches them,
+  as the attach button does. Before, the drop did nothing.
+- Zest's taskbar icon stays after an upgrade. The MSI's shortcuts kept their
+  icon in a folder the next release deleted, so a pinned Zest showed a blank
+  page. Both installers now tag their shortcuts with the ID Zest's windows use,
+  and the MSI's shortcuts take their icon from the installed app. A pin that
+  is already blank needs to be unpinned and pinned again once.
+- A long question from the model wraps inside its card. It ran past the
+  card's edge on one line, and so could a long choice.
+- A running turn folds its finished steps behind one "N steps" row as it
+  goes. A turn that ran 30 commands showed 30 rows until it ended.
 - On Windows, accented letters in command output read correctly. `ipconfig` on
   a Spanish Windows showed "Configuraci�n"; it now shows "Configuración". Output from
   programs that write in the ANSI code page, such as `chcp`, reads right too.

@@ -6,6 +6,7 @@ paths:
   - crates/core/src/tools/approval.rs
   - crates/core/src/tools/prepared.rs
   - crates/core/src/agent.rs
+  - crates/core/src/auto_review.rs
   - crates/desktop/src/interaction.rs
   - crates/desktop/src/native.rs
   - crates/desktop/src/native_view.rs
@@ -14,6 +15,7 @@ tests:
   - crates/desktop/src/workspace_test.rs
 verify:
   - cargo test -p zest-core --lib -- tools::approval
+  - cargo test -p zest-core --lib -- auto_review
   - cargo test -p zest-core --lib -- agent::tests
   - cargo test --locked --release --manifest-path crates/desktop/Cargo.toml -- offline_workspace_smoke attention_route_follows_window_and_chat_visibility
   - npm run gpui:test
@@ -31,6 +33,17 @@ verify:
   message telling the model to describe the change instead; **Auto** applies
   writes and `auto_eligible` commands (bash inspection and verification allowlist), asks for the
   rest; **Bypass** never asks.
+- Auto on an OpenAI-compatible provider (DeepSeek or any other endpoint set up
+  as `openai_compatible`) works like Claude's Auto. Before a command or a
+  browser click, typing or key press would show a card, the chat's own model
+  reviews it, and a reply of plain `ALLOW` runs it with no card. It allows
+  ordinary steps toward what the user asked whose effects stay on this machine
+  and can be undone. It asks about deletions, sending data off the machine,
+  running downloaded code, credentials, system settings, logins and payments,
+  and settings on other devices such as a router. Any other reply, an error, or
+  no answer within 30 seconds shows the card, so the person stays the
+  fallback. Sensitive reads still always ask. Official integrations (Claude,
+  Claude Code, Codex, ChatGPT) keep their own Auto.
 - Each desktop chat has its own policy. Real project chats default to **Auto**
   (or the project's saved `approvalMode` in `.zest/session-state.json`), while
   `--demo` chats start in **Manual** so offline approval cards remain testable; a
@@ -74,7 +87,14 @@ verify:
    `run_gated_call`: `policy.decide(name, preview.path, risk, auto_eligible)` ->
    Allow runs `run_prepared`, Block returns the reason as a tool error, Ask
    continues.
-3. On Ask: `approver.prepare(id)` registers the waiter **before**
+3. On Ask, Auto first tries `auto_review_allows` (`agent.rs`) when the provider
+   returns true from `Provider::reviews_auto_approvals` (only
+   `OpenAiCompatibleProvider`) and the call is `ToolRisk::Exec`. It sends
+   `auto_review::request` (the user's own messages from the staged history, never
+   tool results or `[Zest: ` notes, plus the call's tool, target and summary) to
+   the chat's provider and model with a 30 s timeout, records the usage, and runs
+   the call when `auto_review::allows` reads a plain `ALLOW`. Otherwise
+   `approver.prepare(id)` registers the waiter **before**
    `StreamEvent::ApprovalNeeded` is emitted (Sensitive previews lose their diff),
    then `approver.decide` races the cancel token. `AllowSession` calls
    `policy.trust(name, target)` when `risk != ToolRisk::Sensitive`.
@@ -103,7 +123,11 @@ verify:
 ## Verify
 `tools::approval` covers the mode table; `agent::tests` includes
 `gated_tools_run_sequentially_after_the_concurrent_batch` and
-`same_file_edits_in_one_batch_are_reprepared_after_the_first_write`. The desktop
+`same_file_edits_in_one_batch_are_reprepared_after_the_first_write`;
+`agent::tests::auto_reviews` covers the OpenAI-compatible Auto review (allowed
+runs with no card; any other reply, an error, another mode, another provider or a
+Sensitive call shows it), and `auto_review::tests` covers the verdict and that
+tool output never reaches the reviewer. The desktop
 `offline_workspace_smoke` test (and `npm run gpui:test`) sends `Demo: write`,
 denies the card and checks the file was not written, then allows it and checks the
 edit. `attention_route_follows_window_and_chat_visibility` covers when a card
@@ -111,6 +135,9 @@ raises a banner or a system notification. Manual check: `npm run gpui -- --demo`
 send `Demo: write`, and answer the card.
 
 ## Pitfalls
+- The Auto reviewer never refuses: every reply other than `ALLOW` falls back
+  to the card. Keep it that way, so a confused or manipulated reviewer can only
+  cost a click, never block or approve more than the person would see.
 - `auto_eligible` is an input to the mode, never a bypass: Manual still asks and
   Plan still refuses.
 - The session-grant target is `preview.path`; if a tool changes what it puts
