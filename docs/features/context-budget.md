@@ -35,7 +35,7 @@ verify:
 - The desktop app does not join a compaction's usage trace to the turn it followed; it calls `Agent::compact_context` after the turn's run ID is cleared.
 
 ## How it works
-- `native.rs` `Chat::run`, after the final save, calls `estimate_context` (`context_meter.rs`) with the agent and checkpoint count. `used_tokens` prefers the provider's `Usage::prompt_tokens()` from `Agent::last_usage` (fresh input plus cache read and write); otherwise it sums char/4 estimates from `context_budget.rs` (`system_tokens`, `conversation_tokens`, `tool_schema_tokens`). The window is `Agent::context_window()` (model descriptor, else `context_window_for_model`).
+- `native.rs` `Chat::run`, after the final save, calls `estimate_context` (`context_meter.rs`) with the agent and checkpoint count. `used_tokens` prefers the provider's `Usage::prompt_tokens()` from `Agent::last_usage` (fresh input plus cache read and write); otherwise it sums char/4 estimates from `context_budget.rs` (`system_tokens`, `conversation_tokens`, `tool_schema_tokens`). `conversation_tokens` counts each image, in a message or inside a tool result, as `IMAGE_TOKENS` (5,000) instead of its base64 length. The window is `Agent::context_window()` (model descriptor, else `context_window_for_model`).
 - If `should_auto_compact` is set and the turn was not cancelled, `Chat::compact_agent` runs on the same agent and the meter is re-estimated. The worker then sends `EvKind::SessionInfo` as "provider · model · N% context · T tokens left (measured|estimated)"; `native_view.rs` `session_parts` turns that into the status line's percentage and "XK".
 - `auto_compaction_due` / `auto_compact_threshold` (80%, rounded up) and `MIN_COMPACTION_CONVERSATION_TOKENS` live in `context_budget.rs` so the meter and compaction agree.
 - The manual button (`workspace.rs`, Checkpoints panel) sends `Cmd::Compact`, which the chat's worker runs as `Chat::compact` with a fresh agent; it marks the chat busy and `compacting` so `End` does not start the queue or raise "Response ready".
@@ -50,6 +50,7 @@ verify:
 - In `npm run gpui -- --demo`, send a message: the status line shows an estimated reading. Open Workbench > Checkpoints and press "Compact context" to check the notice and the new "Before compaction" checkpoint.
 
 ## Pitfalls
+- An image once counted at its base64 length over four, so a 4 MB phone photo read as about a million tokens. The next turn on DeepSeek's 1M window compacted the conversation before its first step, although the provider had measured it at about 1%. `context_budget::tests::a_pasted_photo_costs_what_a_model_reads_not_its_file_size` covers it.
 - Never read `input_tokens` alone as occupancy; with prompt caching it excludes nearly the whole prompt and compaction would fire late or never.
 - `can_compact` uses the conversation estimate, not the measured total: system prompt and tool schemas can approach the threshold alone and compaction cannot shrink them.
 - Pruning is compaction-only. Rewriting a tool result on an ordinary turn breaks the cached prompt prefix.
