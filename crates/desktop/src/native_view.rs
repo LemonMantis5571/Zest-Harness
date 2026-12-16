@@ -200,6 +200,9 @@ mod tests {
     }
 }
 impl EventEmitter<ChatChanged> for Root {}
+/// The agent started using the browser: show it beside the chat.
+pub struct ShowBrowser;
+impl EventEmitter<ShowBrowser> for Root {}
 pub struct ChooseModel(pub Option<Point<Pixels>>);
 impl EventEmitter<ChooseModel> for Root {}
 pub struct ChooseMode(pub Point<Pixels>);

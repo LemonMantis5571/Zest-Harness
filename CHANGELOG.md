@@ -5,6 +5,12 @@ a replacement for the commit history.
 
 ## Unreleased
 
+### Added
+
+- On Windows the Zest Browser shows inside the Zest window, in a Browser tab
+  beside the chat, instead of a window of its own. It opens there when the
+  agent starts browsing, and you can click and type in it.
+
 ## 0.6.0 stable - 2026-12-15
 
 ### Fixed

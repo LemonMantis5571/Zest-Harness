@@ -56,6 +56,7 @@ enum Panel {
     Commands,
     Mcp,
     Activity,
+    Browser,
     Outline,
     Files,
     Changes,
@@ -630,6 +631,14 @@ impl Workspace {
         })
         .detach();
         let owner = id.clone();
+        cx.subscribe(&view, move |ws, _, _: &native_view::ShowBrowser, cx| {
+            if ws.active == owner && browser_pane::EMBEDS && !ws.shows(Panel::Browser) {
+                ws.reveal_tool(Panel::Browser);
+                cx.notify();
+            }
+        })
+        .detach();
+        let owner = id.clone();
         cx.subscribe(&view, move |ws, _, event: &native_view::ChooseMode, cx| {
             ws.select_chat(&owner);
             ws.toggle_popover(ComposerPopover::Mode(event.0), cx);
@@ -1187,7 +1196,75 @@ impl Workspace {
     }
 
     /// `panel`'s content: the page body, or the Workbench panel's beside the chat.
+    /// Whether the active chat's browser may show: its panel is on screen and
+    /// nothing floats over it. The browser is a native window drawn above
+    /// everything Zest draws, so a popover or the palette would sit under it.
+    fn browser_on_screen(&self) -> bool {
+        self.shows(Panel::Browser) && self.popover.is_none() && self.palette.is_none()
+    }
+
+    /// Hides every chat's browser except the one the panel shows this frame.
+    fn hide_other_browsers(&self, cx: &App) {
+        let shown = self.browser_on_screen();
+        for (id, view) in &self.chats {
+            if shown && *id == self.active {
+                continue;
+            }
+            if let Some(chat) = view.read(cx).native.as_ref() {
+                chat.browser().place(None);
+            }
+        }
+    }
+
+    /// The Browser panel: the chat's browser window, placed over this area.
+    fn browser_body(&self, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        let note = if !browser_pane::EMBEDS {
+            "On this system the Zest Browser opens in its own window."
+        } else {
+            "The browser shows here when the agent opens a page."
+        };
+        let browser = self.browser_on_screen().then(|| self.chat(cx).browser());
+        div()
+            .id(id)
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .child(
+                div()
+                    .p_3()
+                    .text_size(px(13.))
+                    .text_color(rgb(theme::muted_foreground()))
+                    .child(note),
+            )
+            .when_some(browser.filter(|_| browser_pane::EMBEDS), |d, browser| {
+                d.child(
+                    canvas(
+                        move |bounds, window, _| {
+                            let place = browser_pane::host_of(window).and_then(|host| {
+                                browser_pane::Place::new(
+                                    host,
+                                    (f32::from(bounds.origin.x), f32::from(bounds.origin.y)),
+                                    (f32::from(bounds.size.width), f32::from(bounds.size.height)),
+                                    window.scale_factor(),
+                                )
+                            });
+                            browser.place(place);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                )
+            })
+            .into_any_element()
+    }
+
     fn panel_body_for(&self, panel: Panel, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        if panel == Panel::Browser {
+            return self.browser_body(id, cx);
+        }
         let chat = self.chat(cx);
         let mut body = div()
             .id(id)
@@ -3928,6 +4005,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.track_navigation();
+        self.hide_other_browsers(cx);
         let main = if self.panel == Panel::Chat {
             let chat = chrome::canvas_frame(self.panes(cx), self.surfaces().canvas);
             match self.dock {

@@ -20,6 +20,7 @@ verify:
 - `npm run gpui -- --demo` opens the desktop app on a new temporary directory. Nothing is read from or written to a real project, and no provider, API key or sign-in is needed. The directory is deleted when the app exits.
 - Every chat uses the built-in `demo` provider with the model `offline`. The provider settings show "Offline demo provider".
 - An ordinary message streams a short thinking line and then the reply "Offline reply. This conversation has N wire messages.", word by word, so streaming, stop and history all work offline.
+- `Demo: browse` makes the provider open https://example.com with the browser tool, so the Workbench's Browser panel shows a page. It is the one trigger that needs the network.
 - `Demo: write` makes the provider request `write_file` for `demo.txt`. The request goes through the normal approval card; approving it writes the file in the temporary project, and Changes shows it. Like a streaming provider, the demo sends `ToolCallStart` before it returns the call, so the step row shows while the card waits; the window drops a result whose start it never saw.
 - `Demo: question` makes the provider call `ask_user` with "Which file?" and the choices First and Second, so the question card can be answered.
 - Some areas stay off in the demo: Add-ons say they are available in project windows, the Usage panel does not request provider quota, and the delegation board does not list worker targets from configured providers.

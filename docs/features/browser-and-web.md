@@ -3,6 +3,7 @@ title: Local browser and web search
 summary: The agent can drive a Zest browser window (open, read, click, type) behind approvals, and search the public web through DuckDuckGo without an API key.
 paths:
   - crates/core/src/tools/browser_dom.rs
+  - crates/desktop/src/browser_pane.rs
   - crates/desktop/src/web_content.rs
   - crates/desktop/src/web_window.rs
   - crates/core/src/tools/browser.rs
@@ -10,6 +11,7 @@ paths:
 verify:
   - cargo test -p zest-core --lib -- tools::browser
   - cargo test -p zest-core --lib -- tools::web_search
+  - cargo test --locked --release --manifest-path crates/desktop/Cargo.toml -- browser_pane:: pane_tests command_tests
 ---
 
 # Local browser and web search
@@ -31,8 +33,16 @@ verify:
 - The approval card for `type` names the locator, never the typed text.
 - The browser tool is parent-only: delegated workers never get it, and it is not
   registered when a CLI provider owns the agent loop.
-- In the desktop app each chat has its own browser window ("Zest Browser",
-  1080 x 760), opened on the chat's first `open`. Any other action before that
+- On Windows the browser shows inside Zest's window, in the Workbench's
+  Browser tab beside the chat, as Claude's app does. When the agent starts a
+  `browser` call in the chat you are on, the Workbench opens on that tab. The
+  page is hidden while another tab, a page, another chat, a popover or the
+  palette is showing, because the browser is a native window drawn above
+  everything Zest draws; it comes back when the tab shows again. You can click
+  and type in it, for example to sign in yourself. On Linux it keeps a window of
+  its own and the tab says so.
+- In the desktop app each chat has its own browser (on Linux a window, "Zest
+  Browser", 1080 x 760), opened on the chat's first `open`. Any other action before that
   fails with "No browser page is open. Open a URL first." The window runs as a
   separate process with a throwaway profile: no devtools, no clipboard access,
   every permission request denied, no new windows, no downloads, and on Windows
@@ -63,14 +73,28 @@ verify:
    line each over the child's stdin and stdout (4 MiB per request, 2 MiB per
    reply). `wait` resends every 100 ms until the reply says `ready` (or `found`
    with a locator). The session is kept only after a complete, successful
-   exchange.
+   exchange. Lines to the child go through one writer task, so a placement can
+   be sent while an action waits for its reply.
+   On Windows the child also gets `ZEST_BROWSER_EMBED` and starts its window
+   hidden. `Browser::place` sends `{"place": {host, x, y, width, height}}` or
+   `{"place": null}` (no reply) when the placement changes, and a new child gets
+   the current one as it starts. The Browser tab (`Workspace::browser_body` in
+   `workspace.rs`) measures itself with a `canvas` every frame and places the
+   active chat's browser there (`browser_pane::Place::new` turns logical pixels
+   into physical ones, `host_of` gives the Zest window's handle);
+   `hide_other_browsers` hides the rest at the start of each render.
+   `Root` emits `ShowBrowser` on a `browser` ToolStart, and the workspace
+   reveals the tab.
 5. In the child, `web_window::dispatch` (called first in `main.rs`) runs `run`:
    a tao window with a wry webview. `open` rebuilds the webview with a navigation
    handler that allows only external HTTP(S) URLs. Other actions evaluate the
    script from `zest_core::tools::browser_dom::page_action` and answer with
    `decode_eval_result`: `snapshot` collects `innerText` plus interactive
    elements, and the locator helpers serve click, type, press and wait. The
-   child exits when its stdin closes or its window is closed.
+   child exits when its stdin closes or its window is closed. A placement
+   (`web_window::read_command`) goes to `browser_pane::apply`: the first one
+   makes the window a child of Zest's (`SetParent`, `WS_CHILD`), each one moves
+   and shows it with `SetWindowPos`, and `null` hides it.
 6. `WebSearch::run` -> `search_duckduckgo` -> `parse_ddg_html` (regex over the
    result HTML; `decode_ddg_href` unwraps `uddg=` redirect links).
 

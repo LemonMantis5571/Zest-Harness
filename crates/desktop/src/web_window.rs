@@ -29,8 +29,21 @@ use zest_core::{
 
 enum Command {
     Browser(BrowserRequest),
+    /// Where the window goes inside Zest's window, or `None` to hide it.
+    Place(Option<crate::browser_pane::Place>),
     Loaded(u64, String),
     Close,
+}
+
+/// One line from Zest: a placement (no reply) or a browser action.
+fn read_command(line: &[u8]) -> Result<Command, String> {
+    let value = serde_json::from_slice::<Value>(line).map_err(|e| e.to_string())?;
+    if let Some(place) = value.get("place") {
+        return serde_json::from_value(place.clone())
+            .map(Command::Place)
+            .map_err(|e| e.to_string());
+    }
+    BrowserRequest::from_value(&value).map(Command::Browser)
 }
 const MAX_COMMAND: u64 = 4 * 1024 * 1024;
 fn read_line(input: &mut impl BufRead) -> Result<Option<Vec<u8>>, String> {
@@ -136,8 +149,14 @@ fn run(shown: Option<Shown>) -> Result<(), String> {
         }
         None => None,
     };
+    // Shown inside Zest's window: hidden until Zest says where.
+    let embedded = !artifact
+        && crate::browser_pane::EMBEDS
+        && std::env::var_os(crate::browser_pane::EMBED_ENV).is_some();
     let event_loop = EventLoopBuilder::<Command>::with_user_event().build();
     let window = WindowBuilder::new()
+        .with_visible(!embedded)
+        .with_decorations(!embedded)
         .with_title(
             document
                 .as_ref()
@@ -199,12 +218,9 @@ fn run(shown: Option<Shown>) -> Result<(), String> {
             if artifact {
                 break;
             }
-            let result = serde_json::from_slice::<Value>(&line)
-                .map_err(|e| e.to_string())
-                .and_then(|v| BrowserRequest::from_value(&v));
-            match result {
-                Ok(request) => {
-                    if input_proxy.send_event(Command::Browser(request)).is_err() {
+            match read_command(&line) {
+                Ok(command) => {
+                    if input_proxy.send_event(command).is_err() {
                         break;
                     }
                 }
@@ -215,9 +231,18 @@ fn run(shown: Option<Shown>) -> Result<(), String> {
     });
     let mut epoch = 0u64;
     let mut opening = None;
+    #[cfg_attr(not(windows), allow(unused_mut, unused_variables))]
+    let mut parent: Option<isize> = None;
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
         match event {
+            #[cfg_attr(not(windows), allow(unused_variables))]
+            Event::UserEvent(Command::Place(place)) => {
+                #[cfg(windows)]
+                if embedded {
+                    crate::browser_pane::apply(&window, place.as_ref(), &mut parent);
+                }
+            }
             Event::UserEvent(Command::Close)
             | Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
@@ -277,6 +302,21 @@ fn run(shown: Option<Shown>) -> Result<(), String> {
             _ => {}
         }
     })
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    #[test]
+    fn a_placement_line_moves_the_window_and_a_request_acts() {
+        let place = read_command(br#"{"place":{"host":7,"x":1,"y":2,"width":3,"height":4}}"#).unwrap();
+        assert!(matches!(place, Command::Place(Some(p)) if p.host == 7 && p.width == 3));
+        assert!(matches!(read_command(br#"{"place":null}"#).unwrap(), Command::Place(None)));
+        let open = read_command(br#"{"action":"open","url":"https://example.com"}"#).unwrap();
+        assert!(matches!(open, Command::Browser(request) if request.action == BrowserAction::Open));
+        assert!(read_command(br#"{"place":"left"}"#).is_err());
+    }
 }
 
 struct ArtifactRoutes {

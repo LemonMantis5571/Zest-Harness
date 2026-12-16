@@ -24,6 +24,7 @@ mod md;
 mod seed;
 mod view;
 mod wv;
+mod browser_pane;
 mod web_content;
 mod web_window;
 mod artifact;
@@ -531,6 +532,9 @@ impl Root {
                     dirty = true;
                 }
                 EvKind::ToolStart { id, name } => {
+                    if name == "browser" && self.native.is_some() {
+                        cx.emit(native_view::ShowBrowser);
+                    }
                     self.finish_think();
                     let row = Trace {
                         kind: TraceKind::Tool { name, status: ToolStatus::Running, secs: 0. },

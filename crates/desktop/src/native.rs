@@ -168,6 +168,11 @@ pub fn provider_failure(err: HarnessError) -> HarnessError {
 }
 
 impl Chat {
+    /// This chat's browser, which the Workbench's Browser panel shows.
+    pub fn browser(&self) -> Arc<crate::web_content::Browser> {
+        self.browser.clone()
+    }
+
     pub fn new(project: Project, thread: Thread) -> Self {
         let provider = thread
             .provider_id
@@ -416,6 +421,7 @@ impl Chat {
             let mut tools = ToolRegistry::new();
             register_write_tools(&mut tools, &self.project.path).map_err(error)?;
             register_question_tool(&mut tools);
+            tools.register(Arc::new(zest_core::tools::browser::BrowserTool::new(self.browser.clone())));
             (
                 Agent::new(Arc::new(Demo), tools)
                     .with_approver(host.clone())
@@ -1232,6 +1238,12 @@ impl Provider for Demo {
             Some("Demo: write") => Some((
                 "write_file",
                 serde_json::json!({"path":"demo.txt","content":"Approved in GPUI"}),
+            )),
+            // Opens a real page in the chat's browser, so the Browser panel has
+            // something to show. Needs the network, unlike the other triggers.
+            Some("Demo: browse") => Some((
+                "browser",
+                serde_json::json!({"action": "open", "url": "https://example.com"}),
             )),
             Some("Demo: question") => Some((
                 "ask_user",
