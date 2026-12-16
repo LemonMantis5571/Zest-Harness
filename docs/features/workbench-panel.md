@@ -26,7 +26,7 @@ verify:
   closes it again, and reopens it on the tool shown last (Changes the first
   time). The panel is 520 px wide to start; dragging its left edge (or Left and
   Right on the focused edge, Home and End for the extremes, a double-click to
-  reset) resizes it between 340 px and the width that leaves the chat 380 px.
+  reset) resizes it between 340 px and the width that leaves the chat 420 px.
 - Things that point at the work open the panel instead of leaving the chat: the
   branch strip above the composer opens Changes, a file link in the transcript
   opens Files at that file, running a project action opens Jobs, and the header's

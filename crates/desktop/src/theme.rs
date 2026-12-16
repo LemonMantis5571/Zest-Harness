@@ -275,7 +275,7 @@ pub const WARNING: u32 = 0xedb200;
 /// Text on primary buttons.
 pub const ON_PRIMARY: u32 = 0xffffff;
 
-pub const SIDEBAR_WIDTH: f32 = 260.;
+pub const SIDEBAR_WIDTH: f32 = 224.;
 pub const CHAT_MAX: f32 = 720.;
 
 pub const MONO: &str = "Consolas";

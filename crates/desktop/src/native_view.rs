@@ -267,6 +267,9 @@ mod tests {
     }
 }
 impl EventEmitter<ChatChanged> for Root {}
+/// The agent started using the browser: show it beside the chat.
+pub struct ShowBrowser;
+impl EventEmitter<ShowBrowser> for Root {}
 pub struct ChooseModel(pub Option<Point<Pixels>>);
 impl EventEmitter<ChooseModel> for Root {}
 pub struct ChooseMode(pub Point<Pixels>);
@@ -281,6 +284,9 @@ pub struct ComposerOpenPr;
 impl EventEmitter<ComposerOpenPr> for Root {}
 pub struct ForkFromChat;
 impl EventEmitter<ForkFromChat> for Root {}
+/// A web link clicked in the chat, for the Zest Browser.
+pub struct OpenLink(pub String);
+impl EventEmitter<OpenLink> for Root {}
 pub struct OpenLocalFile {
     pub rel_path: String,
     pub line: Option<usize>,
