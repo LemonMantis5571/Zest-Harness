@@ -5,6 +5,11 @@ a replacement for the commit history.
 
 ## Unreleased
 
+### Fixed
+
+- Dragging files or images from the file explorer onto a chat attaches them,
+  as the attach button does. Before, the drop did nothing.
+
 ## 0.6.0 stable - 2026-12-15
 
 ### Fixed
