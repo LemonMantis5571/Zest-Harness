@@ -280,7 +280,21 @@ mod tests {
         "creation_flags",
         "prepare_sync_external_command",
         "spawn_command",
+        // `codex_models::run_discovery` sets the flags on the command it is given.
+        "run_discovery(",
     ];
+
+    /// A spawn's builder ends before the next spawn or the next function.
+    fn starts_next_spawn_or_function(line: &str) -> bool {
+        let line = line.trim_start();
+        let line = line.strip_prefix("pub ").unwrap_or(line);
+        let line = line
+            .strip_prefix("pub(crate) ")
+            .or_else(|| line.strip_prefix("pub(super) "))
+            .unwrap_or(line);
+        let line = line.strip_prefix("async ").unwrap_or(line);
+        line.starts_with("fn ") || line.contains("Command::new(")
+    }
 
     fn production_source(text: &str) -> &str {
         text.find("#[cfg(test)]\nmod tests")
@@ -309,7 +323,10 @@ mod tests {
                 if EXEMPT.iter().any(|exempt| line.contains(exempt)) {
                     continue;
                 }
-                let window = &lines[index..lines.len().min(index + 45)];
+                let end = (index + 1..lines.len().min(index + 45))
+                    .find(|&next| starts_next_spawn_or_function(lines[next]))
+                    .unwrap_or_else(|| lines.len().min(index + 45));
+                let window = &lines[index..end];
                 if !window
                     .iter()
                     .any(|line| HIDDEN.iter().any(|hidden| line.contains(hidden)))
@@ -320,13 +337,16 @@ mod tests {
         }
     }
 
+    /// The desktop app runs code from all three crates. A console window that a child opens
+    /// takes the foreground, and when it closes Windows activates the next window, which can
+    /// be Zest's own.
     #[test]
     fn every_spawn_hides_its_console_window() {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut found = Vec::new();
-        unhidden_spawns(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-            &mut found,
-        );
+        for source in ["core/src", "coordinator/src", "desktop/src"] {
+            unhidden_spawns(&crates.join(source), &mut found);
+        }
         assert!(
             found.is_empty(),
             "these spawns open a console window from the desktop app; call \
