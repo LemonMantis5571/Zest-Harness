@@ -12,6 +12,10 @@ a replacement for the commit history.
   page. Both installers now tag their shortcuts with the ID Zest's windows use,
   and the MSI's shortcuts take their icon from the installed app. A pin that
   is already blank needs to be unpinned and pinned again once.
+- A long question from the model wraps inside its card. It ran past the
+  card's edge on one line, and so could a long choice.
+- A running turn folds its finished steps behind one "N steps" row as it
+  goes. A turn that ran 30 commands showed 30 rows until it ended.
 - On Windows, accented letters in command output read correctly. `ipconfig` on
   a Spanish Windows showed "Configuraci�n"; it now shows "Configuración". Output from
   programs that write in the ANSI code page, such as `chcp`, reads right too.
