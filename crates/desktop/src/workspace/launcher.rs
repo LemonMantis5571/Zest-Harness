@@ -215,6 +215,16 @@ pub(super) fn forget_recent_project(registry_dir: &Path, path: &Path) -> Result<
     Ok(())
 }
 
+/// Takes the open project out of the recent list, and names what its window shows next: the most
+/// recent project left, or `None` for the start screen. Its folder and chats stay.
+pub(super) fn forget_open_project(
+    registry_dir: &Path,
+    path: &Path,
+) -> Result<Option<PathBuf>, String> {
+    forget_recent_project(registry_dir, path)?;
+    Ok(load_recent_projects(registry_dir).into_iter().next())
+}
+
 /// Same short folder format as pre-GPUI `ProviderPicker.tsx`: last two path segments.
 fn short_root(path: &Path) -> String {
     let cleaned = zest_core::display_path(path);
@@ -272,7 +282,7 @@ fn cli_enable_copy(choice: ProviderChoice) -> Option<(&'static str, &'static str
 }
 
 impl Launcher {
-    fn new(cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(cx: &mut Context<Self>) -> Self {
         let registry_dir = default_registry_dir();
         let config_root = registry_dir.clone().unwrap_or_default();
         let config = Config::find(&config_root)
@@ -1531,6 +1541,29 @@ mod tests {
         // A folder that is not listed changes nothing.
         forget_recent_project(dir.path(), &p1).unwrap();
         assert_eq!(load_recent_projects(dir.path()).len(), 1);
+    }
+
+    /// The reported dead end: the project a window had open had no way out of the list.
+    #[::core::prelude::v1::test]
+    fn removing_the_open_project_moves_to_the_next_recent_one_then_the_start_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = dir.path().join("older");
+        let open = dir.path().join("open");
+        std::fs::create_dir_all(&older).unwrap();
+        std::fs::create_dir_all(open.join(".zest/threads")).unwrap();
+        record_recent_project(dir.path(), &older);
+        record_recent_project(dir.path(), &open);
+
+        assert_eq!(
+            forget_open_project(dir.path(), &open).unwrap(),
+            Some(std::fs::canonicalize(&older).unwrap())
+        );
+        assert!(open.join(".zest/threads").is_dir(), "the folder and its chats stay");
+        assert_eq!(
+            forget_open_project(dir.path(), &older).unwrap(),
+            None,
+            "with nothing left, the window shows the start screen"
+        );
     }
 
     #[::core::prelude::v1::test]
