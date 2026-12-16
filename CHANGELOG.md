@@ -18,6 +18,11 @@ a replacement for the commit history.
 - The project a window has open can be removed from Zest too. Its row in the
   sidebar has the same **Remove from Zest** button as the other projects; the
   window then opens your next recent project, or the start screen.
+- Claude Code replies come sooner. A short reply took 7–9 s; in a timed run it
+  now took 3.4 s for a chat's first message and 1.5 s for the next. Zest
+  started Claude Code again for every message and had it reload the session.
+  It now keeps Claude Code running for each open chat, and starts it when you
+  open the chat.
 - A Claude Code chat whose saved session is gone could still fail with
   "provider stdin failed: Broken pipe" instead of starting a new session, when
   the CLI exited before Zest sent the message.

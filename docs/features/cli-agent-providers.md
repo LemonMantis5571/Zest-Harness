@@ -64,6 +64,31 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   is sent for explicit Haiku 5.5 as well as the larger models, but not legacy
   Haiku ids or the deployment-dependent `haiku` alias. A stored session is resumed with `--resume` only if
   it was created for the same model; `/btw` side turns use `--fork-session`.
+- Claude Code stays running between a chat's messages. A turn ends at the
+  CLI's `result` with stdin left open (`run_headless_turn_on` in
+  `external_agent.rs`), and the provider keeps the process for that session
+  (`ClaudeCodeProvider::kept`). The chat's next message goes to the same
+  process instead of starting `claude --resume` again, which cost about 1.5 s
+  of every message (first text 0.7–0.8 s instead of 2.2–2.4 s, measured on
+  2.1.302). A process is used only by a turn with the same model and
+  arguments (`settings_key`: effort, approval mode, tools; the session is
+  matched on its own), so a changed setting resumes the session in a new
+  process, which replaces the old one. A side chat's first message never
+  borrows its parent's process, because it must fork the session. A process
+  that exited is replaced, and one is kept only after a turn that ended
+  cleanly: a stopped or failed turn closes it. A project keeps at most three
+  (`MAX_KEPT`: a chat in each half of a split view and one for a new chat)
+  and stops the oldest. The provider is in the project's `ProviderPool`
+  (`keeps_warm_process`), so closing the project or changing the provider's
+  settings stops them all.
+- When a chat opens or its model is picked, `warm_up` starts the process its
+  next message will use: for a new chat, one with no session; for a chat with
+  a session, `claude --resume <id>`. The CLI loads its settings, hooks, MCP
+  servers and the session while the user types, so SessionStart hooks run
+  when the chat opens rather than at its first message. A warm-up during a
+  turn in the same session (`busy`) starts nothing. A process that stays
+  open does not see later edits to `CLAUDE.md` or the MCP configuration until
+  it is restarted, as in an interactive Claude Code session.
 - With `Task` in scope Claude Code also gets `--forward-subagent-text`, so
   subagent records (tagged `parent_tool_use_id`) reach the stream. They never
   join the answer or open rows of their own: the subagent's latest message or
@@ -149,7 +174,7 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
   before killing it. A CLI that does not answer the interrupt is killed after
   the 10 s.
 - After a user Stop, the agent keeps the CLI provider's session (`keeps_session_after` in `agent.rs`), and the next turn resumes the same Codex thread or Claude Code session. Any other failure still starts a fresh one.
-- When Claude Code no longer has the saved session, `--resume` fails with "No conversation found with session ID: …" before the model runs (2.1.302 exits 1). `stream_turn` then runs once more without `--resume`, with the transcript in the prompt (`is_missing_session`), and shows a "restarted" row: "Started a new Claude Code session: the saved one was not found". The new session id is carried forward. The CLI can exit before Zest writes the prompt, so a failed prompt write (a broken pipe) does not end the run: `spawn_headless_with_session` closes stdin, reads what the CLI printed and its exit, and reports the CLI's own error, which is what `is_missing_session` looks for. The write error is reported only if the CLI exited cleanly.
+- When Claude Code no longer has the saved session, `--resume` fails with "No conversation found with session ID: …" before the model runs (2.1.302 exits 1). `stream_turn` then runs once more without `--resume`, with the transcript in the prompt (`is_missing_session`), and shows a "restarted" row: "Started a new Claude Code session: the saved one was not found". The new session id is carried forward. The CLI can exit before Zest writes the prompt, so a failed prompt write (a broken pipe) does not end the run: `run_headless_turn_on` closes stdin, reads what the CLI printed and its exit, and reports the CLI's own error, which is what `is_missing_session` looks for. The write error is reported only if the CLI exited cleanly.
 - Claude permission requests (`can_use_tool`) become Zest approval cards; every
   path that cannot reach a human answers deny. A file the user allows on a card
   is remembered for the turn, so the secret guard does not ask about it again.
@@ -278,10 +303,12 @@ sign-in are in [providers-and-sign-in](providers-and-sign-in.md).
    `auth_status` comes from `detect_claude_code` and `detect_codex_cli`
    (`auth.rs`).
 2. Claude Code: `stream_turn` → `turn_spec::compose` (instructions, tool scope,
-   delivery; transcript sent once, then carried by `--resume`) → `args` →
-   `tools::external_agent::run_headless_command_streaming` with
-   `ClaudePermissions` (a `ControlResponder` built on `claude_control`) and
-   `ClaudeNormalizer` (`claude_stream.rs`, a `StreamNormalizer`).
+   delivery; transcript sent once, then carried by `--resume` or the kept
+   process) → `args` → the kept process for that session and `settings_key`
+   (`take_kept`) or `tools::external_agent::start_headless_session` →
+   `run_headless_turn_on` with `ClaudePermissions` (a `ControlResponder`
+   built on `claude_control`) and `ClaudeNormalizer` (`claude_stream.rs`, a
+   `StreamNormalizer`) → `keep` after a clean turn.
 3. `stream_contract.rs` checks each stream against `CLAUDE_CODE_CONTRACT` and
    reports Ok / Degraded / Violated (`report_stream_health`); drift is a report,
    not a failure.
