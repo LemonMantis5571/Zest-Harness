@@ -26,11 +26,80 @@ pub struct Captured {
 
 impl Captured {
     pub fn to_lossy_string(&self) -> String {
-        String::from_utf8_lossy(&self.bytes).to_string()
+        console_text(&self.bytes)
     }
 
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
+    }
+}
+
+/// A command's output as text. UTF-8 is kept as it is. On Windows, output that
+/// is not UTF-8 and holds no UTF-8 letters is in the console's code page: cmd's
+/// own messages, `ipconfig`, `netsh` and most tools older than Windows 10 write
+/// "Configuración" as `Configuraci\xA2n` in code page 850, which a UTF-8 decode
+/// shows as "Configuraci�n". Output that mixes UTF-8 letters with bad bytes
+/// is UTF-8 cut short, so it stays UTF-8.
+pub fn console_text(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    #[cfg(windows)]
+    if !has_utf8_letters(bytes) {
+        if let Some(text) = windows_code_page::decode(bytes, windows_code_page::oem()) {
+            return text;
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Whether the valid parts of `bytes` hold a character beyond ASCII.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn has_utf8_letters(bytes: &[u8]) -> bool {
+    bytes.utf8_chunks().any(|chunk| !chunk.valid().is_ascii())
+}
+
+#[cfg(windows)]
+pub(crate) mod windows_code_page {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetOEMCP() -> u32;
+        fn MultiByteToWideChar(
+            code_page: u32,
+            flags: u32,
+            multi_byte: *const u8,
+            multi_byte_len: i32,
+            wide: *mut u16,
+            wide_len: i32,
+        ) -> i32;
+    }
+
+    /// The code page console programs write in when no one has changed it.
+    pub fn oem() -> u32 {
+        unsafe { GetOEMCP() }
+    }
+
+    /// `bytes` read in `code_page`, or `None` if Windows cannot read them.
+    pub fn decode(bytes: &[u8], code_page: u32) -> Option<String> {
+        let len = i32::try_from(bytes.len()).ok()?;
+        let wide_len = unsafe {
+            MultiByteToWideChar(code_page, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0)
+        };
+        if wide_len <= 0 {
+            return None;
+        }
+        let mut wide = vec![0u16; wide_len as usize];
+        let written = unsafe {
+            MultiByteToWideChar(
+                code_page,
+                0,
+                bytes.as_ptr(),
+                len,
+                wide.as_mut_ptr(),
+                wide_len,
+            )
+        };
+        (written == wide_len).then(|| String::from_utf16_lossy(&wide))
     }
 }
 
@@ -86,6 +155,35 @@ where
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn utf8_output_is_kept_as_it_is() {
+        assert_eq!(
+            console_text("Configuración ✓".as_bytes()),
+            "Configuración ✓"
+        );
+    }
+
+    #[test]
+    fn utf8_cut_short_stays_utf8() {
+        let mut bytes = "Configuración ".as_bytes().to_vec();
+        bytes.extend_from_slice(&"✓".as_bytes()[..2]);
+        assert_eq!(console_text(&bytes), "Configuración �");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn console_code_page_output_reads_as_its_letters() {
+        assert_eq!(
+            windows_code_page::decode(b"Configuraci\xA2n IP de Windows", 850).as_deref(),
+            Some("Configuración IP de Windows")
+        );
+        assert!(!has_utf8_letters(b"Configuraci\xA2n"));
+        // On this machine's own code page, whatever it is, nothing is lost.
+        if !matches!(windows_code_page::oem(), 65001) {
+            assert!(!console_text(b"Configuraci\xA2n").contains('\u{FFFD}'));
+        }
+    }
 
     async fn through_pipe(write: Vec<u8>, limit: usize) -> Captured {
         let (mut writer, mut reader) = tokio::io::duplex(64 * 1024);
