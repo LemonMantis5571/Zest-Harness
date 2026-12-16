@@ -6,7 +6,7 @@ members = [
     "crates/cli",
     "crates/plugin-api",
     "crates/plugins/now-playing",
-    "crates/plugins/wallpaper",
+    "crates/wallpaper",
 ]
 # The desktop app has its own workspace and lockfile (see crates/desktop/Cargo.toml).
 exclude = ["crates/desktop"]
