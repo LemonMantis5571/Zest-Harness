@@ -1098,6 +1098,20 @@ pub trait Provider: Send + Sync {
         false
     }
 
+    /// Whether this provider keeps a process running between turns that its next turn uses,
+    /// as the Codex app-server does. A front-end that builds a runtime for every turn keeps
+    /// such a provider in a [`registry::ProviderPool`], or each turn starts the process again.
+    fn keeps_warm_process(&self) -> bool {
+        false
+    }
+
+    /// Gets ready for the turn `next` describes (its messages are left out) before it is sent,
+    /// so it does not wait: the Codex app-server starts and opens the chat's thread. Only a
+    /// provider that [keeps a process](Self::keeps_warm_process) does anything.
+    async fn warm_up(&self, _next: &TurnRequest) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether the endpoint honours Anthropic prompt caching (`cache_control`).
     ///
     /// Defaults to false, which is the honest answer for anything that is not

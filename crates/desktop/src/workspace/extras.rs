@@ -116,7 +116,7 @@ impl Workspace {
         self.apply_extra(Action::Refresh, cx);
     }
 
-    /// Fills for the sidebar, header and canvas: see-through while a wallpaper shows.
+    /// Fills for the header and canvas: see-through while a wallpaper shows.
     pub(super) fn surfaces(&self) -> crate::theme::Surfaces {
         crate::theme::Surfaces::new(crate::theme::palette(), self.extras.backdrop())
     }

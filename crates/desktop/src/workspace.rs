@@ -1111,6 +1111,7 @@ impl Workspace {
                 model,
                 effort,
             };
+            chat.warm_up();
             self.chats[&self.active].update(cx, |r, cx| {
                 r.session_label = chat.session_label();
                 cx.notify();
@@ -3971,22 +3972,23 @@ impl Render for Workspace {
             .text_color(rgb(fg()))
             .text_size(px(14.))
             .relative()
-            .when_some(self.extras.image.clone().zip(backdrop), |d, (image, backdrop)| {
-                d.child(img(image).absolute().inset_0().size_full().object_fit(ObjectFit::Cover))
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .bg(crate::theme::alpha(crate::theme::background(), backdrop.scrim)),
-                    )
-            })
-            .child(self.sidebar(cx))
+            // The sidebar is left as it is without a wallpaper; the photo sits behind the chat side.
+            .child(crate::theme::without_wallpaper(|| self.sidebar(cx)))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_w_0()
+                    .relative()
+                    .when_some(self.extras.image.clone().zip(backdrop), |d, (image, backdrop)| {
+                        d.child(img(image).absolute().inset_0().size_full().object_fit(ObjectFit::Cover)).child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .bg(crate::theme::alpha(crate::theme::background(), backdrop.scrim)),
+                        )
+                    })
                     .child(self.header(cx))
                     .child(main),
             )
