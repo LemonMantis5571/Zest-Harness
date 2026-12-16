@@ -31,6 +31,9 @@ jobs:
       # keyring needs the Secret Service (D-Bus) headers; aws-lc-rs needs cmake.
       - name: Install system dependencies
         run: |
+          # The runner's packages.microsoft.com source sometimes answers 403, which fails
+          # the whole update. Nothing installed here comes from it.
+          sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f || true
           sudo apt-get update
           sudo apt-get install -y \
             build-essential pkg-config libssl-dev cmake libdbus-1-dev curl wget file tar
@@ -92,6 +95,9 @@ jobs:
 
       - name: Install build dependencies
         run: |
+          # The runner's packages.microsoft.com source sometimes answers 403, which fails
+          # the whole update. Nothing installed here comes from it.
+          sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f || true
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config libssl-dev cmake \
             libdbus-1-dev curl wget file tar
