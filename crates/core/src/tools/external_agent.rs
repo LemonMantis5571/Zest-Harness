@@ -645,7 +645,7 @@ pub(crate) async fn run_headless_turn_on(
         // what it printed or its exit code.
         Ok(run) => {
             let status = process.wait().await.map_err(|error| error.to_string());
-            let stderr = process.stderr_tail();
+            let stderr = process.stderr_after_exit().await;
             Err(match (status, unsent) {
                 (Ok(status), _) if !status.success() => {
                     failed_process_detail(&run, status, &stderr)
@@ -666,7 +666,7 @@ pub(crate) async fn run_headless_turn_on(
                 }
             }
             process.kill().await;
-            Err(with_stderr(error, process.stderr_tail()))
+            Err(with_stderr(error, process.stderr_after_exit().await))
         }
     };
     outcome.map_err(|error| {
