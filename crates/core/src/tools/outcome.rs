@@ -60,7 +60,8 @@ impl ToolOutcome {
 
 #[derive(Debug, Clone)]
 pub struct ToolImage {
-    png_base64: String,
+    media_type: &'static str,
+    data_base64: String,
 }
 
 impl ToolImage {
@@ -83,11 +84,35 @@ impl ToolImage {
         if width == 0 || height == 0 || width > 1920 || height > 1920 {
             return Err("screenshot dimensions are out of bounds".into());
         }
-        Ok(Self { png_base64 })
+        Ok(Self {
+            media_type: "image/png",
+            data_base64: png_base64,
+        })
+    }
+
+    pub fn jpeg(jpeg_bytes: &[u8]) -> Result<Self, String> {
+        use base64::Engine;
+        if jpeg_bytes.len() > 2 * 1024 * 1024 {
+            return Err("screenshot exceeds 2 MiB".into());
+        }
+        if jpeg_bytes.len() < 4 || jpeg_bytes[..2] != [0xFF, 0xD8] {
+            return Err("screenshot is not a JPEG".into());
+        }
+        Ok(Self {
+            media_type: "image/jpeg",
+            data_base64: base64::engine::general_purpose::STANDARD.encode(jpeg_bytes),
+        })
     }
 
     pub fn content_block(&self) -> serde_json::Value {
-        serde_json::json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":self.png_base64}})
+        serde_json::json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": self.media_type,
+                "data": self.data_base64
+            }
+        })
     }
 }
 

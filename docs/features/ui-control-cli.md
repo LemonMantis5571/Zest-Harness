@@ -4,6 +4,7 @@ summary: One-line commands that launch the desktop app, drive it through UI Auto
 paths:
   - scripts/gpui-control.mjs
   - scripts/gpui-control.ps1
+  - scripts/zest-uia.cs
 tests:
   - scripts/gpui-control.test.mjs
 verify:
@@ -53,3 +54,13 @@ verify:
 - In about 1 of 36 sends, the press on Send was lost: the text stayed in the composer and no turn started. `send` then reports a timeout, and the reply's `composer` still holds the text. The cause is not known yet.
 - Do not call pattern methods through `System.Windows.Automation` (`InvokePattern.Invoke`, `ValuePattern.SetValue` and the rest). They set focus first and bring Zest to the foreground even with `--no-focus`. That is how a key pressed in a game reached a Zest form field during `type --into`. Use `Invoke-Pattern` or `Set-Value`. If `foreground.changes` lists a console window (`CASCADIA_HOSTING_WINDOW_CLASS` or `ConsoleWindowClass`), a child process was started without `CREATE_NO_WINDOW`; see [shell commands and jobs](shell-commands-and-jobs.md).
 - If you find yourself scripting the same interaction twice, add a command to both scripts instead.
+
+## Computer use test
+
+In an empty test project with a configured API model, run `computer-fixture`, `click "Computer use"`, then `computer-connect` through the same CLI. This selects only the session's disposable window in Background mode. `computer-screenshot FILE` captures the companion. Use `computer-send "PROMPT"` to send through the companion. Ask the model to copy the random challenge into Answer and click Apply using only the computer tool. Inspect each card with `computer-permission`. To decide in the bar, use `computer-permission "Allow once" PREVIEW` or `computer-permission Deny PREVIEW` with the exact preview string including newlines. A changed preview fails the command. `computer-state` reads the native controls independently. The field and Applied label must match the challenge. Stopping the app closes the fixture. This test uses provider quota.
+
+Use `computer-voice` to check the shortcut, connection, auto-send, recognition state and whether a draft exists. It does not return the actual draft.
+
+Before connecting, `computer-monitors` selects Monitor and reports the display choices without capturing any pixels. `computer-connect` switches back to Window for the fixture. After sending, `computer-answer` returns the visible reply from the floating companion.
+
+The same fixture includes a drawing surface with two colored circles. Ask a vision model to click the coral circle, then drag from coral to blue using the screenshot. For the manual path, approve each operation separately. To test without any prompts, use `computer-connect-live` instead of `computer-connect`. Both commands select only the disposable fixture in Background mode. `computer-state` reports the actual client coordinates on mouse down and up, move count and whether the system pointer stayed in place between those events, and whether it was inside the pad at any sampled event. Keep the mouse still for that check.

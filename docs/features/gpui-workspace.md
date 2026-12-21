@@ -74,3 +74,5 @@ A test that opens a `Workspace` window ends with `quit_after_bridges_end` (`work
 ## History
 
 `docs/gpui-spike/` keeps the rendering spike's findings and the [Windows desktop comparison](../gpui-spike/benchmark/README.md), which measured GPUI against the former WebView frontend on matched offline transcripts. Its WebView runner needed the removed React UI and no longer runs.
+
+The Windows composer eye button opens [Computer use](computer-use.md) for the current chat.

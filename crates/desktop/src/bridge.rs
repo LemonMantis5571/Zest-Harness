@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 pub enum Cmd {
     Run(String),
+    ComputerRun(String),
     Compact,
     /// A user turn: stream a canned reply for `secs` at `rate` tokens/s (with tool rows when `agent`).
     Reply { prompt: String, images: usize, agent: bool },
@@ -291,7 +292,7 @@ pub fn start() -> Bridge {
                 let mut cancel = Arc::new(AtomicBool::new(false));
                 while let Some(cmd) = cmd_rx.recv().await {
                     match cmd {
-                        Cmd::Run(_) | Cmd::Compact => {}
+                        Cmd::Run(_) | Cmd::ComputerRun(_) | Cmd::Compact => {}
                         Cmd::Cancel => cancel.store(true, Ordering::Relaxed),
                         Cmd::Reply { prompt, images, agent } => {
                             cancel = Arc::new(AtomicBool::new(false));

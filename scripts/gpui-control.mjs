@@ -25,6 +25,16 @@ const USAGE = `Usage: node scripts/gpui-control.mjs <command>
   start [--project DIR] [--build]
                               launch the app (offline demo unless --project)
   status | stop
+  computer-screenshot FILE    capture the Computer use companion
+  computer-fixture            open a disposable test window for Computer use
+  computer-connect            connect that fixture in Background with approvals
+  computer-connect-live       authorize Background for just that fixture until disconnect
+  computer-send TEXT          send a typed instruction from the connected companion
+  computer-state              read the test window independently
+  computer-voice              check connection, shortcut and voice control state
+  computer-monitors           list monitor choices before connecting, without capture
+  computer-permission [DECISION PREVIEW]   show or answer the exact visible approval
+  computer-answer             read the model's visible answer in the companion
   inspect                     turn state, messages, composer, tabs
   messages                    transcript rows as screen readers hear them
   snapshot                    every named control with its role and state
@@ -208,6 +218,18 @@ switch (command) {
     reply({ ok: true, stopped: Boolean(state) });
     break;
   }
+  case "computer-permission": {
+    const result = drive(session(), command, { Name: args[0], Text: args[1] });
+    reply(result, result.ok ? 0 : 1);
+    break;
+  }
+  case "computer-fixture":
+  case "computer-connect":
+  case "computer-connect-live":
+  case "computer-state":
+  case "computer-voice":
+  case "computer-monitors":
+  case "computer-answer":
   case "inspect":
   case "messages":
   case "snapshot":
@@ -225,6 +247,7 @@ switch (command) {
     reply(result, result.ok ? 0 : 1);
     break;
   }
+  case "computer-send":
   case "type":
   case "send": {
     const state = session();
@@ -235,10 +258,11 @@ switch (command) {
     reply(result, result.ok ? 0 : 1);
     break;
   }
+  case "computer-screenshot":
   case "screenshot": {
     const state = session();
     if (!args[0]) fail("screenshot needs a file path", 2);
-    const result = drive(state, "screenshot", { Out: path.resolve(args[0]) });
+    const result = drive(state, command, { Out: path.resolve(args[0]) });
     reply(result, result.ok ? 0 : 1);
     break;
   }

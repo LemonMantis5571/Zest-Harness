@@ -17,6 +17,7 @@ pub mod chat_persistence;
 pub mod codex_oauth;
 pub mod command_receipts;
 pub mod commands;
+pub mod computer;
 pub mod config;
 pub mod config_edit;
 pub mod config_migrate;

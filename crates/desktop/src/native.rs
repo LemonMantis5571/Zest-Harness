@@ -144,6 +144,8 @@ pub struct Selection {
 
 #[derive(Clone)]
 pub struct Chat {
+    #[cfg(windows)]
+    pub computer: Arc<crate::computer::Controller>,
     browser: Arc<crate::web_content::Browser>,
     /// Acquire before the thread lock for any transcript write. Streaming
     /// checkpoints can then release the thread lock during disk I/O.
@@ -202,6 +204,8 @@ impl Chat {
         let chat = Self {
             project,
             thread: Arc::new(Mutex::new(thread)),
+            #[cfg(windows)]
+            computer: Arc::default(),
             browser: Arc::default(),
             transcript_writer: Arc::default(),
             inbox: InputInbox::default(),
@@ -375,7 +379,7 @@ impl Chat {
             let mut running: Option<tokio::task::JoinHandle<()>> = None;
             while let Some(command) = commands.recv().await {
                 match command {
-                    Cmd::Run(_) | Cmd::Compact => {
+                    Cmd::Run(_) | Cmd::ComputerRun(_) | Cmd::Compact => {
                         // The UI releases its reservation only on End, the worker's final send.
                         if let Some(previous) = running.take() {
                             let _ = previous.await;
@@ -385,6 +389,17 @@ impl Chat {
                         running = Some(tokio::spawn(async move {
                             let result = match command {
                                 Cmd::Run(id) => chat.run(&id, &events, &token).await,
+                                Cmd::ComputerRun(prompt) => {
+                                    #[cfg(windows)]
+                                    {
+                                        chat.run_computer(&prompt, &events, &token).await
+                                    }
+                                    #[cfg(not(windows))]
+                                    {
+                                        let _ = prompt;
+                                        Err(error("Computer use is only available on Windows."))
+                                    }
+                                }
                                 Cmd::Compact => chat.compact(&events, &token).await,
                                 _ => unreachable!(),
                             };
@@ -412,7 +427,14 @@ impl Chat {
 
     pub fn agent(&self, events: &UnboundedSender<Ev>) -> Result<(Agent, String, &'static str)> {
         let options = self.options.lock().map_err(error)?.clone();
+        #[cfg(windows)]
+        let computer = self.computer.current(&self.session_label());
         let host = Arc::new(Interactions {
+            #[cfg(windows)]
+            live_computer: computer.as_ref().and_then(|(_, grant)| grant.clone()),
+            #[cfg(not(windows))]
+            live_computer: None,
+            computer_denied: Default::default(),
             events: events.clone(),
             policy: self.policy.clone(),
         });
@@ -454,6 +476,11 @@ impl Chat {
                 .with_job_owner(&thread_id)
                 .with_parent_thread_id(&thread_id)
                 .with_provider_pool(self.project.providers.clone());
+            #[cfg(windows)]
+            let builder = match computer {
+                Some((session, _)) => builder.with_computer(session),
+                None => builder,
+            };
             // Remembered, not explicit: the choice is usually restored from
             // disk, and the picker only offers what the catalogue lists. A
             // model Codex or Claude stopped listing moves to its successor (or
@@ -544,6 +571,212 @@ impl Chat {
         };
         emit(events, EvKind::Notice(message));
         Ok(())
+    }
+
+    #[cfg(windows)]
+    async fn run_computer(
+        &self,
+        prompt: &str,
+        events: &UnboundedSender<Ev>,
+        cancel: &CancelToken,
+    ) -> Result<()> {
+        let label = self.session_label();
+        let (session, grant) = self
+            .computer
+            .current(&label)
+            .ok_or_else(|| error("Computer is not connected to this chat."))?;
+        let options = self.options.lock().map_err(error)?.clone();
+        if self.project.demo {
+            return Err(error(
+                "Offline demo provider cannot run the Freefall vision brain. Pick a configured API provider.",
+            ));
+        }
+        let cfg = self
+            .project
+            .config
+            .providers
+            .get(&options.provider)
+            .ok_or_else(|| {
+                error(format!(
+                    "Choose a configured provider. '{}' is unavailable.",
+                    options.provider
+                ))
+            })?;
+        let kind = cfg.kind_tag();
+        let (registry, skipped) =
+            ProviderRegistry::from_config_at(&self.project.config, &self.project.path);
+        let provider = registry
+            .get(&options.provider)
+            .map(|p| self.project.providers.reuse(&options.provider, cfg, p))
+            .ok_or_else(|| {
+                if let Some(s) = skipped.iter().find(|s| s.id == options.provider) {
+                    error(format!(
+                        "Provider '{}' is unavailable: {}",
+                        options.provider, s.reason
+                    ))
+                } else {
+                    error(format!(
+                        "Provider '{}' is not configured.",
+                        options.provider
+                    ))
+                }
+            })?;
+        if provider.owns_agent_loop() {
+            return Err(error(
+                "CLI-owned providers cannot run Computer use. Switch to an API provider (e.g. DeepSeek, Anthropic, OpenAI).",
+            ));
+        }
+        let models = provider.models();
+        let chosen_model = options
+            .model
+            .clone()
+            .unwrap_or_else(|| provider.default_model().to_string());
+        let brain_model = zest_core::tools::computer::vision_model_for(&chosen_model, &models)
+            .unwrap_or(chosen_model);
+
+        let approver = Arc::new(Interactions {
+            live_computer: grant,
+            computer_denied: Default::default(),
+            events: events.clone(),
+            policy: self.policy.clone(),
+        });
+
+        let user_id = new_id("user");
+        let assistant_id = new_id("assistant");
+        let run_id = new_id("turn");
+        self.edit(|t| {
+            t.ensure_provider(&options.provider).map_err(error)?;
+            t.ensure_provider_kind(kind).map_err(error)?;
+            t.apply_user(&user_id, prompt);
+            t.apply_assistant_start(&assistant_id, None);
+            t.record_event(ThreadEventKind::TurnStarted {
+                turn_id: run_id.clone(),
+            });
+            Ok(())
+        })?;
+
+        emit(events, EvKind::Start);
+        emit(
+            events,
+            EvKind::SessionInfo(format!(
+                "{}  ·  {}  ·  computer",
+                options.provider, brain_model
+            )),
+        );
+
+        let brain = zest_core::computer::Brain::new(
+            session.backend.clone(),
+            provider.clone(),
+            &brain_model,
+            self.project.ledger.clone(),
+            approver,
+            self.policy.clone(),
+            zest_core::computer::BrainConfig {
+                live: session.live,
+                ..Default::default()
+            },
+        )
+        .with_instant_memory(session.instant_memory.clone());
+
+        let mut step_seq = 0usize;
+        let mut emitted_reply = false;
+        let result = brain
+            .run(prompt, Some(cancel), |ev| match ev {
+                zest_core::computer::BrainEvent::Progress(msg) => {
+                    self.computer.progress(&msg);
+                }
+                zest_core::computer::BrainEvent::Command {
+                    turn,
+                    command,
+                    via,
+                    ok,
+                    detail,
+                } => {
+                    step_seq += 1;
+                    let act_id = format!("ff-{run_id}-{step_seq}");
+                    let status = if ok { "done" } else { "failed" };
+                    let title = if ok {
+                        format!("T{turn} {command} ({via})")
+                    } else {
+                        format!("T{turn} {command} — {detail}")
+                    };
+                    if let Ok(mut t) = self.thread.lock() {
+                        t.apply_provider_activity(&assistant_id, &act_id, &title, status, None);
+                    }
+                    emit(
+                        events,
+                        EvKind::Activity {
+                            id: act_id,
+                            title: title.clone(),
+                            status: status.into(),
+                        },
+                    );
+                    self.computer.progress(&command);
+                }
+                zest_core::computer::BrainEvent::Reply { text, first } => {
+                    let chunk = if first || !emitted_reply {
+                        emitted_reply = true;
+                        text
+                    } else {
+                        format!("\n{text}")
+                    };
+                    if let Ok(mut t) = self.thread.lock() {
+                        t.apply_text_delta(&assistant_id, &chunk);
+                    }
+                    emit(events, EvKind::Text(chunk));
+                }
+            })
+            .await;
+
+        let final_res = match result.status {
+            zest_core::computer::RunStatus::Done | zest_core::computer::RunStatus::Asked => {
+                if !emitted_reply && !result.summary.trim().is_empty() {
+                    if let Ok(mut t) = self.thread.lock() {
+                        t.apply_text_delta(&assistant_id, &result.summary);
+                    }
+                    emit(events, EvKind::Text(result.summary.clone()));
+                }
+                Ok(())
+            }
+            zest_core::computer::RunStatus::Stopped => {
+                if cancel.is_cancelled() {
+                    Err(HarnessError::Cancelled)
+                } else {
+                    let msg = result
+                        .error
+                        .unwrap_or_else(|| "Computer stopped (Esc×2 or safety stop).".into());
+                    if !emitted_reply {
+                        if let Ok(mut t) = self.thread.lock() {
+                            t.apply_text_delta(&assistant_id, &msg);
+                        }
+                        emit(events, EvKind::Text(msg));
+                    }
+                    Ok(())
+                }
+            }
+            zest_core::computer::RunStatus::Timeout
+            | zest_core::computer::RunStatus::MaxTurns
+            | zest_core::computer::RunStatus::Error => {
+                Err(error(result.error.unwrap_or(result.summary)))
+            }
+        };
+
+        let _ = self.edit(|t| {
+            match &final_res {
+                Ok(()) => t.apply_done(&assistant_id),
+                Err(e) => {
+                    t.terminalize_interrupted();
+                    t.apply_error(&assistant_id, &e.to_string());
+                }
+            }
+            t.record_event(ThreadEventKind::TurnCompleted {
+                turn_id: run_id.clone(),
+                status: if final_res.is_ok() { "done" } else { "error" }.into(),
+            });
+            Ok(())
+        });
+
+        final_res
     }
 
     async fn run(

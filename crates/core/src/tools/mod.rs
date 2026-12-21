@@ -4,6 +4,7 @@ pub mod bash;
 pub mod browser;
 pub mod browser_dom;
 pub mod capture;
+pub mod computer;
 pub mod consult_advisor;
 pub mod delegate_feature;
 pub mod edit_file;

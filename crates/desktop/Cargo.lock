@@ -9750,6 +9750,7 @@ dependencies = [
  "two-face",
  "unicode-segmentation",
  "url",
+ "windows 0.62.2",
  "wry",
  "zest-coordinator",
  "zest-core",

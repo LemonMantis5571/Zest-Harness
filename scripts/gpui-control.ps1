@@ -11,6 +11,10 @@ param(
     [int]$TimeoutSeconds = 60
 )
 $ErrorActionPreference = 'Stop'
+if ($MyInvocation.InvocationName -ne '.') {
+    # Node decodes the redirected JSON as UTF-8, including multilingual replies.
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+}
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing
 Add-Type @'
 using System; using System.Runtime.InteropServices;
@@ -18,6 +22,8 @@ public static class ZestWin {
   [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int a, out RECT r, int s);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
+  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int index);
+  [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr h, int index, int value);
   public struct RECT { public int L, T, R, B; }
 }
 '@
@@ -105,88 +111,91 @@ public static class ZestForeground {
 # COM client with AutoSetFocus off. By default every one of them first sets focus to its element,
 # and that brings the element's window to the foreground; the managed client cannot turn it off.
 # Vtable slots follow UIAutomationClient.h.
-Add-Type @'
-using System; using System.Runtime.InteropServices;
-public static class ZestUia {
-  [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int PutBool(IntPtr self, int value);
-  [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int GetBool(IntPtr self, out int value);
-  [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FromHandle(IntPtr self, IntPtr hwnd, out IntPtr element);
-  [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int PropertyCondition(IntPtr self, int property, [MarshalAs(UnmanagedType.Struct)] object value, out IntPtr condition);
-  [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int Find(IntPtr self, int scope, IntPtr condition, out IntPtr found);
-  [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int Pattern(IntPtr self, int pattern, out IntPtr result);
-  [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int Call(IntPtr self);
-  [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int CallText(IntPtr self, [MarshalAs(UnmanagedType.BStr)] string value);
-  [DllImport("ole32.dll")] static extern int CoCreateInstance(ref Guid clsid, IntPtr outer, int context, ref Guid iid, out IntPtr result);
-
-  // The method at `index` in an interface's own list, after IUnknown's three.
-  static T Method<T>(IntPtr com, int index) where T : class {
-    IntPtr table = Marshal.ReadIntPtr(com);
-    return (T)(object)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(table, (3 + index) * IntPtr.Size), typeof(T));
-  }
-  static void Check(int hr) { if (hr < 0) Marshal.ThrowExceptionForHR(hr); }
-
-  static IntPtr automation;
-  // CUIAutomation8 as IUIAutomation2, with put_AutoSetFocus (method 56) set to FALSE.
-  public static IntPtr Automation() {
-    if (automation != IntPtr.Zero) return automation;
-    Guid clsid = new Guid("e22ad333-b25f-460c-83d0-0581107395c9");
-    Guid iid = new Guid("34723aff-0c9d-49d0-9896-7ab52df8cd8a");
-    IntPtr created;
-    Check(CoCreateInstance(ref clsid, IntPtr.Zero, 1, ref iid, out created));
-    Check(Method<PutBool>(created, 56)(created, 0));
-    automation = created;
-    return automation;
-  }
-  public static bool AutoSetFocus() { IntPtr a = Automation(); int value; Check(Method<GetBool>(a, 55)(a, out value)); return value != 0; }
-
-  // The element with this runtime id in the window: ElementFromHandle (3), CreatePropertyCondition
-  // (20) on UIA_RuntimeIdPropertyId, then IUIAutomationElement::FindFirst (2) over the subtree.
-  public static IntPtr Element(IntPtr hwnd, int[] runtimeId) {
-    IntPtr a = Automation(), root, condition, found;
-    Check(Method<FromHandle>(a, 3)(a, hwnd, out root));
-    try {
-      Check(Method<PropertyCondition>(a, 20)(a, 30000, runtimeId, out condition));
-      try { Check(Method<Find>(root, 2)(root, 7, condition, out found)); }
-      finally { Marshal.Release(condition); }
-    } finally { Marshal.Release(root); }
-    if (found == IntPtr.Zero) throw new InvalidOperationException("The element is no longer in the window.");
-    return found;
-  }
-
-  // IUIAutomationElement::GetCurrentPattern (13), as the pattern's own interface.
-  static IntPtr PatternOf(IntPtr element, int pattern, string iid) {
-    IntPtr unknown;
-    Check(Method<Pattern>(element, 13)(element, pattern, out unknown));
-    if (unknown == IntPtr.Zero) throw new InvalidOperationException("The element does not support that pattern.");
-    try { Guid id = new Guid(iid); IntPtr typed; Check(Marshal.QueryInterface(unknown, ref id, out typed)); return typed; }
-    finally { Marshal.Release(unknown); }
-  }
-
-  public static void Act(IntPtr hwnd, int[] runtimeId, string action, string value) {
-    IntPtr element = Element(hwnd, runtimeId);
-    try {
-      IntPtr pattern;
-      int index = 0;
-      switch (action) {
-        case "invoke": pattern = PatternOf(element, 10000, "fb377fbe-8ea6-46d5-9c73-6499642d3059"); break;
-        case "setvalue": pattern = PatternOf(element, 10002, "a94cd8b1-0844-4cd6-9d2d-640537ab39e9"); break;
-        case "expand": pattern = PatternOf(element, 10005, "619be086-1f4e-4ee4-bafa-210128738730"); break;
-        case "collapse": pattern = PatternOf(element, 10005, "619be086-1f4e-4ee4-bafa-210128738730"); index = 1; break;
-        case "select": pattern = PatternOf(element, 10010, "a8efa66a-0fda-421a-9194-38021f3578ea"); break;
-        case "toggle": pattern = PatternOf(element, 10015, "94cf8058-9b8d-4ab9-8bfd-4cd0a33c8c70"); break;
-        default: throw new ArgumentException("Unknown action: " + action);
-      }
-      try {
-        if (action == "setvalue") Check(Method<CallText>(pattern, 0)(pattern, value));
-        else Check(Method<Call>(pattern, index)(pattern));
-      } finally { Marshal.Release(pattern); }
-    } finally { Marshal.Release(element); }
-  }
-}
-'@
+Add-Type -TypeDefinition (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'zest-uia.cs'))
 [ZestWin]::SetProcessDPIAware() | Out-Null
 $A = [System.Windows.Automation.AutomationElement]
 $Scope = [System.Windows.Automation.TreeScope]
+
+$fixtureTitle = "Zest control test $AppPid"
+if ($Command -eq 'fixture-window') {
+    Add-Type -AssemblyName PresentationFramework
+    $window = [Windows.Window]::new()
+    $window.Title = $fixtureTitle
+    $window.Add_SourceInitialized({
+        $hwnd = [Windows.Interop.WindowInteropHelper]::new($window).Handle
+        $null = [ZestWin]::SetWindowLong($hwnd,-20,([ZestWin]::GetWindowLong($hwnd,-20) -bor 0x08000000))
+    })
+    $window.ShowActivated = $false
+    $window.Width = 360
+    $window.Height = 392
+    $window.Left = 32
+    $window.Top = 32
+    $window.FontSize = 17
+    $panel = [Windows.Controls.StackPanel]::new()
+    $panel.Margin = 16
+    $window.Content = $panel
+    $challenge = [Windows.Controls.TextBlock]::new()
+    $challenge.Text = 'Challenge ' + [guid]::NewGuid().ToString('N').Substring(0,6).ToUpperInvariant()
+    $answer = [Windows.Controls.TextBox]::new()
+    [Windows.Automation.AutomationProperties]::SetName($answer,'Answer')
+    $apply = [Windows.Controls.Button]::new()
+    $apply.Content = 'Apply'
+    $receipt = [Windows.Controls.TextBlock]::new()
+    $receipt.Text = 'Waiting'
+    $apply.Add_Click({ $receipt.Text = 'Applied ' + $answer.Text })
+    foreach ($control in @($challenge,$answer,$apply,$receipt)) {
+        $control.Margin = 5
+        $null = $panel.Children.Add($control)
+    }
+    # A real child surface without accessible targets. Report only client coordinates and
+    # whether the physical mouse moved, so a tool acknowledgement alone cannot pass.
+    Add-Type -AssemblyName System.Windows.Forms, WindowsFormsIntegration, System.Drawing
+    $hosted = [Windows.Forms.Integration.WindowsFormsHost]::new()
+    $hosted.Height = 120
+    $pad = [Windows.Forms.Panel]::new()
+    $pad.BackColor = [Drawing.Color]::FromArgb(36,36,42)
+    $pad.Add_Paint({
+        param($sender,$eventArgs)
+        $eventArgs.Graphics.FillEllipse([Drawing.Brushes]::Coral,32,26,68,68)
+        $eventArgs.Graphics.FillEllipse([Drawing.Brushes]::SkyBlue,210,26,68,68)
+    })
+    $meter = [Windows.Controls.TextBlock]::new()
+    $meter.FontSize = 11
+    $meter.Text = 'Canvas ready'
+    $pad.Add_MouseDown({
+        param($sender,$eventArgs)
+        $script:downAt = $eventArgs.Location
+        $script:physical = [Windows.Forms.Cursor]::Position
+        $script:moves = 0
+        $script:onPad = $pad.ClientRectangle.Contains($pad.PointToClient($script:physical))
+    })
+    $pad.Add_MouseMove({
+        if ($null -ne $script:downAt) {
+            $script:moves++
+            if ($pad.ClientRectangle.Contains($pad.PointToClient([Windows.Forms.Cursor]::Position))) { $script:onPad = $true }
+        }
+    })
+    $pad.Add_MouseUp({
+        param($sender,$eventArgs)
+        if ($null -eq $script:downAt) { return }
+        $still = $script:physical -eq [Windows.Forms.Cursor]::Position
+        if ($pad.ClientRectangle.Contains($pad.PointToClient([Windows.Forms.Cursor]::Position))) { $script:onPad = $true }
+        $meter.Text = "Pad $($script:downAt.X),$($script:downAt.Y) to $($eventArgs.X),$($eventArgs.Y) moves $script:moves still $still onPad $script:onPad"
+        $script:downAt = $null
+    })
+    $hosted.Child = $pad
+    $null = $panel.Children.Add($hosted)
+    $null = $panel.Children.Add($meter)
+    $owner = Get-Process -Id $AppPid
+    $timer = [Windows.Threading.DispatcherTimer]::new()
+    $timer.Interval = [TimeSpan]::FromMilliseconds(500)
+    $timer.Add_Tick({ if ($owner.HasExited) { $window.Close() } })
+    $timer.Start()
+    $window.Add_Closed({ $window.Dispatcher.InvokeShutdown() })
+    $window.Show()
+    [Windows.Threading.Dispatcher]::Run()
+    return
+}
 
 # Watch the foreground window for the whole command, from before the window is looked up.
 if ($MyInvocation.InvocationName -ne '.') {
@@ -230,6 +239,13 @@ function Get-Root {
     throw 'The Zest window did not appear.'
 }
 
+function Get-ComputerHandle {
+        $helper = Get-CimInstance Win32_Process -Filter "ParentProcessId = $AppPid AND Name = 'powershell.exe'" |
+            ForEach-Object { Get-Process -Id $_.ProcessId } | Where-Object MainWindowTitle -eq 'Zest  /  Computer'
+        if (-not $helper) { throw 'Click Computer use first.' }
+        return $helper.MainWindowHandle
+}
+
 function Get-All($root) {
     # AccessKit builds its tree on the first client query.
     $root.FindAll($Scope::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
@@ -265,7 +281,7 @@ function Find-Named($root, [string]$name, [int]$nth) {
 
 # Runs a pattern method without setting focus first (see ZestUia), so Zest stays behind.
 function Invoke-Pattern($el, [string]$action, [string]$value = $null) {
-    [ZestUia]::Act([IntPtr]$script:Hwnd, $el.GetRuntimeId(), $action, $value)
+    [Zest.Windows.ZestUia]::Act([IntPtr]$script:Hwnd, $el.GetRuntimeId(), $action, $value)
     $action
 }
 
@@ -325,6 +341,95 @@ $root = Get-Root
 $null = Get-All $root
 $result = [ordered]@{ ok = $true; command = $Command }
 switch ($Command) {
+    'computer-fixture' {
+        if (-not (Get-Process powershell -ErrorAction SilentlyContinue | Where-Object MainWindowTitle -eq $fixtureTitle)) {
+            $child = Start-Process -FilePath powershell.exe -WindowStyle Hidden -PassThru -ArgumentList @(
+                '-NoProfile','-STA','-ExecutionPolicy','Bypass','-File',('"' + $PSCommandPath + '"'),'-Command','fixture-window','-AppPid',$AppPid)
+            $deadline = (Get-Date).AddSeconds(10)
+            do { Start-Sleep -Milliseconds 200; $child.Refresh() } until ($child.MainWindowHandle -or $child.HasExited -or (Get-Date) -gt $deadline)
+            if (-not $child.MainWindowHandle) { throw 'Test window did not open.' }
+        }
+        $result.window = $fixtureTitle
+    }
+    'computer-monitors' {
+        $script:Hwnd = Get-ComputerHandle
+        $panel = $A::FromHandle($script:Hwnd)
+        $scopeOption = Get-All $panel | Where-Object { $_.Current.Name -eq 'Monitor' -and $_.Current.ControlType.ProgrammaticName -eq 'ControlType.RadioButton' } | Select-Object -First 1
+        if (-not $scopeOption -or -not $scopeOption.Current.IsEnabled) { throw 'Open Computer use before connecting.' }
+        $null = Invoke-Pattern $scopeOption 'select'
+        Start-Sleep -Milliseconds 300
+        $result.monitors = @(Get-All $panel | Where-Object { $_.Current.ControlType.ProgrammaticName -eq 'ControlType.Button' -and $_.Current.Name -match '^Monitor [0-9]+' } | ForEach-Object { $_.Current.Name })
+    }
+    'computer-permission' {
+        $script:Hwnd = Get-ComputerHandle
+        $panel = $A::FromHandle($script:Hwnd)
+        $preview = Get-All $panel | Where-Object { $_.Current.AutomationId -eq 'PermissionText' -and -not $_.Current.IsOffscreen } | Select-Object -First 1
+        if (-not $preview) { throw 'No visible computer approval.' }
+        $result.preview = $preview.Current.Name
+        if ($Name) {
+            if ($Name -notin @('Allow once','Deny') -or -not $Text -or $Text -cne $result.preview) { throw 'Check the current preview before deciding.' }
+            $null = Activate (Find-Named $panel $Name 0)
+        }
+    }
+    'computer-answer' {
+        $panel = $A::FromHandle((Get-ComputerHandle))
+        $field = Find-Named $panel 'Model answer' 0
+        if ($field.Current.IsOffscreen) { throw 'No visible answer.' }
+        $result.answer = $field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+    }
+    'computer-voice' {
+        $panel = $A::FromHandle((Get-ComputerHandle))
+        $controls = @(Get-All $panel)
+        $result.connected = [bool]($controls | Where-Object { $_.Current.Name -in @('Record voice','Stop recording') -and -not $_.Current.IsOffscreen })
+        $mic = $controls | Where-Object { $_.Current.Name -in @('Record voice','Stop recording') } | Select-Object -First 1
+        $hint = $mic.Current.HelpText
+        $result.shortcut = @($hint -split ' [^a-zA-Z0-9+] ' | Where-Object { $_ -match '^Ctrl \+ (Space|F8|F9)$' })
+        $result.autoSend = [bool]($hint -match 'Auto-send on')
+        $result.whisper = [bool]($hint -match 'Whisper')
+        $result.voice = if ($mic) { Describe $mic } else { $null }
+        $result.listening = [bool]($controls.Current.Name -match '^Listening')
+        $field = $controls | Where-Object { $_.Current.Name -eq 'Instruction' -and $_.Current.ControlType.ProgrammaticName -eq 'ControlType.Edit' } | Select-Object -First 1
+        if ($field) {
+            $result.hasDraft = [bool]$field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+        }
+        $result.review = $result.hasDraft -and -not $result.autoSend
+        $result.transcribing = [bool]($controls.Current.Name -match '^Transcribing locally')
+        $result.failure = @($controls.Current.Name | Where-Object { $_ -match '^(Check whisper-server|No dictation|Cannot open microphone|Hold the shortcut|Microphone was silent|No speech recognized|No Windows speech|Local Whisper failed|Whisper server unavailable)' })
+    }
+    'computer-state' {
+        $fixture = Get-Process powershell | Where-Object MainWindowTitle -eq $fixtureTitle
+        if (-not $fixture) { throw 'Run computer-fixture first.' }
+        $result.controls = @(Get-All ($A::FromHandle($fixture.MainWindowHandle)) | ForEach-Object { Describe $_ } | Where-Object { $_.name })
+    }
+    { $_ -in @('computer-connect','computer-connect-live') } {
+        $script:Hwnd = Get-ComputerHandle
+        $panel = $A::FromHandle($script:Hwnd)
+        $scopeOption = Get-All $panel | Where-Object { $_.Current.Name -eq 'Window' -and $_.Current.ControlType.ProgrammaticName -eq 'ControlType.RadioButton' } | Select-Object -First 1
+        if ($scopeOption -and $scopeOption.Current.IsEnabled) { $null = Invoke-Pattern $scopeOption 'select' }
+        $null = Activate (Find-Named $panel 'Refresh' 0)
+        Start-Sleep -Milliseconds 400
+        $fixture = Get-All $panel | Where-Object { $_.Current.Name -eq $fixtureTitle -and $_.Current.ControlType.ProgrammaticName -eq 'ControlType.Button' } | Select-Object -First 1
+        if (-not $fixture) { throw 'Start the test window with computer-fixture first.' }
+        $null = Activate $fixture
+        Start-Sleep -Milliseconds 200
+        $mode = Get-All $panel | Where-Object { $_.Current.Name -eq 'Background' -and $_.Current.ControlType.ProgrammaticName -eq 'ControlType.RadioButton' } | Select-Object -First 1
+        $null = Invoke-Pattern $mode 'select'
+        Start-Sleep -Milliseconds 200
+        $choice = if ($Command -eq 'computer-connect-live') { 'Connect live' } else { 'Ask each time' }
+        $null = Activate (Find-Named $panel $choice 0)
+        Start-Sleep -Milliseconds 400
+        $result.connected = (Find-Named $panel 'Record voice' 0).Current.IsEnabled
+        if (-not $result.connected) { throw 'Fixture connection failed.' }
+    }
+    'computer-send' {
+        $script:Hwnd = Get-ComputerHandle
+        $panel = $A::FromHandle($script:Hwnd)
+        Set-Value (Find-Named $panel 'Instruction' 0) $Text
+        Start-Sleep -Milliseconds 250
+        $null = Activate (Find-Named $panel 'Send to chat' 0)
+        Start-Sleep -Milliseconds 750
+        $result.state = Get-State $root
+    }
     'snapshot' {
         $result.nodes = @(Get-All $root | ForEach-Object { Describe $_ } | Where-Object { $_.name })
     }
@@ -362,8 +467,8 @@ switch ($Command) {
         $result.state = $state
         if ($state.turnRunning) { $result.ok = $false; $result.error = "Still working after $TimeoutSeconds s." }
     }
-    'screenshot' {
-        $h = (Get-Process -Id $AppPid).MainWindowHandle
+    { $_ -in @('screenshot','computer-screenshot') } {
+        $h = if ($Command -eq 'computer-screenshot') { Get-ComputerHandle } else { (Get-Process -Id $AppPid).MainWindowHandle }
         $r = New-Object ZestWin+RECT
         [ZestWin]::DwmGetWindowAttribute($h, 9, [ref]$r, 16) | Out-Null
         $bmp = New-Object System.Drawing.Bitmap ($r.R - $r.L), ($r.B - $r.T)

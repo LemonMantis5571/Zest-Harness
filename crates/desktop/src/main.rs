@@ -13,6 +13,10 @@ mod scratch_dir;
 #[cfg(test)]
 use scratch_dir::ScratchDir;
 mod interaction;
+#[cfg(windows)]
+mod computer;
+#[cfg(windows)]
+mod computer_win;
 mod native;
 mod native_view;
 mod side;
@@ -456,8 +460,32 @@ impl Root {
         self.list.set_follow_mode(FollowMode::Tail);
     }
 
+    #[cfg(windows)]
+    pub(crate) fn start_computer_prompt(&mut self, text: &str) -> std::result::Result<(), String> {
+        if self.turn_active {
+            return Err("Finish the active turn first.".into());
+        }
+        let native_start = self
+            .native
+            .as_ref()
+            .map(|chat| (self.msgs.len(), chat.thread.lock().unwrap().messages.len()));
+        self.cmd_tx
+            .send(Cmd::ComputerRun(text.to_string()))
+            .map_err(|_| "Chat worker stopped.".to_string())?;
+        self.turn_active = true;
+        self.turn_started_at = Some(Instant::now());
+        self.native_start = native_start;
+        self.push(Msg::user(text, 0));
+        self.list.set_follow_mode(FollowMode::Tail);
+        Ok(())
+    }
+
     fn stop(&mut self, cx: &mut Context<Self>) {
         if self.turn_active && !self.stop_requested {
+            #[cfg(windows)]
+            if let Some(chat) = &self.native {
+                chat.computer.close();
+            }
             self.stop_requested = true;
             let _ = self.cmd_tx.send(Cmd::Cancel);
             cx.notify();
@@ -480,10 +508,17 @@ impl Root {
                         interaction::Request::Question { .. } => workspace::ChatAttention::Question,
                     };
                     self.cards.push_back(card);
+                    #[cfg(windows)]
+                    self.sync_computer_card();
                     cx.emit(title);
                     dirty = true;
                 }
                 EvKind::Failure(message) => {
+                    #[cfg(windows)]
+                    if let Some(chat) = &self.native {
+                        chat.computer
+                            .progress("Request failed. See the error in Zest.");
+                    }
                     self.note = message;
                     cx.emit(workspace::ChatAttention::Failed);
                     dirty = true;
@@ -510,6 +545,10 @@ impl Root {
                     self.tools.clear();
                     self.live_fold = None;
                     self.live_text.clear();
+                    #[cfg(windows)]
+                    if let Some(chat) = &self.native {
+                        chat.computer.progress("Thinking…");
+                    }
                     self.stats.stream_started = Some(Instant::now());
                     self.stats.tokens = 0;
                     if self.native.is_none() {
@@ -543,6 +582,12 @@ impl Root {
                     dirty = true;
                 }
                 EvKind::ToolStart { id, name } => {
+                    #[cfg(windows)]
+                    if name == "computer"
+                        && let Some(chat) = &self.native
+                    {
+                        chat.computer.progress("Checking the screen…");
+                    }
                     if name == "browser" && self.native.is_some() {
                         cx.emit(native_view::ShowBrowser);
                     }
@@ -582,11 +627,19 @@ impl Root {
                         // The answer starts below the steps so far; later steps start a new run.
                         self.live_fold = None;
                     }
+                    #[cfg(windows)]
+                    if let Some(chat) = &self.native {
+                        chat.computer.answer(&t, self.live_text.is_empty());
+                    }
                     self.live_text.push_str(&t);
                     self.stats.tokens += 1;
                     dirty = true;
                 }
                 EvKind::End { tokens, cancelled } => {
+                    #[cfg(windows)]
+                    if !cancelled && let Some(chat) = &self.native {
+                        chat.computer.finish_answer();
+                    }
                     dirty = true;
                     self.live_fold = None;
                     self.refresh_git_stats(cx);
@@ -601,6 +654,8 @@ impl Root {
                     // Stop can cross an already-emitted successful End on its way to the UI.
                     let stopped = std::mem::take(&mut self.stop_requested);
                     self.cards.clear();
+                    #[cfg(windows)]
+                    self.sync_computer_card();
                     if self.native.is_some() && !cancelled && !stopped && !self.compacting
                         && self.stats.stream_started.is_some_and(|t| t.elapsed().as_secs() >= 10) {
                         cx.emit(workspace::ChatAttention::Ready);

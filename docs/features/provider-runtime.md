@@ -199,3 +199,5 @@ storage are in [providers-and-sign-in](providers-and-sign-in.md).
   OpenAI-compatible adapter. Current model/compatibility references:
   [OpenAI](https://developers.openai.com/api/docs/guides/latest-model),
   [Claude](https://platform.claude.com/docs/en/models/overview).
+
+[Computer use](computer-use.md) can pair a text-only DeepSeek chat with a vision-capable Flash model listed on the same provider for approved window or monitor images. When a computer is connected to a parent chat, short screen questions request a fresh screenshot where supported or an accessibility snapshot otherwise. The prompt asks for a brief answer in the user’s language.

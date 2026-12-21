@@ -46,6 +46,15 @@ struct Request {
     max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_completion_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<Value>,
+}
+
+fn is_deepseek_target(provider_id: &str, model: &str) -> bool {
+    let p = provider_id.trim().to_ascii_lowercase();
+    let m = model.trim().to_ascii_lowercase();
+    let bare = m.rsplit('/').next().unwrap_or(m.as_str());
+    p == "deepseek" || bare.starts_with("deepseek-")
 }
 
 fn prefers_completion_cap_field(model: &str) -> bool {
@@ -162,6 +171,10 @@ impl Provider for OpenAiCompatibleProvider {
             },
             max_tokens: (!use_completion_cap).then_some(req.max_tokens),
             max_completion_tokens: use_completion_cap.then_some(req.max_tokens),
+            // DeepSeek vision/flash models enable high-effort thinking by default,
+            // which delays streaming and can exhaust short max_tokens budgets.
+            thinking: (!req.thinking && is_deepseek_target(&self.id, &req.model))
+                .then(|| json!({"type": "disabled"})),
         };
         self.client
             .stream_cancellable(&wire, on_event, req.cancel.as_ref())
@@ -705,12 +718,18 @@ fn convert_messages(system: Option<&str>, messages: &[Message]) -> Result<Vec<Va
                                         "unsupported OpenAI-compatible tool-result image source".into(),
                                     ));
                                 };
+                                let mime = match image.media_type {
+                                    Some(rig_core::completion::message::ImageMediaType::JPEG) => "image/jpeg",
+                                    Some(rig_core::completion::message::ImageMediaType::WEBP) => "image/webp",
+                                    Some(rig_core::completion::message::ImageMediaType::GIF) => "image/gif",
+                                    _ => "image/png",
+                                };
                                 screenshots.push(json!({
                                     "type":"text", "text":format!("Screenshot from tool call {id}:")
                                 }));
                                 screenshots.push(json!({
                                     "type":"image_url",
-                                    "image_url":{"url":format!("data:image/png;base64,{data}")}
+                                    "image_url":{"url":format!("data:{mime};base64,{data}")}
                                 }));
                             }
                             ToolResultContent::Json { .. } => {

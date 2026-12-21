@@ -146,3 +146,5 @@ send `Demo: write`, and answer the card.
   if an earlier gated write in the same batch touched the same path.
 - The desktop policy lives on each `Chat`, not on the project: switching chats
   switches modes, and a split pane keeps its own.
+
+[Computer use](computer-use.md) marks every computer operation Sensitive, including clicks and keyboard input. Auto review cannot approve one. **Connect live** authorizes the selected target and mode for this connection. The desktop approver uses a weak reference to the connection grant to resolve each matching computer request as AllowOnce. Plan still blocks the call. Disconnecting drops the grant even if the agent is still running. This does not change general tool trust. With **Ask each time**, the bar mirrors only the current computer approval. A decision must match its unique request ID. Denying one blocks further computer requests in that turn. Other prompts remain in the chat.

@@ -915,7 +915,7 @@ impl Root {
         self.refold_live();
     }
 
-    fn accept_submission(&mut self, text: &str, images: &[Arc<Image>]) -> zest_core::Result<()> {
+    pub(crate) fn accept_submission(&mut self, text: &str, images: &[Arc<Image>]) -> zest_core::Result<()> {
         self.accept_submission_with_target(text, images, false)
     }
 
@@ -1173,6 +1173,8 @@ impl Root {
     pub fn respond(&mut self, response: Response, cx: &mut Context<Self>) {
         if let Some(card) = self.cards.pop_front() {
             let _ = card.reply.send(response);
+            #[cfg(windows)]
+            self.sync_computer_card();
         }
         self.decision_input.update(cx, |c, cx| {
             c.text.clear();
@@ -1239,6 +1241,7 @@ impl Root {
                     title,
                     preview,
                     allow_session,
+                    ..
                 } => {
                     box_ = box_
                         .child(card_heading(Icon::ShieldCheck, theme::WARNING, title.clone()))
@@ -1483,6 +1486,31 @@ impl Root {
             "Attach files",
             cx.listener(|r, _, _, cx| r.pick_files(cx)),
         ));
+        #[cfg(windows)]
+        if let Some(chat) = &self.native {
+            let connected = chat.computer.active();
+            let provider = chat.options.lock().unwrap().provider.clone();
+            if connected
+                || chat.project.demo
+                || chat
+                    .project
+                    .config
+                    .providers
+                    .get(&provider)
+                    .is_some_and(|p| !p.owns_agent_loop())
+            {
+                left = left.child(ui::icon_button(
+                    "computer",
+                    Icon::Eye,
+                    if connected {
+                        "Disconnect computer"
+                    } else {
+                        "Computer use"
+                    },
+                    cx.listener(|r, _, _, cx| r.toggle_computer(cx)),
+                ));
+            }
+        }
         for (i, file) in self.files.iter().enumerate() {
             left = left.child(
                 div()

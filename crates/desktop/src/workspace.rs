@@ -51,6 +51,8 @@ enum Panel {
     Chat,
     Profile,
     Appearance,
+    #[cfg(windows)]
+    Computer,
     ChatView,
     Search,
     Settings,
@@ -241,6 +243,8 @@ pub struct Workspace {
 const PAGES: &[(Panel, &str)] = &[
     (Panel::Profile, "Your profile"),
     (Panel::Appearance, "Appearance"),
+    #[cfg(windows)]
+    (Panel::Computer, "Computer use"),
     (Panel::ChatView, "Chat view"),
     (Panel::Search, "Find chats"),
     (Panel::Providers, "Providers"),
@@ -1324,6 +1328,8 @@ impl Workspace {
             .gap_2();
         match panel {
             Panel::Profile => body = body.child(self.profile_body(cx)),
+            #[cfg(windows)]
+            Panel::Computer => body = body.child(self.computer_body(cx)),
             Panel::Appearance => body = body.child(self.appearance_body(cx)),
             Panel::ChatView => body = body.child(self.chat_view_body(cx)),
             Panel::Worktrees => body = body.child(self.worktrees_body(cx)),

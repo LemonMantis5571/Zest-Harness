@@ -8,6 +8,8 @@ use crate::ui;
 pub(super) const CUSTOMIZE: &[(Panel, &str, Icon)] = &[
     (Panel::Appearance, "Appearance", Icon::Palette),
     (Panel::ChatView, "Chat view", Icon::MessageSquare),
+    #[cfg(windows)]
+    (Panel::Computer, "Computer use", Icon::Eye),
     (Panel::Providers, "Providers", Icon::Sparkles),
     (Panel::Settings, "Models", Icon::Layers),
     (Panel::Advisor, "Advisor", Icon::Users),
@@ -1759,5 +1761,52 @@ mod tests {
         assert_eq!(age(0, 8 * 3600), "8h");
         assert_eq!(age(0, 2 * 86400 + 5), "2d");
         assert_eq!(age(200, 100), "now");
+    }
+}
+
+#[cfg(windows)]
+impl Workspace {
+    pub(super) fn computer_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::computer::Preferences;
+        let prefs = Preferences::get();
+        let toggle = |id: &'static str,
+                      label: &'static str,
+                      hint: &'static str,
+                      value,
+                      field: fn(&mut Preferences) -> &mut bool| {
+            ui::switch_row(
+                id,
+                label,
+                hint,
+                value,
+                cx.listener(move |ws, on: &bool, _, cx| {
+                    let mut prefs = Preferences::get();
+                    *field(&mut prefs) = *on;
+                    ws.save_computer_preferences(prefs, cx);
+                }),
+            )
+        };
+        div().flex().flex_col().gap_3()
+            .child(ui::section_heading("Voice and replies", "Changes apply the next time you open Computer use."))
+            .child(toggle("computer-auto", "Auto-send voice", "Send a new spoken instruction when you release the shortcut. Existing drafts stay unsent.", prefs.auto_send, |p| &mut p.auto_send))
+            .child(toggle("computer-read", "Read replies aloud", "Use the local Windows voice. Answers always appear on screen.", prefs.read_aloud, |p| &mut p.read_aloud))
+            .child(toggle("computer-whisper", "Whisper", "Use local Whisper or a trusted whisper-server on port 8080. Turn off for Windows dictation.", prefs.whisper, |p| &mut p.whisper))
+            .child(ui::section_heading("Push to talk", "Hold the shortcut while you speak. Escape disconnects the companion."))
+            .child(div().flex().gap_2().children(["Ctrl + Space", "Ctrl + F8", "Ctrl + F9"].into_iter().enumerate().map(|(index, name)| {
+                ui::button(("talk-key", index), if prefs.shortcut == index {ui::Variant::Primary} else {ui::Variant::Secondary},
+                    None, name, cx.listener(move |ws, _, _, cx| {
+                        ws.save_computer_preferences(Preferences { shortcut:index, ..Preferences::get() },cx);
+                    }))
+            }))).into_any_element()
+    }
+    fn save_computer_preferences(
+        &mut self,
+        prefs: crate::computer::Preferences,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = prefs.save() {
+            self.toast(ToastKind::Error, error.to_string(), cx);
+        }
+        cx.notify();
     }
 }
